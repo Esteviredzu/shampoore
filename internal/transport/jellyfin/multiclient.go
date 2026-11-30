@@ -294,18 +294,25 @@ func (m *MultiServer) startSession(ctx context.Context, userID string) {
 			}
 
 			var tr transport.Transport = client
-			if m.password != "" {
-				secured, err := security.WrapTransport(client, m.password, security.RoleServer, m.logger)
-				if err != nil {
-					m.logger.Warn("jellyfin: exit ", userID, " encryption: ", err)
-					_ = client.Stop(context.Background())
-					if !waitRetry() {
-						return
-					}
-					continue
-				}
-				tr = secured
+			var resolver func(string) (string, error)
+			if m.registry != nil {
+				resolver = auth.NewRegistryPasswordResolver(m.registry, m.password)
 			}
+			secured, err := security.WrapServerTransport(client, security.ServerWrapOptions{
+				Password:         m.password,
+				UserID:           userID,
+				ResolvePassword:  resolver,
+				RequireHandshake: true,
+			}, m.logger)
+			if err != nil {
+				m.logger.Warn("jellyfin: exit ", userID, " encryption: ", err)
+				_ = client.Stop(context.Background())
+				if !waitRetry() {
+					return
+				}
+				continue
+			}
+			tr = secured
 			if sink := m.transportSink(); sink != nil {
 				release, aggregated := sink(userID, tr)
 				if release == nil {

@@ -8,6 +8,10 @@ import (
 	"github.com/Esteviredzu/shampoore/internal/auth"
 )
 
+const (
+	maxAllowedFileSizeKB = 8192
+)
+
 type Config struct {
 	Endpoint  string `json:"endpoint"`
 	AccessKey string `json:"access_key"`
@@ -67,6 +71,9 @@ func (c *Config) Validate() error {
 	}
 	if c.MinFileSizeKB <= 0 || c.MaxFileSizeKB < c.MinFileSizeKB {
 		return fmt.Errorf("silo: invalid file size bounds (min=%d KB, max=%d KB)", c.MinFileSizeKB, c.MaxFileSizeKB)
+	}
+	if c.MaxFileSizeKB > maxAllowedFileSizeKB {
+		return fmt.Errorf("silo: max_file_size_kb %d exceeds the %d KB limit", c.MaxFileSizeKB, maxAllowedFileSizeKB)
 	}
 	if c.FlushMs <= 0 {
 		c.FlushMs = 50

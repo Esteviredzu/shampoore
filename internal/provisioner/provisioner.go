@@ -20,6 +20,7 @@ type NodeStore interface {
 	ListNode(ctx context.Context) ([]panelstore.Node, error)
 	ListRoutes(ctx context.Context) ([]panelstore.Route, error)
 	ListRoutesForExit(ctx context.Context, exitNodeID int64) ([]panelstore.Route, error)
+	ListUsers(ctx context.Context) ([]panelstore.User, error)
 	GetSettings(ctx context.Context) (panelstore.Settings, error)
 	ListGeoRuleBindings(ctx context.Context) (map[string][]int64, error)
 }
@@ -99,30 +100,43 @@ func (p *Provisioner) render(ctx context.Context, node panelstore.Node) (RenderR
 		p.logf("provisioner: node %d: relay node-agent disabled: %v", node.ID, err)
 	}
 	localRelay := node.IsRelay && IsLocalHost(node.SSHHost, p.opts.LocalHosts)
-	if node.IsRelay && !node.IsExit {
-		return RenderRelayPlan(node, RenderOptions{PanelURL: panelURL, LocalRelay: localRelay})
-	}
-	routes, err := p.store.ListRoutesForExit(ctx, node.ID)
+	allRoutes, err := p.store.ListRoutes(ctx)
 	if err != nil {
 		return RenderResult{}, err
 	}
-
 	nodes, err := p.store.ListNode(ctx)
 	if err != nil {
 		return RenderResult{}, err
 	}
+	var users []panelstore.User
+	if node.IsExit {
+		users, err = p.store.ListUsers(ctx)
+		if err != nil {
+			return RenderResult{}, fmt.Errorf("provisioner: list users: %w", err)
+		}
+	}
+	if node.IsRelay && !node.IsExit {
+		return RenderRelayPlan(node, RenderOptions{PanelURL: panelURL, LocalRelay: localRelay, Routes: allRoutes, Nodes: nodes})
+	}
+	routes := make([]panelstore.Route, 0, len(allRoutes))
+	for _, route := range allRoutes {
+		if route.ExitNodeID == node.ID {
+			routes = append(routes, route)
+		}
+	}
+
 	ruleFiles, err := p.exitRuleFiles(ctx, node)
 	if err != nil {
 		return RenderResult{}, err
 	}
-	exitFiles, err := RenderExit(node, routes, nodes, RenderOptions{PanelURL: panelURL, RuleFiles: ruleFiles})
+	exitFiles, err := RenderExit(node, routes, nodes, RenderOptions{PanelURL: panelURL, RuleFiles: ruleFiles, Users: users})
 	if err != nil {
 		return RenderResult{}, err
 	}
 	if !node.IsRelay {
 		return RenderResult{Files: exitFiles}, nil
 	}
-	relayResult, err := RenderRelayPlan(node, RenderOptions{PanelURL: panelURL, LocalRelay: localRelay})
+	relayResult, err := RenderRelayPlan(node, RenderOptions{PanelURL: panelURL, LocalRelay: localRelay, Routes: allRoutes, Nodes: nodes})
 	if err != nil {
 		return RenderResult{}, err
 	}
@@ -253,7 +267,6 @@ func findBinary(name, explicitDir string) (string, error) {
 		dirs = append(dirs, explicitDir)
 	}
 	if exe, err := os.Executable(); err == nil {
-
 		if resolved, err := filepath.EvalSymlinks(exe); err == nil {
 			exe = resolved
 		}
@@ -291,7 +304,15 @@ func (p *Provisioner) DeployNode(ctx context.Context, node panelstore.Node) (*De
 	}
 	files = append(files, binaries...)
 
-	decoy, err := p.decoyFiles(ctx, node)
+	decoyRoutes, err := p.store.ListRoutes(ctx)
+	if err != nil {
+		return &DeployResult{NodeID: node.ID, Steps: []Step{{Name: "routes", Error: err.Error()}}}, err
+	}
+	decoyNodes, err := p.store.ListNode(ctx)
+	if err != nil {
+		return &DeployResult{NodeID: node.ID, Steps: []Step{{Name: "nodes", Error: err.Error()}}}, err
+	}
+	decoy, err := p.decoyFiles(ctx, node, decoyRoutes, decoyNodes)
 	if err != nil {
 		return &DeployResult{NodeID: node.ID, Steps: []Step{{Name: "decoy site", Error: err.Error()}}}, err
 	}
@@ -354,18 +375,23 @@ func (p *Provisioner) DeployNode(ctx context.Context, node panelstore.Node) (*De
 	}
 	addStep(Step{Name: "check docker", Command: sudo + "docker --version", Output: strings.TrimSpace(dockerVersion)})
 
-	out, err = remote.Run(ctx, sudo+"mkdir -p /opt/shampoore /opt/shampoore/bin /opt/shampoore/configs /opt/shampoore/rules /opt/shampoore/decoy")
+	out, err = remote.Run(ctx, sudo+"mkdir -p /opt/shampoore /opt/shampoore/bin /opt/shampoore/rules /opt/shampoore/decoy /var/lib/shampoore/configs")
 	addStep(Step{Name: "prepare directory", Command: "mkdir -p /opt/shampoore", Output: out, Error: errString(err)})
 	if err != nil {
 		return fail(Step{Name: "prepare directory"}, err)
 	}
 
 	if node.IsExit {
-		cleanRulesCmd := sudo + "rm -rf /opt/shampoore/rules"
+		cleanRulesCmd := sudo + "sh -c 'rm -rf /opt/shampoore/rules /var/lib/shampoore/configs && mkdir -p /var/lib/shampoore/configs && chmod 700 /var/lib/shampoore /var/lib/shampoore/configs'"
 		out, err = remote.Run(ctx, cleanRulesCmd)
 		addStep(Step{Name: "clean rules", Command: cleanRulesCmd, Output: out, Error: errString(err)})
 		if err != nil {
 			return fail(Step{Name: "clean rules", Command: cleanRulesCmd}, err)
+		}
+		out, err = remote.Run(ctx, sudo+"mkdir -p /opt/shampoore/rules")
+		addStep(Step{Name: "prepare rules", Command: "mkdir -p /opt/shampoore/rules", Output: out, Error: errString(err)})
+		if err != nil {
+			return fail(Step{Name: "prepare rules"}, err)
 		}
 	}
 
@@ -378,10 +404,33 @@ func (p *Provisioner) DeployNode(ctx context.Context, node panelstore.Node) (*De
 		}
 	}
 
-	if err := remote.Upload(ctx, "/opt/shampoore", files, sudo != ""); err != nil {
-		return fail(Step{Name: "upload files"}, err)
+	var configFiles, hostFiles []File
+	for _, file := range files {
+		if strings.HasPrefix(file.Name, "configs/") {
+			configFiles = append(configFiles, file)
+			continue
+		}
+		hostFiles = append(hostFiles, file)
 	}
-	addStep(Step{Name: "upload files", Output: fmt.Sprintf("%d files -> /opt/shampoore", len(files))})
+	if len(hostFiles) > 0 {
+		if err := remote.Upload(ctx, "/opt/shampoore", hostFiles, sudo != ""); err != nil {
+			return fail(Step{Name: "upload files"}, err)
+		}
+	}
+	if len(configFiles) > 0 {
+		if err := remote.Upload(ctx, "/var/lib/shampoore", configFiles, sudo != ""); err != nil {
+			return fail(Step{Name: "upload configs"}, err)
+		}
+	}
+	addStep(Step{Name: "upload files", Output: fmt.Sprintf("%d files -> /opt/shampoore, %d configs -> /var/lib/shampoore/configs", len(hostFiles), len(configFiles))})
+
+	verifyCmd := ""
+	if out, verifyErr := verifyUploadedBinaries(ctx, remote, binaries, sudo); verifyErr != nil {
+		verifyCmd = sudo + "sha256sum (uploaded binaries)"
+		return fail(Step{Name: "verify binaries", Command: verifyCmd, Output: out}, verifyErr)
+	} else {
+		addStep(Step{Name: "verify binaries", Output: strings.TrimSpace(out)})
+	}
 
 	compose := ""
 	if out, err := remote.Run(ctx, sudo+"docker compose version"); err == nil {

@@ -11,7 +11,7 @@ import (
 )
 
 const nodeColumns = `id, name, ssh_host, ssh_port, ssh_user, ssh_private_key, ssh_password,
-	is_relay, is_exit, transports_json, node_secret, generated_secrets_json,
+	is_relay, is_exit, needs_deploy, config_revision, node_secret, generated_secrets_json,
 	status, last_error, cpu_percent, mem_used_bytes, mem_total_bytes,
 	disk_used_bytes, disk_total_bytes, last_seen, updated_at`
 
@@ -19,14 +19,14 @@ func scanNode(scanner interface{ Scan(...any) error }, policy TransportPolicy) (
 	var (
 		n               Node
 		isRelay, isExit int
-		transportsRaw   string
+		needsDeploy     int
 		secretsRaw      string
 		lastSeenRaw     string
 		updatedRaw      string
 	)
 	err := scanner.Scan(
 		&n.ID, &n.Name, &n.SSHHost, &n.SSHPort, &n.SSHUser, &n.SSHPrivateKey,
-		&n.SSHPassword, &isRelay, &isExit, &transportsRaw, &n.NodeSecret,
+		&n.SSHPassword, &isRelay, &isExit, &needsDeploy, &n.ConfigRevision, &n.NodeSecret,
 		&secretsRaw, &n.Status, &n.LastError, &n.CPUPercent, &n.MemUsedBytes,
 		&n.MemTotalBytes, &n.DiskUsedBytes, &n.DiskTotalBytes, &lastSeenRaw, &updatedRaw,
 	)
@@ -35,21 +35,16 @@ func scanNode(scanner interface{ Scan(...any) error }, policy TransportPolicy) (
 	}
 	n.IsRelay = isRelay != 0
 	n.IsExit = isExit != 0
+	n.NeedsDeploy = needsDeploy != 0
 	n.LastSeen = parseTime(lastSeenRaw)
 	n.UpdatedAt = parseTime(updatedRaw)
-	if err := json.Unmarshal([]byte(transportsRaw), &n.Transports); err != nil {
-		return Node{}, fmt.Errorf("panelstore: decode transports: %w", err)
-	}
-	if n.Transports == nil {
-		n.Transports = []Transport{}
-	}
 	if err := json.Unmarshal([]byte(secretsRaw), &n.GeneratedSecrets); err != nil {
 		return Node{}, fmt.Errorf("panelstore: decode generated secrets: %w", err)
 	}
 	if n.GeneratedSecrets == nil {
 		n.GeneratedSecrets = map[string]string{}
 	}
-	hydrateNodeView(&n, policy)
+	_ = policy
 	return n, nil
 }
 
@@ -76,11 +71,6 @@ func (s *Store) validateNode(n *Node) error {
 	if n.SSHPort < 1 || n.SSHPort > 65535 {
 		return invalidf("node %q: invalid ssh port %d", n.Name, n.SSHPort)
 	}
-	transports, err := normalizeTransports(n.Transports, s.transportPolicy())
-	if err != nil {
-		return fmt.Errorf("node %q: %w", n.Name, err)
-	}
-	n.Transports = transports
 	if n.Status == "" {
 		n.Status = NodeStatusNew
 	}
@@ -95,31 +85,26 @@ func (s *Store) CreateNode(ctx context.Context, n Node) (Node, error) {
 	if err := s.validateNode(&n); err != nil {
 		return Node{}, err
 	}
-	if err := applyRequestedSecrets(&n, policy); err != nil {
-		return Node{}, err
-	}
 	if err := ensureSecrets(&n, policy); err != nil {
-		return Node{}, err
-	}
-	transportsRaw, err := json.Marshal(n.Transports)
-	if err != nil {
 		return Node{}, err
 	}
 	secretsRaw, err := json.Marshal(n.GeneratedSecrets)
 	if err != nil {
 		return Node{}, err
 	}
+	n.NeedsDeploy = true
+	n.ConfigRevision = 1
 	n.UpdatedAt = time.Now().UTC()
 
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 	res, err := s.db.ExecContext(ctx, `INSERT INTO nodes
 		(name, ssh_host, ssh_port, ssh_user, ssh_private_key, ssh_password,
-		 is_relay, is_exit, transports_json, node_secret, generated_secrets_json,
+		 is_relay, is_exit, needs_deploy, config_revision, node_secret, generated_secrets_json,
 		 status, last_error, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		n.Name, n.SSHHost, n.SSHPort, n.SSHUser, n.SSHPrivateKey, n.SSHPassword,
-		boolInt(n.IsRelay), boolInt(n.IsExit), string(transportsRaw), n.NodeSecret,
+		boolInt(n.IsRelay), boolInt(n.IsExit), boolInt(n.NeedsDeploy), n.ConfigRevision, n.NodeSecret,
 		string(secretsRaw), n.Status, n.LastError, formatTime(n.UpdatedAt))
 	if err != nil {
 		return Node{}, wrapDBErr(err, "create node")
@@ -129,7 +114,6 @@ func (s *Store) CreateNode(ctx context.Context, n Node) (Node, error) {
 		return Node{}, fmt.Errorf("panelstore: create node id: %w", err)
 	}
 	n.ID = id
-	hydrateNodeView(&n, policy)
 	return n, nil
 }
 
@@ -191,6 +175,11 @@ func (s *Store) UpdateNode(ctx context.Context, n Node) (Node, error) {
 	if n.NodeSecret == "" {
 		n.NodeSecret = existing.NodeSecret
 	}
+
+	if strings.TrimSpace(n.SSHPrivateKey) == "" && strings.TrimSpace(n.SSHPassword) == "" {
+		n.SSHPrivateKey = existing.SSHPrivateKey
+		n.SSHPassword = existing.SSHPassword
+	}
 	if n.GeneratedSecrets == nil {
 		n.GeneratedSecrets = existing.GeneratedSecrets
 	} else {
@@ -212,9 +201,6 @@ func (s *Store) UpdateNode(ctx context.Context, n Node) (Node, error) {
 	if err := s.validateNode(&n); err != nil {
 		return Node{}, err
 	}
-	if err := applyRequestedSecrets(&n, policy); err != nil {
-		return Node{}, err
-	}
 	if err := ensureSecrets(&n, policy); err != nil {
 		return Node{}, err
 	}
@@ -225,11 +211,9 @@ func (s *Store) UpdateNode(ctx context.Context, n Node) (Node, error) {
 	n.DiskUsedBytes = existing.DiskUsedBytes
 	n.DiskTotalBytes = existing.DiskTotalBytes
 	n.LastSeen = existing.LastSeen
+	n.NeedsDeploy = true
+	n.ConfigRevision = existing.ConfigRevision + 1
 	n.UpdatedAt = time.Now().UTC()
-	transportsRaw, err := json.Marshal(n.Transports)
-	if err != nil {
-		return Node{}, err
-	}
 	secretsRaw, err := json.Marshal(n.GeneratedSecrets)
 	if err != nil {
 		return Node{}, err
@@ -239,13 +223,13 @@ func (s *Store) UpdateNode(ctx context.Context, n Node) (Node, error) {
 	defer s.writeMu.Unlock()
 	res, err := s.db.ExecContext(ctx, `UPDATE nodes SET
 		name = ?, ssh_host = ?, ssh_port = ?, ssh_user = ?, ssh_private_key = ?,
-		ssh_password = ?, is_relay = ?, is_exit = ?, transports_json = ?,
-		node_secret = ?, generated_secrets_json = ?, status = ?,
+		ssh_password = ?, is_relay = ?, is_exit = ?, needs_deploy = ?,
+		config_revision = ?, node_secret = ?, generated_secrets_json = ?, status = ?,
 		last_error = ?, updated_at = ?
 		WHERE id = ?`,
 		n.Name, n.SSHHost, n.SSHPort, n.SSHUser, n.SSHPrivateKey, n.SSHPassword,
-		boolInt(n.IsRelay), boolInt(n.IsExit), string(transportsRaw), n.NodeSecret,
-		string(secretsRaw), n.Status, n.LastError, formatTime(n.UpdatedAt), n.ID)
+		boolInt(n.IsRelay), boolInt(n.IsExit), boolInt(n.NeedsDeploy), n.ConfigRevision,
+		n.NodeSecret, string(secretsRaw), n.Status, n.LastError, formatTime(n.UpdatedAt), n.ID)
 	if err != nil {
 		return Node{}, wrapDBErr(err, "update node")
 	}
@@ -253,7 +237,6 @@ func (s *Store) UpdateNode(ctx context.Context, n Node) (Node, error) {
 	if affected == 0 {
 		return Node{}, fmt.Errorf("%w: node %d", ErrNotFound, n.ID)
 	}
-	hydrateNodeView(&n, policy)
 	return n, nil
 }
 
@@ -269,6 +252,18 @@ func (s *Store) DeleteNode(ctx context.Context, id int64) error {
 		return err
 	}
 	routeIDs = append(routeIDs, staleIDs...)
+	affectedNodes := map[int64]struct{}{}
+	for _, routeID := range routeIDs {
+		route, err := s.GetRoute(ctx, routeID)
+		if err != nil {
+			continue
+		}
+		for _, nodeID := range s.routeAffectedNodeIDs(ctx, route) {
+			if nodeID != id {
+				affectedNodes[nodeID] = struct{}{}
+			}
+		}
+	}
 	res, err := s.db.ExecContext(ctx, `DELETE FROM nodes WHERE id = ?`, id)
 	if err != nil {
 		return wrapDBErr(err, "delete node")
@@ -277,13 +272,24 @@ func (s *Store) DeleteNode(ctx context.Context, id int64) error {
 	if affected == 0 {
 		return fmt.Errorf("%w: node %d", ErrNotFound, id)
 	}
+	remaining := make([]int64, 0, len(affectedNodes))
+	for nodeID := range affectedNodes {
+		remaining = append(remaining, nodeID)
+	}
+	if err := s.markNodesNeedDeploy(ctx, remaining); err != nil {
+		return err
+	}
 
 	return s.pruneUserRouteRefs(ctx, routeIDs...)
 }
 
 func (s *Store) routesTouchingNode(ctx context.Context, nodeID int64) ([]int64, error) {
+	patternA := fmt.Sprintf("%%\"relay_node_id\":%d,%%", nodeID)
+	patternB := fmt.Sprintf("%%\"relay_node_id\":%d}%%", nodeID)
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT id FROM routes WHERE entry_node_id = ? OR exit_node_id = ?`, nodeID, nodeID)
+		`SELECT id FROM routes WHERE relay_node_id = ? OR exit_node_id = ?
+		   OR transports_json LIKE ? OR transports_json LIKE ?`,
+		nodeID, nodeID, patternA, patternB)
 	if err != nil {
 		return nil, wrapDBErr(err, "list node routes")
 	}
@@ -303,8 +309,12 @@ func (s *Store) routesTouchingNode(ctx context.Context, nodeID int64) ([]int64, 
 }
 
 func (s *Store) pruneDependentMultiRoutes(ctx context.Context, nodeID int64) ([]int64, error) {
+	patternA := fmt.Sprintf("%%\"relay_node_id\":%d,%%", nodeID)
+	patternB := fmt.Sprintf("%%\"relay_node_id\":%d}%%", nodeID)
 	childIDs := make(map[int64]struct{})
-	rows, err := s.db.QueryContext(ctx, `SELECT id FROM routes WHERE entry_node_id = ? OR exit_node_id = ?`, nodeID, nodeID)
+	rows, err := s.db.QueryContext(ctx, `SELECT id FROM routes WHERE relay_node_id = ? OR exit_node_id = ?
+		   OR transports_json LIKE ? OR transports_json LIKE ?`,
+		nodeID, nodeID, patternA, patternB)
 	if err != nil {
 		return nil, wrapDBErr(err, "list node routes")
 	}
@@ -328,6 +338,23 @@ func (s *Store) pruneDependentMultiRoutes(ctx context.Context, nodeID int64) ([]
 	multiKinds := s.transportPolicy().MultiKinds()
 	if len(multiKinds) == 0 {
 		return nil, nil
+	}
+	var directStale []int64
+	for id := range childIDs {
+		for _, kind := range multiKinds {
+			var count int
+			if err := s.db.QueryRowContext(ctx,
+				`SELECT COUNT(*) FROM routes WHERE id = ? AND transport_type = ?`, id, kind).Scan(&count); err != nil {
+				return nil, wrapDBErr(err, "check multi route node")
+			}
+			if count > 0 {
+				directStale = append(directStale, id)
+				if _, err := s.db.ExecContext(ctx, `DELETE FROM routes WHERE id = ?`, id); err != nil {
+					return nil, wrapDBErr(err, "delete dependent multi route")
+				}
+				break
+			}
+		}
 	}
 	placeholders := make([]string, len(multiKinds))
 	multiArgs := make([]any, len(multiKinds))
@@ -371,7 +398,7 @@ func (s *Store) pruneDependentMultiRoutes(ctx context.Context, nodeID int64) ([]
 			return nil, wrapDBErr(err, "delete stale multi route")
 		}
 	}
-	return stale, nil
+	return append(stale, directStale...), nil
 }
 
 func (s *Store) RecordNodeMetrics(ctx context.Context, id int64, m NodeMetrics) error {
@@ -420,14 +447,86 @@ func (s *Store) SetNodeStatus(ctx context.Context, id int64, status, lastErr str
 	return nil
 }
 
-func (s *Store) RecordNodeDeploy(ctx context.Context, id int64, status, lastErr string) error {
+func (s *Store) RecordNodeDeploy(ctx context.Context, id int64, status, lastErr string, revision int64) error {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 	res, err := s.db.ExecContext(ctx,
-		`UPDATE nodes SET status = ?, last_error = ?, updated_at = ? WHERE id = ?`,
-		status, lastErr, formatTime(time.Now()), id)
+		`UPDATE nodes SET status = ?, last_error = ?, updated_at = ?,
+			needs_deploy = CASE WHEN ? = 1 AND config_revision = ? THEN 0 ELSE needs_deploy END
+		 WHERE id = ?`,
+		status, lastErr, formatTime(time.Now()), boolInt(status == NodeStatusDeployed), revision, id)
 	if err != nil {
 		return wrapDBErr(err, "record node deploy")
+	}
+	affected, _ := res.RowsAffected()
+	if affected == 0 {
+		return fmt.Errorf("%w: node %d", ErrNotFound, id)
+	}
+	return nil
+}
+
+func (s *Store) MarkNodesNeedDeploy(ctx context.Context, ids []int64) error {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	return s.markNodesNeedDeploy(ctx, ids)
+}
+
+func (s *Store) markNodesNeedDeploy(ctx context.Context, ids []int64) error {
+	unique := make([]int64, 0, len(ids))
+	seen := make(map[int64]struct{}, len(ids))
+	for _, id := range ids {
+		if id <= 0 {
+			continue
+		}
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		seen[id] = struct{}{}
+		unique = append(unique, id)
+	}
+	if len(unique) == 0 {
+		return nil
+	}
+	placeholders := make([]string, len(unique))
+	args := make([]any, len(unique))
+	for i, id := range unique {
+		placeholders[i] = "?"
+		args[i] = id
+	}
+	if _, err := s.db.ExecContext(ctx,
+		`UPDATE nodes SET needs_deploy = 1, config_revision = config_revision + 1
+		 WHERE id IN (`+strings.Join(placeholders, ",")+`)`, args...); err != nil {
+		return wrapDBErr(err, "mark nodes need deploy")
+	}
+	return nil
+}
+
+func (s *Store) ListNodesNeedingDeploy(ctx context.Context) ([]Node, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT `+nodeColumns+` FROM nodes WHERE needs_deploy = 1 ORDER BY name`)
+	if err != nil {
+		return nil, wrapDBErr(err, "list nodes needing deploy")
+	}
+	defer rows.Close()
+	out := []Node{}
+	for rows.Next() {
+		n, err := scanNode(rows, s.transportPolicy())
+		if err != nil {
+			return nil, wrapDBErr(err, "scan node needing deploy")
+		}
+		out = append(out, n)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, wrapDBErr(err, "list nodes needing deploy")
+	}
+	return out, nil
+}
+
+func (s *Store) ClearNodeNeedsDeploy(ctx context.Context, id int64) error {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	res, err := s.db.ExecContext(ctx, `UPDATE nodes SET needs_deploy = 0 WHERE id = ?`, id)
+	if err != nil {
+		return wrapDBErr(err, "clear node needs deploy")
 	}
 	affected, _ := res.RowsAffected()
 	if affected == 0 {

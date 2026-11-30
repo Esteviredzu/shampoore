@@ -16,10 +16,13 @@ import (
 )
 
 const (
-	apiBase     = "https://cloud-api.yandex.ru"
 	pageOrigin  = "https://telemost.yandex.ru"
 	httpTimeout = 20 * time.Second
+
+	maxBootstrapResponseBytes = 4 << 20
 )
+
+var apiBase = "https://cloud-api.yandex.ru"
 
 type ICEServer struct {
 	URLs       []string `json:"urls"`
@@ -164,12 +167,15 @@ func fetchConnection(
 	}
 	defer resp.Body.Close()
 
-	data, err := io.ReadAll(resp.Body)
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxBootstrapResponseBytes+1))
 	if err != nil {
 		return nil, err
 	}
+	if len(data) > maxBootstrapResponseBytes {
+		return nil, fmt.Errorf("telemost: connection response exceeds %d bytes", maxBootstrapResponseBytes)
+	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("telemost: connection status %d: %s", resp.StatusCode, string(data))
+		return nil, fmt.Errorf("telemost: connection status %d", resp.StatusCode)
 	}
 
 	var raw struct {
@@ -193,7 +199,7 @@ func fetchConnection(
 	}
 
 	if raw.PeerID == "" || raw.Credentials == "" || raw.ClientConfig.MediaServerURL == "" {
-		return nil, fmt.Errorf("telemost: incomplete connection response: %s", string(data))
+		return nil, fmt.Errorf("telemost: incomplete connection response")
 	}
 
 	period := time.Duration(raw.ClientConfig.StateCheckIntervalSec) * time.Second

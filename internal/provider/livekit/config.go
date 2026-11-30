@@ -111,3 +111,20 @@ func (c *Config) Validate() error {
 func (c *Config) ValidateForRole(role string) error {
 	return c.Validate()
 }
+
+func NormalizeSignalURL(raw string) string {
+	raw = strings.TrimSpace(raw)
+	switch {
+	case strings.HasPrefix(raw, "https://"):
+		return "wss://" + strings.TrimPrefix(raw, "https://")
+	case strings.HasPrefix(raw, "http://"):
+		return "ws://" + strings.TrimPrefix(raw, "http://")
+	case strings.HasPrefix(raw, "wss://"), strings.HasPrefix(raw, "ws://"):
+		return raw
+	default:
+		if raw == "" {
+			return ""
+		}
+		return "wss://" + raw
+	}
+}

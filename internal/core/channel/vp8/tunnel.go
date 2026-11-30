@@ -293,8 +293,6 @@ func drainTrack(remote *webrtc.TrackRemote) {
 	}
 }
 
-func (t *Tunnel) SetRawMode(_ bool) {}
-
 func (t *Tunnel) WriteRawVP8(data []byte) error {
 	select {
 	case <-t.closed:

@@ -33,6 +33,12 @@ type Field struct {
 
 	Advanced bool `json:"advanced,omitempty"`
 
+	Internal bool `json:"internal,omitempty"`
+
+	ServerOnly bool `json:"server_only,omitempty"`
+
+	Default string `json:"default,omitempty"`
+
 	Options []string `json:"options,omitempty"`
 }
 
@@ -61,6 +67,8 @@ type RouteParams struct {
 	EncryptionPassword string
 	Secrets            map[string]string
 	Advanced           Values
+
+	Transport json.RawMessage
 }
 
 type RouteContext = RouteParams
@@ -73,6 +81,9 @@ func (p RouteParams) Secret(key string) string {
 }
 
 func (p RouteParams) Namespace() string {
+	if p.SubRouteID > 0 && p.SubRouteID != p.RouteID {
+		return "route-" + strconv.FormatInt(p.RouteID, 10) + "-" + strconv.FormatInt(p.SubRouteID, 10)
+	}
 	if p.RouteID > 0 {
 		return "route-" + strconv.FormatInt(p.RouteID, 10)
 	}
@@ -107,6 +118,10 @@ type Descriptor struct {
 
 	Fields []Field
 
+	DomainField string
+
+	DefaultScheme string
+
 	Caps Capabilities
 
 	DecodeURL func(q url.Values) (json.RawMessage, error)
@@ -114,6 +129,14 @@ type Descriptor struct {
 	EncodeURL func(raw json.RawMessage, q url.Values) error
 
 	Validate func(raw json.RawMessage) error
+
+	FinalizeRoute func(ctx RouteContext, raw json.RawMessage) (json.RawMessage, error)
+
+	NormalizeRouteTransport func(raw json.RawMessage) (json.RawMessage, error)
+
+	ClientTransport func(raw json.RawMessage) (json.RawMessage, error)
+
+	ChannelKey func(raw json.RawMessage) string
 
 	Defaults Values
 
@@ -206,4 +229,21 @@ func AllDescriptors() []Descriptor {
 		return out[i].Kind < out[j].Kind
 	})
 	return out
+}
+
+func (d Descriptor) HasField(key string) bool {
+	for _, f := range d.Fields {
+		if f.Key == key {
+			return true
+		}
+	}
+	return false
+}
+
+func TransportChannelKey(kind string, raw json.RawMessage) string {
+	d, ok := DescriptorFor(kind)
+	if !ok || d.ChannelKey == nil || len(raw) == 0 {
+		return ""
+	}
+	return strings.TrimSpace(d.ChannelKey(raw))
 }

@@ -85,7 +85,7 @@ func newSiloClientMux(t *testing.T, server *s3test.Server, userID string) *tunne
 	if err != nil {
 		t.Fatalf("client pipe: %v", err)
 	}
-	secured, err := wrapEncryption(pipe, reconnectPassword, "client", testLogger{})
+	secured, err := wrapEncryptionForUser(pipe, reconnectPassword, "client", userID, testLogger{})
 	if err != nil {
 		t.Fatalf("client encryption: %v", err)
 	}

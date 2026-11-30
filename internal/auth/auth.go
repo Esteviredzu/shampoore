@@ -29,6 +29,8 @@ type UserSpec struct {
 
 	MaxSpeedKBps int64    `json:"max_speed_kbps,omitempty"`
 	AllowedExits []string `json:"allowed_exits,omitempty"`
+
+	EncryptionPassword string `json:"encryption_password,omitempty"`
 }
 
 type Usage struct {
@@ -167,6 +169,15 @@ func (r *UserRegistry) Remove(userID string) {
 	}
 }
 
+func (r *UserRegistry) Len() int {
+	if r == nil {
+		return 0
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return len(r.users)
+}
+
 func (r *UserRegistry) Get(userID string) (UserInfo, bool) {
 	if r == nil {
 		return UserInfo{}, false
@@ -261,6 +272,32 @@ func (r *UserRegistry) notify() {
 	for _, fn := range listeners {
 		fn()
 	}
+}
+
+func (r *UserRegistry) EncryptionPassword(userID string) (string, error) {
+	if r == nil {
+		return "", nil
+	}
+	id, err := NormalizeUserID(userID)
+	if err != nil {
+		return "", err
+	}
+	r.mu.RLock()
+	state, ok := r.users[id]
+	if !ok {
+		r.mu.RUnlock()
+		return "", fmt.Errorf("%w: %s", ErrUserNotFound, id)
+	}
+	spec := cloneSpec(state.spec)
+	r.mu.RUnlock()
+
+	if !spec.Enabled {
+		return "", fmt.Errorf("%w: %s", ErrUserDisabled, id)
+	}
+	if !spec.ExpiresAt.IsZero() && !time.Now().Before(spec.ExpiresAt) {
+		return "", fmt.Errorf("%w: %s", ErrUserExpired, id)
+	}
+	return spec.EncryptionPassword, nil
 }
 
 func (r *UserRegistry) Authorize(userID, exitNodeID string) error {
@@ -359,4 +396,74 @@ func (r *UserRegistry) AddTraffic(userID string, rx, tx int64) error {
 func cloneSpec(spec UserSpec) UserSpec {
 	spec.AllowedExits = append([]string(nil), spec.AllowedExits...)
 	return spec
+}
+
+func NewRegistryPasswordResolver(registry *UserRegistry, fallback string) func(string) (string, error) {
+	fallback = strings.TrimSpace(fallback)
+	return func(userID string) (string, error) {
+		id, err := NormalizeUserID(userID)
+		if err != nil {
+			return "", err
+		}
+		if registry == nil || registry.Len() == 0 {
+
+			return fallback, nil
+		}
+		info, ok := registry.Get(id)
+		if !ok {
+			return "", fmt.Errorf("%w: %s", ErrUserNotFound, id)
+		}
+		if !info.Enabled {
+			return "", fmt.Errorf("%w: %s", ErrUserDisabled, id)
+		}
+		if !info.ExpiresAt.IsZero() && !time.Now().Before(info.ExpiresAt) {
+			return "", fmt.Errorf("%w: %s", ErrUserExpired, id)
+		}
+		if key := strings.TrimSpace(info.EncryptionPassword); key != "" {
+			return key, nil
+		}
+		return fallback, nil
+	}
+}
+
+func NewPasswordResolver(specs []UserSpec, fallback string) func(string) (string, error) {
+	byID := make(map[string]UserSpec, len(specs))
+	for _, spec := range specs {
+		id, err := NormalizeUserID(spec.UserID)
+		if err != nil {
+			continue
+		}
+		spec.UserID = id
+		byID[id] = spec
+	}
+	fallback = strings.TrimSpace(fallback)
+	if len(byID) == 0 {
+
+		return func(userID string) (string, error) {
+			if _, err := NormalizeUserID(userID); err != nil {
+				return "", err
+			}
+			return fallback, nil
+		}
+	}
+	return func(userID string) (string, error) {
+		id, err := NormalizeUserID(userID)
+		if err != nil {
+			return "", err
+		}
+		spec, ok := byID[id]
+		if !ok {
+			return "", fmt.Errorf("%w: %s", ErrUserNotFound, id)
+		}
+		if !spec.Enabled {
+			return "", fmt.Errorf("%w: %s", ErrUserDisabled, id)
+		}
+		if !spec.ExpiresAt.IsZero() && !time.Now().Before(spec.ExpiresAt) {
+			return "", fmt.Errorf("%w: %s", ErrUserExpired, id)
+		}
+		if key := strings.TrimSpace(spec.EncryptionPassword); key != "" {
+			return key, nil
+		}
+		return fallback, nil
+	}
 }

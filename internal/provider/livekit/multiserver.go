@@ -131,12 +131,6 @@ func NewMultiServer(
 	return m
 }
 
-func (m *MultiServer) ActiveSessions() int {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return len(m.sessions)
-}
-
 func (m *MultiServer) SetSessionHandler(handler app.SessionHandler) {
 	m.mu.Lock()
 	m.handler = handler
@@ -466,7 +460,17 @@ func (m *MultiServer) openSession(
 	pipe.SetDeadHandler(func() {
 		session.closeKeepRoom("heartbeat timeout")
 	})
-	secured, err := security.WrapPipeWithRole(pipe, m.password, "server", m.logger)
+	password := m.password
+	var resolver func(string) (string, error)
+	if m.registry != nil {
+		resolver = auth.NewRegistryPasswordResolver(m.registry, password)
+	}
+	secured, err := security.WrapServerPipe(pipe, security.ServerWrapOptions{
+		Password:         password,
+		UserID:           userID,
+		ResolvePassword:  resolver,
+		RequireHandshake: true,
+	}, m.logger)
 	if err != nil {
 		_ = pipe.Stop(context.Background())
 		roomConn.Disconnect()

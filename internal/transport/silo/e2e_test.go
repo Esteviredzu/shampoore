@@ -68,7 +68,7 @@ func e2eClientMux(t *testing.T, userID, password string, store *fakeStore) *tunn
 	if err != nil {
 		t.Fatalf("client pipe: %v", err)
 	}
-	secured, err := wrapEncryption(pipe, password, "client", testLogger{})
+	secured, err := wrapEncryptionForUser(pipe, password, "client", userID, testLogger{})
 	if err != nil {
 		t.Fatalf("client encryption: %v", err)
 	}
@@ -151,7 +151,6 @@ func TestBondOverEncryptedSiloThroughMultiServer(t *testing.T) {
 		Registry:       registry,
 	}
 	aggregator := bond.NewServer([]string{"0-silo"}, []app.SessionServer{multi}, lg, bondCfg, registry)
-	aggregator.SetEncryptionPassword("silo-e2e-secret")
 	aggregator.SetExitNodeID("42")
 	accepted := make(chan struct{})
 	aggregator.SetSessionHandler(func(hctx context.Context, mux multiplexing.StreamMultiplexer) error {
@@ -197,7 +196,7 @@ func TestBondOverEncryptedSiloThroughMultiServer(t *testing.T) {
 	if err != nil {
 		t.Fatalf("client pipe: %v", err)
 	}
-	secured, err := wrapEncryption(clientPipe, "silo-e2e-secret", "client", lg)
+	secured, err := wrapEncryptionForUser(clientPipe, "silo-e2e-secret", "client", "alice", lg)
 	if err != nil {
 		t.Fatalf("client encryption: %v", err)
 	}
@@ -211,7 +210,6 @@ func TestBondOverEncryptedSiloThroughMultiServer(t *testing.T) {
 		t.Fatalf("client bond mux: %v", err)
 	}
 	clientMux.SetIdentity("alice", "42")
-	clientMux.SetEncryptionPassword("silo-e2e-secret")
 	if err := clientMux.Start(ctx); err != nil {
 		t.Fatalf("client bond start: %v", err)
 	}

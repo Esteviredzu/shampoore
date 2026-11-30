@@ -78,18 +78,14 @@ func (p *fakePipe) sentMessages() [][]byte {
 	return out
 }
 
-func TestWrapEncryption(t *testing.T) {
+func TestWrapEncryptionRequiresPassword(t *testing.T) {
 	inner := newFakePipe()
 
-	plain, err := wrapEncryption(inner, "", "client", testLogger{})
-	if err != nil {
-		t.Fatalf("wrap without password: %v", err)
-	}
-	if plain != inner {
-		t.Fatal("wrap without password returned a different pipe")
+	if _, err := wrapEncryptionForUser(inner, "", "client", "", testLogger{}); err == nil {
+		t.Fatal("wrap without password was accepted")
 	}
 
-	secured, err := wrapEncryption(inner, "secret", "client", testLogger{})
+	secured, err := wrapEncryptionForUser(inner, "secret", "client", "", testLogger{})
 	if err != nil {
 		t.Fatalf("wrap with password: %v", err)
 	}
@@ -102,11 +98,11 @@ func TestSiloEncryptedRoundTrip(t *testing.T) {
 	clientInner := newFakePipe()
 	serverInner := newFakePipe()
 
-	clientPipe, err := wrapEncryption(clientInner, "secret", "client", testLogger{})
+	clientPipe, err := wrapEncryptionForUser(clientInner, "secret", "client", "", testLogger{})
 	if err != nil {
 		t.Fatalf("client wrap: %v", err)
 	}
-	serverPipe, err := wrapEncryption(serverInner, "secret", "server", testLogger{})
+	serverPipe, err := wrapEncryptionForUser(serverInner, "secret", "server", "", testLogger{})
 	if err != nil {
 		t.Fatalf("server wrap: %v", err)
 	}

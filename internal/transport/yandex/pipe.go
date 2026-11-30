@@ -94,6 +94,12 @@ func NewYandexPipe(client *BoardClient, logger logging.ContextLogger, cfg PipeCo
 	if cfg.DeleteBatch <= 0 {
 		cfg.DeleteBatch = 512
 	}
+	if cfg.SendFlushMs <= 0 {
+		cfg.SendFlushMs = 100
+	}
+	if cfg.DeleteFlushMs <= 0 {
+		cfg.DeleteFlushMs = 2000
+	}
 	return &YandexPipe{
 		client:         client,
 		logger:         logger,
@@ -290,7 +296,6 @@ func (p *YandexPipe) ackOutbound(batch outboundBatch) {
 }
 
 func (p *YandexPipe) flushOutbound(ctx context.Context) error {
-
 	p.flushMu.Lock()
 	defer p.flushMu.Unlock()
 

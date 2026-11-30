@@ -1,6 +1,7 @@
 package app
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"net/url"
@@ -11,6 +12,10 @@ import (
 const (
 	URLScheme      = "shampoore"
 	advancedPrefix = "a."
+
+	transportPayloadParam = "t64"
+
+	maxTransportPayloadBytes = 1 << 20
 )
 
 func ParseSource(src string) (*Settings, error) {
@@ -91,6 +96,25 @@ func ParseURL(raw string) (*Settings, error) {
 	if err != nil {
 		return nil, fmt.Errorf("app: decode transport %q: %w", kind, err)
 	}
+	if payload := strings.TrimSpace(q.Get(transportPayloadParam)); payload != "" {
+		if len(payload) > maxTransportPayloadBytes*4/3+8 {
+			return nil, fmt.Errorf("app: transport payload is too large")
+		}
+		decoded, decodeErr := base64.RawURLEncoding.DecodeString(payload)
+		if decodeErr != nil {
+			return nil, fmt.Errorf("app: decode transport payload: %w", decodeErr)
+		}
+		if len(decoded) > maxTransportPayloadBytes {
+			return nil, fmt.Errorf("app: transport payload is too large (%d > %d bytes)", len(decoded), maxTransportPayloadBytes)
+		}
+		var obj map[string]json.RawMessage
+		if err := json.Unmarshal(decoded, &obj); err != nil {
+			return nil, fmt.Errorf("app: transport payload must be a JSON object: %w", err)
+		}
+		data = mergeTransportPayload(data, decoded)
+	}
+
+	data = SanitizeClientTransport(data)
 	s.SetTransportData(kind, data)
 	if err := s.Advanced.ValidateAgainstDefaults(d.Defaults); err != nil {
 		return nil, fmt.Errorf("app: advanced: %w", err)
@@ -128,9 +152,15 @@ func EncodeURL(s *Settings) (string, error) {
 		q.Set("exit_node_id", s.ExitNodeID)
 	}
 
-	if err := d.EncodeLink(s.Transport, q); err != nil {
+	transport := SanitizeClientTransport(s.Transport)
+	if err := d.EncodeLink(transport, q); err != nil {
 		return "", fmt.Errorf("app: encode transport %q: %w", kind, err)
 	}
+	payload, err := d.ClientPayload(transport)
+	if err != nil {
+		return "", fmt.Errorf("app: filter client transport %q: %w", kind, err)
+	}
+	encodeTransportPayload(payload, q)
 
 	for k, v := range s.Advanced {
 		if k == "" || v == nil {
@@ -144,6 +174,54 @@ func EncodeURL(s *Settings) (string, error) {
 		out += "#" + url.PathEscape(s.Name)
 	}
 	return out, nil
+}
+
+func encodeTransportPayload(raw json.RawMessage, q url.Values) {
+	if len(raw) == 0 {
+		return
+	}
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &obj); err != nil || len(obj) == 0 {
+		return
+	}
+	missing := make(map[string]json.RawMessage)
+	for key, value := range obj {
+		if !q.Has(key) {
+			missing[key] = value
+		}
+	}
+	if len(missing) == 0 {
+		return
+	}
+	payload, err := json.Marshal(missing)
+	if err != nil || len(payload) > maxTransportPayloadBytes {
+		return
+	}
+	q.Set(transportPayloadParam, base64.RawURLEncoding.EncodeToString(payload))
+}
+
+func mergeTransportPayload(data, payload json.RawMessage) json.RawMessage {
+	var merged map[string]json.RawMessage
+	if len(data) > 0 {
+		if err := json.Unmarshal(data, &merged); err != nil {
+			merged = nil
+		}
+	}
+	if merged == nil {
+		merged = make(map[string]json.RawMessage)
+	}
+	var patch map[string]json.RawMessage
+	if err := json.Unmarshal(payload, &patch); err != nil {
+		return data
+	}
+	for key, value := range patch {
+		merged[key] = value
+	}
+	out, err := json.Marshal(merged)
+	if err != nil {
+		return data
+	}
+	return out
 }
 
 func EncodeValue(v any) string {
@@ -169,6 +247,24 @@ func EncodeValue(v any) string {
 	default:
 		return fmt.Sprint(v)
 	}
+}
+
+func NormalizeSchemeURL(value, scheme string) string {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return ""
+	}
+	if strings.HasPrefix(value, "://") {
+		value = strings.TrimSpace(strings.TrimPrefix(value, "://"))
+	}
+	if value == "" || strings.Contains(value, "://") {
+		return value
+	}
+	scheme = strings.TrimSpace(strings.TrimSuffix(scheme, "://"))
+	if scheme == "" {
+		return value
+	}
+	return scheme + "://" + value
 }
 
 func NormalizeWSURL(domain string) string {
@@ -205,8 +301,4 @@ func HostOnly(domain string) string {
 		domain = strings.TrimPrefix(domain, prefix)
 	}
 	return strings.TrimSuffix(domain, "/")
-}
-
-func SiteAddress(domain string) string {
-	return HostOnly(domain)
 }

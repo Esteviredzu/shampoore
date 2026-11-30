@@ -17,6 +17,23 @@ type topology struct {
 	user   panelstore.User
 }
 
+func testRouteTransport(kind string) []byte {
+	switch kind {
+	case TransportRawWS:
+		return []byte(`{"server_url":"wss://ws.example.com"}`)
+	case TransportSilo:
+		return []byte(`{"endpoint":"s3.example.com"}`)
+	case TransportLiveKit:
+		return []byte(`{"signal_url":"wss://lk.example.com","room":"room-1"}`)
+	case "jellyfin":
+		return []byte(`{"url":"https://media.example.com"}`)
+	case "yandex":
+		return []byte(`{"hash":"0123456789abcdef0123456789abcdef"}`)
+	default:
+		return nil
+	}
+}
+
 func seedTopology(t *testing.T, store *panelstore.Store) topology {
 	t.Helper()
 	ctx := context.Background()
@@ -24,11 +41,6 @@ func seedTopology(t *testing.T, store *panelstore.Store) topology {
 		Name:    "relay",
 		SSHHost: "203.0.113.10",
 		IsRelay: true,
-		Transports: []panelstore.Transport{
-			{Type: panelstore.TransportRawWS, Domain: "ws.example.com", Enabled: true},
-			{Type: panelstore.TransportSilo, Domain: "s3.example.com", Enabled: true},
-			{Type: panelstore.TransportLiveKit, Domain: "lk.example.com", Enabled: true},
-		},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -42,12 +54,13 @@ func seedTopology(t *testing.T, store *panelstore.Store) topology {
 		t.Fatal(err)
 	}
 	var routes []panelstore.Route
-	for _, kind := range []string{panelstore.TransportRawWS, panelstore.TransportSilo, panelstore.TransportLiveKit} {
+	for _, kind := range []string{TransportRawWS, TransportSilo, TransportLiveKit} {
 		r, err := store.CreateRoute(ctx, panelstore.Route{
 			Name:          "route-" + kind,
-			EntryNodeID:   relay.ID,
+			RelayNodeID:   relay.ID,
 			ExitNodeID:    exit.ID,
 			TransportType: kind,
+			Transport:     testRouteTransport(kind),
 			Enabled:       true,
 		})
 		if err != nil {
@@ -72,7 +85,7 @@ func TestPublicHandlerIsolation(t *testing.T) {
 
 	for _, path := range []string{
 		"/api/nodes", "/api/nodes/1", "/api/routes", "/api/users",
-		"/api/configs", "/api/stats", "/api/system/stats", "/login", "/", "/static/app.js",
+		"/api/templates", "/api/stats", "/api/system/stats", "/login", "/", "/static/app.js",
 	} {
 		rec := perform(public, http.MethodGet, path, "", authRequest())
 		if rec.Code != http.StatusNotFound {
@@ -120,12 +133,12 @@ func TestSubscriptionGeneration(t *testing.T) {
 	if rawTransport["server_url"] != "wss://ws.example.com" {
 		t.Fatalf("raw_ws server_url = %v", rawTransport["server_url"])
 	}
-	if rawTransport["password"] != topo.relay.GeneratedSecrets["raw_ws_password"] {
+	if rawTransport["password"] != rawTransport["raw_ws_password"] {
 		t.Fatalf("raw_ws password = %v", rawTransport["password"])
 	}
 	var siloTransport map[string]any
 	_ = json.Unmarshal(byType["silo"].Transport, &siloTransport)
-	if siloTransport["endpoint"] != "s3.example.com" {
+	if siloTransport["endpoint"] != "https://s3.example.com" {
 		t.Fatalf("silo endpoint = %v", siloTransport["endpoint"])
 	}
 	var lkTransport map[string]any

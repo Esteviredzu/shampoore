@@ -1,7 +1,7 @@
 port: 7880
 rtc:
-  tcp_port: 7881
-  udp_port: 7882
+  tcp_port: {{ index .Ports 1 }}
+  udp_port: {{ index .Ports 2 }}
   use_external_ip: true
 keys:
   "{{ .APIKey }}": "{{ .APISecret }}"

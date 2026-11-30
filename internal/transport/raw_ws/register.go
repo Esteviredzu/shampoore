@@ -12,13 +12,19 @@ import (
 	"github.com/Esteviredzu/shampoore/internal/app"
 	"github.com/Esteviredzu/shampoore/internal/auth"
 	"github.com/Esteviredzu/shampoore/internal/capability"
+	"github.com/Esteviredzu/shampoore/internal/core/security"
 	"github.com/Esteviredzu/shampoore/internal/logging"
 	"github.com/Esteviredzu/shampoore/internal/net/utlsdial"
 	"github.com/Esteviredzu/shampoore/internal/netdial"
+	"github.com/Esteviredzu/shampoore/internal/transport"
 	"github.com/Esteviredzu/shampoore/internal/wsshape"
 )
 
-const defaultMaxRateKBps = 20480
+const (
+	defaultMaxRateKBps = 20480
+
+	defaultRoom = "tunnel-1"
+)
 
 var defaults = app.Values{
 	"mux_flush_ms":              10,
@@ -42,29 +48,44 @@ func init() {
 		Fields: []app.Field{
 			{
 				Key:         "server_url",
-				Label:       "Server URL",
+				Label:       "Домен / Server URL",
 				Type:        app.FieldTypeText,
 				Required:    true,
-				Placeholder: "wss://draw.example.com",
+				Placeholder: "draw.example.com",
+				Hint:        "Public route domain; the wss:// scheme is added automatically",
+			},
+			{
+				Key:         "decoy_repo_url",
+				Label:       "Сайт-заглушка / Decoy repo URL",
+				Type:        app.FieldTypeText,
+				Required:    false,
+				ServerOnly:  true,
+				Placeholder: "https://github.com/owner/site",
+				Hint:        "GitHub repository or .zip archive served as the decoy site on the relay",
 			},
 			{
 				Key:         "room",
 				Label:       "Room ID",
 				Type:        app.FieldTypeText,
-				Required:    true,
+				Required:    false,
+				Advanced:    true,
+				Default:     "tunnel-1",
 				Placeholder: "tunnel-1",
+				Hint:        "Room shared by the client and the exit; keep the default unless you need a custom one",
 			},
 			{
 				Key:      "password",
 				Label:    "Room Password",
 				Type:     app.FieldTypePassword,
 				Required: true,
+				Hint:     "Generated automatically; press the dice to rotate it",
 			},
 			{
 				Key:      "batch",
 				Label:    "Batching",
 				Type:     app.FieldTypeBool,
 				Required: false,
+				Advanced: true,
 				Hint:     "Combine small messages into larger frames",
 			},
 			{
@@ -72,6 +93,7 @@ func init() {
 				Label:    "Padding",
 				Type:     app.FieldTypeBool,
 				Required: false,
+				Advanced: true,
 				Hint:     "Add random padding to hide message sizes",
 			},
 			{
@@ -79,6 +101,7 @@ func init() {
 				Label:    "Allow insecure ws://",
 				Type:     app.FieldTypeBool,
 				Required: false,
+				Advanced: true,
 				Hint:     "Allow plaintext ws:// URLs (encryption stays optional)",
 			},
 			{
@@ -96,6 +119,7 @@ func init() {
 				Label:    "User ID",
 				Type:     app.FieldTypeText,
 				Required: false,
+				Internal: true,
 				Hint:     "Multiuser mode: joins the room <room>-<user_id>",
 			},
 			{
@@ -103,6 +127,7 @@ func init() {
 				Label:    "Multiuser server",
 				Type:     app.FieldTypeBool,
 				Required: false,
+				Internal: true,
 				Hint:     "Server only: run one isolated room session per active user",
 			},
 			{
@@ -178,8 +203,10 @@ func init() {
 				Hint:     "Uplink bandwidth ceiling; 0 disables it (default 0, new routes use 20480)",
 			},
 		},
-		Defaults:     defaults,
-		DefaultRelay: true,
+		Defaults:      defaults,
+		DefaultRelay:  true,
+		DomainField:   "server_url",
+		DefaultScheme: "wss",
 		Caps: app.Capabilities{
 			Relay:     relayProvider{},
 			Multiuser: app.MultiuserConfig{},
@@ -188,6 +215,7 @@ func init() {
 					Key:       "raw_ws_password",
 					Label:     "Raw WS Password",
 					Generator: capability.SecretGenerator{Kind: "hex", Bytes: 32},
+					Aliases:   []string{"password"},
 					Editable:  true,
 				}}
 			}),
@@ -196,6 +224,8 @@ func init() {
 		EncodeURL: encodeURL,
 		Validate:  validate,
 		Build:     build,
+
+		FinalizeRoute: finalizeRoute,
 
 		Aliases:                 []string{"raw_ws"},
 		BuildSubscriptionConfig: buildSubscriptionConfig,
@@ -345,6 +375,12 @@ func build(
 	}
 	applyShapeOverrides(&cfg, s.Advanced)
 
+	cfg.ServerURL = normalizeServerURL(cfg.ServerURL)
+	if strings.TrimSpace(cfg.Room) == "" {
+
+		cfg.Room = defaultRoom
+	}
+
 	if cfg.ServerURL == "" || cfg.Room == "" || cfg.Password == "" {
 		return nil, errors.New("raw_ws: server_url, room and password are required")
 	}
@@ -373,15 +409,23 @@ func build(
 		bypass = append(bypass, netdial.ResolveIPv4(ctx, u.Hostname())...)
 	}
 
-	if role == "server" && cfg.Multiuser {
-		registry, err := buildUserRegistry(cfg.Users)
+	var registry *auth.UserRegistry
+	if role == "server" {
+		if strings.TrimSpace(s.EncryptionPassword) == "" {
+			return nil, errors.New("raw_ws: server encryption_password is required")
+		}
+		registry, err = buildUserRegistry(cfg.Users)
 		if err != nil {
 			return nil, err
 		}
+	}
+
+	if role == "server" && cfg.Multiuser {
 		srv := newMultiServer(cfg, logger, registry, app.Values{
 			"mux_flush_ms":        eff.Int("mux_flush_ms", 20),
 			"mux_flush_threshold": eff.Int("mux_flush_threshold", 12000),
 		})
+		srv.SetEncryptionPassword(s.EncryptionPassword)
 		srv.SetExitNodeID(s.ExitNodeID)
 		logger.Info("raw_ws: multiuser server ready (room=", cfg.Room,
 			" users=", len(cfg.Users), ")")
@@ -393,11 +437,34 @@ func build(
 	}
 
 	t := newTransport(cfg, logger)
-	logger.Info("raw_ws: ready (url=", wsURL, " max_msg=", t.MaxMessageSize(),
+	var tr transport.Transport = t
+	if role == "server" {
+		resolver := auth.NewRegistryPasswordResolver(registry, s.EncryptionPassword)
+		secured, err := security.WrapServerTransport(t, security.ServerWrapOptions{
+			Password:         s.EncryptionPassword,
+			UserID:           cfg.UserID,
+			ResolvePassword:  resolver,
+			RequireHandshake: len(cfg.Users) > 0,
+		}, logger)
+		if err != nil {
+			return nil, fmt.Errorf("raw_ws: wrap encryption: %w", err)
+		}
+		tr = secured
+	} else {
+		secured, err := security.WrapClientTransport(t, s.EncryptionPassword, cfg.UserID, logger)
+		if err != nil {
+			return nil, fmt.Errorf("raw_ws: wrap encryption: %w", err)
+		}
+		tr = secured
+	}
+	if strings.TrimSpace(s.EncryptionPassword) != "" {
+		logger.Info("raw_ws: XChaCha20-Poly1305 encryption enabled")
+	}
+	logger.Info("raw_ws: ready (url=", wsURL, " max_msg=", tr.MaxMessageSize(),
 		" batch=", cfg.Batch, " padding=", cfg.Padding, " user=", cfg.UserID, ")")
 
 	return &app.BuildResult{
-		Transport:   t,
+		Transport:   tr,
 		BypassHosts: bypass,
 	}, nil
 }
@@ -409,8 +476,11 @@ func validate(raw json.RawMessage) error {
 			return err
 		}
 	}
-	if strings.TrimSpace(cfg.ServerURL) == "" || strings.TrimSpace(cfg.Room) == "" || strings.TrimSpace(cfg.Password) == "" {
-		return errors.New("raw_ws: server_url, room and password are required")
+	if strings.TrimSpace(cfg.ServerURL) == "" {
+		return errors.New("raw_ws: server_url is required")
+	}
+	if strings.TrimSpace(cfg.Password) == "" {
+		return errors.New("raw_ws: password is required")
 	}
 	return validateSecureServerURL(cfg.ServerURL, cfg.AllowInsecureWS)
 }
@@ -444,11 +514,8 @@ func defaultShape() ShapeConfig {
 }
 
 func routeRoom(p app.RouteParams) string {
-	if p.RouteID > 0 {
-		return "route-" + strconv.FormatInt(p.RouteID, 10)
-	}
-	if name := strings.TrimSpace(p.RouteName); name != "" {
-		return name
+	if p.RouteID > 0 || strings.TrimSpace(p.RouteName) != "" {
+		return p.Namespace()
 	}
 	return "route"
 }
@@ -507,5 +574,59 @@ func rawWSSettings(cfg Config, p app.RouteParams, server bool) (app.Settings, er
 	}
 	out.ExitNodeID = p.ExitNodeID
 	out.EncryptionPassword = p.Secret("encryption_password")
+	return out, nil
+}
+
+func normalizeServerURL(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	return app.NormalizeWSURL(raw)
+}
+
+func stringField(obj map[string]any, key string) string {
+	value, _ := obj[key].(string)
+	return value
+}
+
+func finalizeRoute(ctx app.RouteContext, raw json.RawMessage) (json.RawMessage, error) {
+	var obj map[string]any
+	if err := json.Unmarshal(raw, &obj); err != nil {
+		return nil, fmt.Errorf("raw_ws: finalize route transport: %w", err)
+	}
+	room := strings.TrimSpace(stringField(obj, "room"))
+	explicitRoom := room != ""
+	if room == "" {
+		room = routeRoom(ctx)
+	}
+	if ctx.SubRouteID > 0 && ctx.SubRouteID != ctx.RouteID {
+
+		if explicitRoom && room != ctx.Namespace() {
+			suffix := "-m" + strconv.FormatInt(ctx.RouteID, 10) + "-" + strconv.FormatInt(ctx.SubRouteID, 10)
+			if !strings.HasSuffix(room, suffix) {
+				room += suffix
+			}
+		}
+	}
+	obj["room"] = room
+
+	if serverURL := strings.TrimSpace(stringField(obj, "server_url")); serverURL != "" {
+		obj["server_url"] = normalizeServerURL(serverURL)
+	}
+	if ctx.Role == app.RouteRoleSubscription {
+		if userID := strings.TrimSpace(ctx.UserID); userID != "" {
+			obj["user_id"] = userID
+		}
+	}
+	for key, value := range obj {
+		if text, ok := value.(string); ok && strings.TrimSpace(text) == "" {
+			delete(obj, key)
+		}
+	}
+	out, err := json.Marshal(obj)
+	if err != nil {
+		return nil, fmt.Errorf("raw_ws: encode finalized route transport: %w", err)
+	}
 	return out, nil
 }

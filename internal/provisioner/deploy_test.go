@@ -18,6 +18,7 @@ import (
 type fakeStore struct {
 	nodes    []panelstore.Node
 	routes   []panelstore.Route
+	users    []panelstore.User
 	bindings map[string][]int64
 }
 
@@ -48,6 +49,8 @@ func (f *fakeStore) GetSettings(context.Context) (panelstore.Settings, error) {
 	return panelstore.DefaultSettings(), nil
 }
 
+func (f *fakeStore) ListUsers(context.Context) ([]panelstore.User, error) { return f.users, nil }
+
 func (f *fakeStore) ListGeoRuleBindings(context.Context) (map[string][]int64, error) {
 	return f.bindings, nil
 }
@@ -68,6 +71,8 @@ func (f *fakeRemote) Run(_ context.Context, cmd string) (string, error) {
 	switch {
 	case cmd == "id -u":
 		return "0\n", nil
+	case strings.HasPrefix(cmd, "sha256sum "):
+		return f.hashOutput(cmd), nil
 	case strings.Contains(cmd, "docker --version"):
 		return "Docker version 27.0.0\n", nil
 	case strings.Contains(cmd, "compose version"):
@@ -75,6 +80,30 @@ func (f *fakeRemote) Run(_ context.Context, cmd string) (string, error) {
 	default:
 		return "ok\n", nil
 	}
+}
+
+func (f *fakeRemote) hashOutput(cmd string) string {
+	byName := make(map[string]File, len(f.uploads))
+	for _, file := range f.uploads {
+		byName[file.Name] = file
+	}
+	var lines []string
+	for _, token := range strings.Fields(strings.TrimPrefix(cmd, "sha256sum ")) {
+		path := strings.Trim(token, "'")
+		name := ""
+		switch {
+		case strings.HasPrefix(path, "/opt/shampoore/"):
+			name = strings.TrimPrefix(path, "/opt/shampoore/")
+		case strings.HasPrefix(path, "/var/lib/shampoore/"):
+			name = strings.TrimPrefix(path, "/var/lib/shampoore/")
+		}
+		file, ok := byName[name]
+		if !ok {
+			continue
+		}
+		lines = append(lines, fileSHA256(file.Data)+"  "+path)
+	}
+	return strings.Join(lines, "\n") + "\n"
 }
 
 func (f *fakeRemote) Upload(_ context.Context, dir string, files []File, _ bool) error {
@@ -141,9 +170,6 @@ func exitFixture() (panelstore.Node, panelstore.Node, panelstore.Route) {
 		Name:             "relay",
 		IsRelay:          true,
 		GeneratedSecrets: secretsFor("relay"),
-		Transports: []panelstore.Transport{
-			{Type: panelstore.TransportRawWS, Domain: "ws.example.com", Enabled: true},
-		},
 	}
 	exit := panelstore.Node{
 		ID:               2,
@@ -158,9 +184,10 @@ func exitFixture() (panelstore.Node, panelstore.Node, panelstore.Route) {
 	route := panelstore.Route{
 		ID:            7,
 		Name:          "route-7",
-		EntryNodeID:   relay.ID,
+		RelayNodeID:   relay.ID,
 		ExitNodeID:    exit.ID,
-		TransportType: panelstore.TransportRawWS,
+		TransportType: TransportRawWS,
+		Transport:     testTransport(TransportRawWS, "ws.example.com"),
 		Enabled:       true,
 	}
 	return relay, exit, route
@@ -184,7 +211,7 @@ func TestDeployNodeOverFakeSSH(t *testing.T) {
 	if !result.Success {
 		t.Fatalf("deploy failed: %+v", result)
 	}
-	if remote.dir != "/opt/shampoore" {
+	if remote.dir != "/var/lib/shampoore" {
 		t.Fatalf("upload dir = %q", remote.dir)
 	}
 	joined := ""
@@ -212,6 +239,25 @@ func TestDeployNodeOverFakeSSH(t *testing.T) {
 	if !forceRecreate {
 		t.Fatalf("compose up did not force recreation: %v", remote.commands)
 	}
+	if !commandContains(remote.commands, "rm -rf /opt/shampoore/rules /var/lib/shampoore/configs") {
+		t.Fatalf("deploy did not clean stale exit configs: %v", remote.commands)
+	}
+	var sawCompose, sawConfig bool
+	for _, file := range remote.uploads {
+		switch file.Name {
+		case "docker-compose.yml":
+			if strings.Contains(string(file.Data), "--configs-dir=/var/lib/shampoore/configs") {
+				sawCompose = true
+			}
+		case "configs/route-7.json":
+			if strings.Contains(string(file.Data), `"enabled": true`) {
+				sawConfig = true
+			}
+		}
+	}
+	if !sawCompose || !sawConfig {
+		t.Fatalf("exit deploy missing configs-dir/enabled config: compose=%v config=%v", sawCompose, sawConfig)
+	}
 }
 
 func TestDeployNodeCreatesSiloBucket(t *testing.T) {
@@ -223,11 +269,13 @@ func TestDeployNodeCreatesSiloBucket(t *testing.T) {
 		SSHPort:          22,
 		IsRelay:          true,
 		GeneratedSecrets: secretsFor("silo"),
-		Transports: []panelstore.Transport{
-			{Type: panelstore.TransportSilo, Domain: "s3.example.com", Enabled: true},
-		},
 	}
-	store := &fakeStore{nodes: []panelstore.Node{relay}}
+	exit := panelstore.Node{ID: 2, Name: "exit", IsExit: true}
+	route := panelstore.Route{
+		ID: 21, Name: "silo-route", RelayNodeID: relay.ID, ExitNodeID: exit.ID,
+		TransportType: TransportSilo, Transport: testTransport(TransportSilo, "s3.example.com"), Enabled: true,
+	}
+	store := &fakeStore{nodes: []panelstore.Node{relay, exit}, routes: []panelstore.Route{route}}
 	remote := &fakeRemote{}
 	p := New(store, Options{
 		LocalBinDir: writeFakeBinaries(t),
@@ -236,8 +284,7 @@ func TestDeployNodeCreatesSiloBucket(t *testing.T) {
 	if _, err := p.DeployNode(context.Background(), relay); err != nil {
 		t.Fatalf("deploy: %v", err)
 	}
-	bucket := relay.GeneratedSecrets["s3_bucket"]
-	want := "docker exec shampoore-silo mkdir -p '/data/" + bucket + "'"
+	want := "docker exec shampoore-relay-route-21 mkdir -p '/data/bucket-test'"
 	found := false
 	for _, cmd := range remote.commands {
 		if strings.Contains(cmd, want) {
@@ -287,9 +334,6 @@ func TestDeployNodeInstallsDocker(t *testing.T) {
 		SSHPort:          22,
 		IsRelay:          true,
 		GeneratedSecrets: secretsFor("relay"),
-		Transports: []panelstore.Transport{
-			{Type: panelstore.TransportRawWS, Domain: "ws.example.com", Enabled: true},
-		},
 	}
 	store := &fakeStore{nodes: []panelstore.Node{relay}}
 	remote := &fakeRemote{failOnce: map[string]bool{"docker --version": true}}
@@ -406,9 +450,6 @@ func TestDeployRelayUploadsAgentAndStartsHeartbeat(t *testing.T) {
 		IsRelay:          true,
 		NodeSecret:       "relay-secret",
 		GeneratedSecrets: secretsFor("relay"),
-		Transports: []panelstore.Transport{
-			{Type: panelstore.TransportRawWS, Domain: "ws.example.com", Enabled: true},
-		},
 	}
 	store := &fakeStore{nodes: []panelstore.Node{relay}}
 	remote := &fakeRemote{}

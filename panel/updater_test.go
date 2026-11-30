@@ -241,7 +241,6 @@ func newUpdaterTestAPI(t *testing.T, opts ...Option) (*API, string) {
 		&fakeManager{},
 		logging.New("panel-update-test", false),
 		"secret-token",
-		dir,
 		nil,
 		"",
 		base...,

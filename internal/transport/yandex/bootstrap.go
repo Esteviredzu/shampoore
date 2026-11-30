@@ -18,8 +18,11 @@ import (
 	"github.com/Esteviredzu/shampoore/internal/net/utlsdial"
 )
 
-const (
+var (
 	boardOrigin = "https://boards.yandex.ru"
+)
+
+const (
 	httpTimeout = 20 * time.Second
 )
 
@@ -35,6 +38,7 @@ type Credentials struct {
 }
 
 func Bootstrap(ctx context.Context, hash, utlsProfile string) (*Credentials, error) {
+	hash = NormalizeBoardHash(hash)
 	if !isValidHash(hash) {
 		return nil, fmt.Errorf("invalid board hash: %q", hash)
 	}

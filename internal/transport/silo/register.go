@@ -31,15 +31,18 @@ func init() {
 		DisplayName: "Silo S3",
 		Description: "Tunnel over Silo object storage",
 		Fields: []app.Field{
-			{Key: "endpoint", Label: "S3 Endpoint", Type: app.FieldTypeText, Required: true, Placeholder: "s3.kakaobaobab.casa"},
+			{Key: "endpoint", Label: "Домен / Endpoint", Type: app.FieldTypeText, Required: true, Placeholder: "s3.kakaobaobab.casa"},
 			{Key: "bucket", Label: "Bucket Name", Type: app.FieldTypeText, Required: true},
 			{Key: "access_key", Label: "Access Key", Type: app.FieldTypeText, Required: true},
 			{Key: "secret_key", Label: "Secret Key", Type: app.FieldTypePassword, Required: true},
 			{Key: "utls_profile", Label: "uTLS Profile", Type: app.FieldTypeText, Required: false, Advanced: true, Options: utlsdial.SupportedProfiles(), Placeholder: "chrome", Hint: "chrome (default), random, firefox, safari, ios, edge"},
-			{Key: "user_id", Label: "User ID", Type: app.FieldTypeText, Required: false, Hint: "Isolate objects under <tunnel_id>/users/<user_id>/"},
-			{Key: "multiuser", Label: "Multiuser server", Type: app.FieldTypeBool, Required: false, Hint: "Server only: serve every <tunnel_id>/users/<user_id>/ prefix"},
+			{Key: "user_id", Label: "User ID", Type: app.FieldTypeText, Required: false, Internal: true, Hint: "Isolate objects under <tunnel_id>/users/<user_id>/"},
+			{Key: "use_ssl", Label: "Use SSL", Type: app.FieldTypeBool, Required: false, Internal: true, Default: "true", Hint: "Derived from the endpoint scheme; never shown in the panel"},
+			{Key: "multiuser", Label: "Multiuser server", Type: app.FieldTypeBool, Required: false, Internal: true, Hint: "Server only: serve every <tunnel_id>/users/<user_id>/ prefix"},
 		},
-		Defaults: defaults,
+		Defaults:      defaults,
+		DomainField:   "endpoint",
+		DefaultScheme: "https",
 		Caps: app.Capabilities{
 			Relay:     relayProvider{},
 			Multiuser: app.MultiuserConfig{},
@@ -49,20 +52,21 @@ func init() {
 						Key:       "minio_root_user",
 						Label:     "MinIO Root User",
 						Generator: capability.SecretGenerator{Kind: "hex", Bytes: 6, Prefix: "shampoore-"},
-						Aliases:   []string{"s3_access_key"},
+						Aliases:   []string{"s3_access_key", "access_key"},
 						Editable:  true,
 					},
 					{
 						Key:       "minio_root_password",
 						Label:     "MinIO Root Password",
 						Generator: capability.SecretGenerator{Kind: "hex", Bytes: 24},
-						Aliases:   []string{"s3_secret_key"},
+						Aliases:   []string{"s3_secret_key", "secret_key"},
 						Editable:  true,
 					},
 					{
 						Key:       "s3_bucket",
 						Label:     "S3 Bucket",
 						Generator: capability.SecretGenerator{Kind: "hex", Bytes: 4, Prefix: "shampoore-"},
+						Aliases:   []string{"bucket"},
 						Editable:  true,
 					},
 				}
@@ -84,11 +88,26 @@ func init() {
 	}
 }
 
-func wrapEncryption(inner transport.Pipe, password, role string, logger logging.ContextLogger) (transport.Pipe, error) {
-	if password == "" {
-		return inner, nil
+func wrapEncryptionForUser(inner transport.Pipe, password, role, userID string, logger logging.ContextLogger) (transport.Pipe, error) {
+	if strings.TrimSpace(password) == "" {
+		return nil, errors.New("silo: encryption_password is required")
 	}
-	return security.WrapPipeWithRole(inner, password, role, logger)
+	if role == "server" {
+		return security.WrapServerPipe(inner, security.ServerWrapOptions{
+			Password: password,
+			UserID:   userID,
+		}, logger)
+	}
+	return security.WrapClientPipe(inner, password, userID, logger)
+}
+
+func wrapServerPipeForUser(inner transport.Pipe, password, userID string, resolver func(string) (string, error), logger logging.ContextLogger) (transport.Pipe, error) {
+	return security.WrapServerPipe(inner, security.ServerWrapOptions{
+		Password:         password,
+		UserID:           userID,
+		ResolvePassword:  resolver,
+		RequireHandshake: true,
+	}, logger)
 }
 
 func build(
@@ -112,11 +131,14 @@ func build(
 	}
 
 	password := s.EncryptionPassword
-	if cfg.EncryptionPassword != "" {
-		if password != "" && password != cfg.EncryptionPassword {
-			return nil, errors.New("silo: settings and transport encryption passwords differ")
-		}
+	if cfg.EncryptionPassword != "" && strings.TrimSpace(password) == "" {
 		password = cfg.EncryptionPassword
+	}
+	if cfg.EncryptionPassword != "" && password != cfg.EncryptionPassword {
+		logger.Debug("silo: settings encryption password overrides the legacy transport field")
+	}
+	if strings.TrimSpace(password) == "" {
+		return nil, errors.New("silo: encryption_password is required")
 	}
 
 	host := cfg.Endpoint
@@ -159,12 +181,12 @@ func build(
 	}
 
 	var secured transport.Pipe = pipe
+	wrapped, err := wrapEncryptionForUser(pipe, password, role, cfg.UserID, logger)
+	if err != nil {
+		return nil, fmt.Errorf("silo: wrap encryption: %w", err)
+	}
+	secured = wrapped
 	if password != "" {
-		wrapped, err := wrapEncryption(pipe, password, role, logger)
-		if err != nil {
-			return nil, fmt.Errorf("silo: wrap encryption: %w", err)
-		}
-		secured = wrapped
 		logger.Info("silo: XChaCha20-Poly1305 encryption enabled")
 	}
 
@@ -210,14 +232,9 @@ func encodeURL(raw json.RawMessage, q url.Values) error {
 	if cfg.UTLSProfile != "" {
 		q.Set("utls_profile", cfg.UTLSProfile)
 	}
-	if cfg.EncryptionPassword != "" {
-		q.Set("encryption_password", cfg.EncryptionPassword)
-	}
+
 	if cfg.UserID != "" {
 		q.Set("user_id", cfg.UserID)
-	}
-	if cfg.Multiuser {
-		q.Set("multiuser", "1")
 	}
 	return nil
 }
@@ -233,11 +250,8 @@ func validate(raw json.RawMessage) error {
 }
 
 func routeTunnelID(p app.RouteParams) string {
-	if p.RouteID > 0 {
-		return "route-" + strconv.FormatInt(p.RouteID, 10)
-	}
-	if name := strings.TrimSpace(p.RouteName); name != "" {
-		return name
+	if p.RouteID > 0 || strings.TrimSpace(p.RouteName) != "" {
+		return p.Namespace()
 	}
 	return "route"
 }

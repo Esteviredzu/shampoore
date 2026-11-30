@@ -1,6 +1,7 @@
 package panelstore
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/url"
@@ -10,16 +11,6 @@ import (
 )
 
 const (
-	TransportRawWS   = "raw_ws"
-	TransportSilo    = "silo"
-	TransportLiveKit = "livekit"
-	TransportMulti   = "multi"
-
-	MultiStrategyBond    = "bond"
-	MultiStrategyFlowMux = "flowmux"
-
-	EncryptionCipherName = "XChaCha20-Poly1305"
-
 	NodeStatusNew       = "new"
 	NodeStatusDeploying = "deploying"
 	NodeStatusDeployed  = "deployed"
@@ -33,13 +24,6 @@ var (
 	ErrConflict = errors.New("panelstore: conflict")
 	ErrInvalid  = errors.New("panelstore: invalid")
 )
-
-type Transport struct {
-	Type         string `json:"type"`
-	Domain       string `json:"domain"`
-	DecoyRepoURL string `json:"decoy_repo_url,omitempty"`
-	Enabled      bool   `json:"enabled"`
-}
 
 func normalizeNodeIDs(in []int64) ([]int64, error) {
 	out := make([]int64, 0, len(in))
@@ -76,11 +60,10 @@ type Node struct {
 	SSHPassword      string            `json:"ssh_password,omitempty"`
 	IsRelay          bool              `json:"is_relay"`
 	IsExit           bool              `json:"is_exit"`
-	Transports       []Transport       `json:"transports"`
+	NeedsDeploy      bool              `json:"needs_deploy"`
+	ConfigRevision   int64             `json:"config_revision"`
 	NodeSecret       string            `json:"node_secret"`
 	GeneratedSecrets map[string]string `json:"-"`
-	Secrets          map[string]string `json:"secrets,omitempty"`
-	EncryptionCipher string            `json:"encryption_cipher,omitempty"`
 	Status           string            `json:"status"`
 	LastError        string            `json:"last_error,omitempty"`
 	CPUPercent       float64           `json:"cpu_percent"`
@@ -92,42 +75,126 @@ type Node struct {
 	UpdatedAt        time.Time         `json:"updated_at"`
 }
 
-func (n Node) EnabledTransport(kind string) (Transport, bool) {
-	for _, tr := range n.Transports {
-		if tr.Enabled && tr.Type == kind && strings.TrimSpace(tr.Domain) != "" {
-			return tr, true
-		}
+func (n Node) MarshalJSON() ([]byte, error) {
+	type nodeAlias Node
+	authMode := ""
+	switch {
+	case strings.TrimSpace(n.SSHPrivateKey) != "":
+		authMode = "key"
+	case strings.TrimSpace(n.SSHPassword) != "":
+		authMode = "password"
 	}
-	return Transport{}, false
+	return json.Marshal(struct {
+		nodeAlias
+		SSHPrivateKey string `json:"ssh_private_key,omitempty"`
+		SSHPassword   string `json:"ssh_password,omitempty"`
+		NodeSecret    string `json:"node_secret,omitempty"`
+		SSHAuthMode   string `json:"ssh_auth_mode,omitempty"`
+	}{
+		nodeAlias:   nodeAlias(n),
+		SSHAuthMode: authMode,
+	})
+}
+
+func (n *Node) UnmarshalJSON(data []byte) error {
+	type nodeAlias Node
+	var wire struct {
+		*nodeAlias
+		SSHPrivateKey string `json:"ssh_private_key"`
+		SSHPassword   string `json:"ssh_password"`
+		NodeSecret    string `json:"node_secret"`
+	}
+	wire.nodeAlias = (*nodeAlias)(n)
+	if err := json.Unmarshal(data, &wire); err != nil {
+		return err
+	}
+	n.SSHPrivateKey = wire.SSHPrivateKey
+	n.SSHPassword = wire.SSHPassword
+	n.NodeSecret = wire.NodeSecret
+	return nil
+}
+
+type RouteSubflow struct {
+	Type        string          `json:"type"`
+	Transport   json.RawMessage `json:"transport,omitempty"`
+	Advanced    map[string]any  `json:"advanced,omitempty"`
+	RelayNodeID int64           `json:"relay_node_id,omitempty"`
+	RateLimitKB int             `json:"rate_limit_kb,omitempty"`
+
+	SubRouteID   int64  `json:"sub_route_id,omitempty"`
+	SubRouteName string `json:"-"`
 }
 
 type Route struct {
-	ID            int64   `json:"id"`
-	Name          string  `json:"name"`
-	EntryNodeID   int64   `json:"entry_node_id"`
-	ExitNodeID    int64   `json:"exit_node_id"`
-	TransportType string  `json:"transport_type"`
-	MultiStrategy string  `json:"multi_strategy,omitempty"`
-	SubRouteIDs   []int64 `json:"sub_route_ids"`
-	Enabled       bool    `json:"enabled"`
+	ID            int64           `json:"id"`
+	Name          string          `json:"name"`
+	ExitNodeID    int64           `json:"exit_node_id"`
+	RelayNodeID   int64           `json:"relay_node_id,omitempty"`
+	TransportType string          `json:"transport_type"`
+	MultiStrategy string          `json:"multi_strategy,omitempty"`
+	Transport     json.RawMessage `json:"transport,omitempty"`
+	Transports    []RouteSubflow  `json:"transports,omitempty"`
+	SubRouteIDs   []int64         `json:"sub_route_ids"`
+	UserID        string          `json:"user_id,omitempty"`
+	Enabled       bool            `json:"enabled"`
+
+	Topology    string          `json:"topology,omitempty"`
+	DeployNodes []RouteNodeView `json:"deploy_nodes,omitempty"`
+
+	InMulti      bool              `json:"in_multi,omitempty"`
+	MultiParents []RouteParentView `json:"multi_parents,omitempty"`
+}
+
+type RouteParentView struct {
+	ID     int64  `json:"id"`
+	Name   string `json:"name"`
+	Type   string `json:"transport_type,omitempty"`
+	Active bool   `json:"enabled"`
+}
+
+type RouteNodeView struct {
+	ID          int64     `json:"id"`
+	Name        string    `json:"name"`
+	Role        string    `json:"role"`
+	Status      string    `json:"status"`
+	NeedsDeploy bool      `json:"needs_deploy"`
+	LastError   string    `json:"last_error,omitempty"`
+	UpdatedAt   time.Time `json:"updated_at,omitempty"`
+}
+
+func (r *Route) UnmarshalJSON(data []byte) error {
+	type routeAlias Route
+	tmp := struct {
+		*routeAlias
+		EntryNodeID int64 `json:"entry_node_id"`
+	}{routeAlias: (*routeAlias)(r)}
+	if err := json.Unmarshal(data, &tmp); err != nil {
+		return err
+	}
+	if r.RelayNodeID == 0 && tmp.EntryNodeID != 0 {
+		r.RelayNodeID = tmp.EntryNodeID
+	}
+	return nil
 }
 
 const UserOnlineWindow = 45 * time.Second
 
 type User struct {
-	ID                string    `json:"id"`
-	Name              string    `json:"name"`
-	SubToken          string    `json:"sub_token"`
-	Enabled           bool      `json:"enabled"`
-	ExpiresAt         time.Time `json:"expires_at,omitempty"`
-	TrafficLimitBytes int64     `json:"traffic_limit_bytes"`
-	UsedUploadBytes   int64     `json:"used_upload_bytes"`
-	UsedDownloadBytes int64     `json:"used_download_bytes"`
-	AllowedRouteIDs   []int64   `json:"allowed_route_ids"`
+	ID                 string    `json:"id"`
+	Name               string    `json:"name"`
+	SubToken           string    `json:"sub_token"`
+	EncryptionPassword string    `json:"encryption_password,omitempty"`
+	Enabled            bool      `json:"enabled"`
+	ExpiresAt          time.Time `json:"expires_at,omitempty"`
+	TrafficLimitBytes  int64     `json:"traffic_limit_bytes"`
+	UsedUploadBytes    int64     `json:"used_upload_bytes"`
+	UsedDownloadBytes  int64     `json:"used_download_bytes"`
+	AllowedRouteIDs    []int64   `json:"allowed_route_ids"`
 
 	MaxSpeedKBps int64     `json:"max_speed_kbps"`
 	LastSeenAt   time.Time `json:"last_seen_at,omitempty"`
 	LastSeenNode int64     `json:"last_seen_node,omitempty"`
+	IsService    bool      `json:"is_service,omitempty"`
 }
 
 func (u User) UsedBytes() int64 { return u.UsedUploadBytes + u.UsedDownloadBytes }
@@ -168,37 +235,6 @@ type TrafficDelta struct {
 	UserID        string `json:"user_id"`
 	UploadBytes   int64  `json:"upload_bytes"`
 	DownloadBytes int64  `json:"download_bytes"`
-}
-
-func normalizeTransports(in []Transport, policy TransportPolicy) ([]Transport, error) {
-	out := make([]Transport, 0, len(in))
-	seen := make(map[string]struct{}, len(in))
-	for _, tr := range in {
-		kind := strings.TrimSpace(tr.Type)
-		domain := strings.TrimSpace(tr.Domain)
-		if !policy.Known(kind) {
-			return nil, invalidf("unsupported transport type %q", tr.Type)
-		}
-		if tr.Enabled && domain == "" {
-			return nil, invalidf("transport %q requires a domain", kind)
-		}
-		if _, ok := seen[kind]; ok {
-			return nil, invalidf("duplicate transport type %q", kind)
-		}
-		decoyURL, err := normalizeDecoyRepoURL(kind, tr.DecoyRepoURL, policy)
-		if err != nil {
-			return nil, err
-		}
-		seen[kind] = struct{}{}
-		out = append(out, Transport{Type: kind, Domain: domain, DecoyRepoURL: decoyURL, Enabled: tr.Enabled})
-	}
-	sort.SliceStable(out, func(i, j int) bool {
-		if out[i].Type == out[j].Type {
-			return out[i].Domain < out[j].Domain
-		}
-		return out[i].Type < out[j].Type
-	})
-	return out, nil
 }
 
 func normalizeDecoyRepoURL(kind, raw string, policy TransportPolicy) (string, error) {

@@ -19,6 +19,9 @@ func (relayProvider) RelayUpstream() string { return "relay:8787" }
 
 func (relayProvider) RelaySecrets() []string { return []string{"raw_ws_password"} }
 
+func (relayProvider) RelayPortSpan() int        { return 1 }
+func (relayProvider) RelaySignalPortIndex() int { return 0 }
+
 func (relayProvider) SupportsDecoy() bool { return true }
 
 func (relayProvider) RelayAsset(ctx capability.RelayContext) (capability.RelayAsset, error) {
@@ -26,20 +29,39 @@ func (relayProvider) RelayAsset(ctx capability.RelayContext) (capability.RelayAs
 	if password == "" {
 		return capability.RelayAsset{}, fmt.Errorf("raw_ws: missing raw_ws_password")
 	}
+	name := strings.TrimSpace(ctx.ServiceName)
+	if name == "" {
+		name = "relay"
+	}
+	port := 0
+	if len(ctx.Ports) > 0 {
+		port = ctx.Ports[0]
+	}
+	if port <= 0 {
+		port = 8787
+	}
 	tmpl, err := template.New("raw_ws-relay").Parse(relayComposeTemplate)
 	if err != nil {
 		return capability.RelayAsset{}, err
 	}
 	var buf bytes.Buffer
 	if err := tmpl.Execute(&buf, struct {
+		Name       string
 		Password   string
 		LocalRelay bool
-	}{Password: password, LocalRelay: ctx.LocalRelay}); err != nil {
+		Port       int
+	}{
+		Name:       name,
+		Password:   password,
+		LocalRelay: ctx.LocalRelay,
+		Port:       port,
+	}); err != nil {
 		return capability.RelayAsset{}, err
 	}
 	return capability.RelayAsset{
-		Name:     "relay",
-		Upstream: "relay:8787",
-		Compose:  buf.Bytes(),
+		Name:          name,
+		Upstream:      name + ":8787",
+		LocalUpstream: fmt.Sprintf("127.0.0.1:%d", port),
+		Compose:       buf.Bytes(),
 	}, nil
 }

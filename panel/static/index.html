@@ -8,7 +8,7 @@
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Roboto:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Material+Symbols+Rounded:opsz,wght,FILL,GRAD@20..48,100..700,0..1,-50..200" />
-<link rel="stylesheet" href="styles.css?v=8">
+<link rel="stylesheet" href="styles.css?v=9">
 <script src="https://cdn.jsdelivr.net/npm/qrcode-generator@1.4.4/qrcode.min.js"></script>
 </head>
 <body>
@@ -23,7 +23,6 @@
       <button class="nav-item" type="button" data-panel="routes"><span class="material-symbols-rounded">alt_route</span><span data-lang="nav.routes">Routes</span></button>
       <button class="nav-item" type="button" data-panel="users"><span class="material-symbols-rounded">group</span><span data-lang="nav.users">Users</span></button>
       <button class="nav-item" type="button" data-panel="georules"><span class="material-symbols-rounded">public</span><span data-lang="nav.rules">Geo rules</span></button>
-      <button class="nav-item" type="button" data-panel="configs"><span class="material-symbols-rounded">tune</span><span data-lang="nav.configs">Configurations</span></button>
     </nav>
     <div class="sidebar__footer">
       <div class="sidebar__version">
@@ -92,10 +91,12 @@
       </section>
       <section id="view-nodes" class="panel-view hidden">
         <div class="section-head"><div><h2 data-lang="nodes.title">Servers</h2><p data-lang="nodes.subtitle">Relay accepts client connections. Exit sends traffic to the internet.</p></div><div class="section-actions"><button id="btn-redeploy-all" class="btn btn--tonal" type="button"><span class="material-symbols-rounded">restart_alt</span><span data-lang="nodes.redeployAll">Redeploy all</span></button><button id="btn-add-node" class="btn btn--filled" type="button"><span class="material-symbols-rounded">add</span><span data-lang="nodes.add">Add server</span></button></div></div>
+        <div id="deploy-banner-nodes" class="deploy-banner-wrap hidden"></div>
         <div id="nodes-list" class="node-grid"></div>
       </section>
       <section id="view-routes" class="panel-view hidden">
-        <div class="section-head"><div><h2 data-lang="routes.title">Routes</h2><p data-lang="routes.subtitle">A route connects one Relay to one Exit over a transport.</p></div><div class="section-actions"><button id="btn-refresh-routes" class="btn btn--tonal btn--icon" type="button" data-lang-title="actions.refresh" title="Refresh"><span class="material-symbols-rounded">refresh</span></button><button id="btn-add-route" class="btn btn--filled" type="button"><span class="material-symbols-rounded">add</span><span data-lang="routes.add">Add route</span></button></div></div>
+        <div class="section-head"><div><h2 data-lang="routes.title">Routes</h2><p data-lang="routes.subtitle">A route terminates on an Exit, either directly, through a Relay or an external service.</p></div><div class="section-actions"><button id="btn-refresh-routes" class="btn btn--tonal btn--icon" type="button" data-lang-title="actions.refresh" title="Refresh"><span class="material-symbols-rounded">refresh</span></button><button id="btn-add-route" class="btn btn--filled" type="button"><span class="material-symbols-rounded">add</span><span data-lang="routes.add">Add route</span></button></div></div>
+        <div id="deploy-banner-routes" class="deploy-banner-wrap hidden"></div>
         <div id="routes-list" class="data-list"></div>
       </section>
       <section id="view-users" class="panel-view hidden">
@@ -107,19 +108,14 @@
         <div class="section-head"><div><h2 data-lang="rules.title">Geo rules</h2><p data-lang="rules.subtitle">GeoIP rules and CIDR lists applied to Exit servers.</p></div><div class="section-actions"><button id="btn-refresh-georules" class="btn btn--tonal btn--icon" type="button" data-lang-title="actions.refresh" title="Refresh"><span class="material-symbols-rounded">refresh</span></button><button id="btn-apply-georules" class="btn btn--tonal" type="button"><span class="material-symbols-rounded">published_with_changes</span><span data-lang="rules.applyShort">Apply</span></button><button id="btn-add-georule-url" class="btn btn--tonal" type="button"><span class="material-symbols-rounded">link</span><span data-lang="rules.addByUrl">Add by URL</span></button><button id="btn-add-georule" class="btn btn--filled" type="button"><span class="material-symbols-rounded">add</span><span data-lang="rules.addManual">Add manually</span></button></div></div>
         <div id="georules-list" class="geo-list"></div>
       </section>
-      <section id="view-configs" class="panel-view hidden">
-        <div class="section-head"><div><h2 data-lang="config.title">Configurations</h2><p data-lang="config.subtitle">Advanced: local shampoore-server configs running on this panel host.</p></div><div class="section-actions"><button id="btn-refresh" class="btn btn--tonal btn--icon" type="button" data-lang-title="actions.refresh" title="Refresh"><span class="material-symbols-rounded">refresh</span></button><button id="btn-add" class="btn btn--filled" type="button"><span class="material-symbols-rounded">add</span><span data-lang="config.add">Add config</span></button></div></div>
-        <div class="toolbar"><div class="search-bar"><span class="material-symbols-rounded">search</span><input id="search" type="search" data-lang-placeholder="config.search" placeholder="Search configs…"></div><div class="dropdown" id="sort-dropdown"><button class="btn btn--tonal"><span class="material-symbols-rounded">sort</span><span id="current-sort-label" data-lang="config.sort.name">Sort: Name</span></button><div class="dropdown-menu"><button class="dropdown-item" onclick="changeSort('name')" data-lang="config.sort.name">Name (A-Z)</button><button class="dropdown-item" onclick="changeSort('status')" data-lang="config.sort.status">Status</button></div></div></div>
-        <div id="configs" class="grid"></div>
-        <div id="empty" class="empty hidden"></div>
-      </section>
     </main>
   </div>
   <div id="sidebar-backdrop" class="sidebar-backdrop hidden"></div>
 </div>
 <div id="modal-root" class="modal-root hidden"></div>
 <div id="toasts" class="toasts"></div>
-<script src="lang.js?v=8"></script>
-<script src="app.js?v=8"></script>
+<script src="lang.js?v=10"></script>
+<script src="app.js?v=16"></script>
+<script src="route-standalone.js?v=6"></script>
 </body>
 </html>

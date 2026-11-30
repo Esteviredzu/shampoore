@@ -24,6 +24,9 @@ func (relayProvider) RelaySecrets() []string {
 	return []string{"livekit_api_key", "livekit_api_secret"}
 }
 
+func (relayProvider) RelayPortSpan() int        { return 3 }
+func (relayProvider) RelaySignalPortIndex() int { return 0 }
+
 func (relayProvider) SupportsDecoy() bool { return false }
 
 func (relayProvider) RelayAsset(ctx capability.RelayContext) (capability.RelayAsset, error) {
@@ -32,25 +35,49 @@ func (relayProvider) RelayAsset(ctx capability.RelayContext) (capability.RelayAs
 	if apiKey == "" || apiSecret == "" {
 		return capability.RelayAsset{}, fmt.Errorf("livekit: livekit_api_key and livekit_api_secret are required")
 	}
+	name := strings.TrimSpace(ctx.ServiceName)
+	if name == "" {
+		name = "livekit"
+	}
+	ports := make([]int, 0, 3)
+	for _, port := range ctx.Ports {
+		if port > 0 {
+			ports = append(ports, port)
+		}
+	}
+	if len(ports) < 3 {
+		ports = []int{7880, 7881, 7882}
+	}
+	configFile := "livekit-" + name + ".yaml"
 	compose, err := renderTemplate("livekit-relay", relayComposeTemplate, struct {
+		Name       string
+		ConfigFile string
 		LocalRelay bool
-	}{LocalRelay: ctx.LocalRelay})
+		Ports      []int
+	}{
+		Name:       name,
+		ConfigFile: configFile,
+		LocalRelay: ctx.LocalRelay,
+		Ports:      ports,
+	})
 	if err != nil {
 		return capability.RelayAsset{}, err
 	}
 	config, err := renderTemplate("livekit-config", livekitTemplate, struct {
 		APIKey    string
 		APISecret string
-	}{APIKey: apiKey, APISecret: apiSecret})
+		Ports     []int
+	}{APIKey: apiKey, APISecret: apiSecret, Ports: ports})
 	if err != nil {
 		return capability.RelayAsset{}, err
 	}
 	return capability.RelayAsset{
-		Name:     "livekit",
-		Upstream: "livekit:7880",
-		Compose:  compose,
+		Name:          name,
+		Upstream:      name + ":7880",
+		LocalUpstream: fmt.Sprintf("127.0.0.1:%d", ports[0]),
+		Compose:       compose,
 		Files: []capability.Asset{{
-			Name: "livekit.yaml",
+			Name: configFile,
 			Mode: 0o600,
 			Data: config,
 		}},

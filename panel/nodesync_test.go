@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"strings"
 	"testing"
 	"time"
 
@@ -38,11 +39,23 @@ func TestNodeSyncTrafficAndUsers(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
 		t.Fatal(err)
 	}
-	if resp.NodeID != topo.exit.ID || len(resp.Users) != 1 {
+	if resp.NodeID != topo.exit.ID {
 		t.Fatalf("sync response = %+v", resp)
 	}
-	if len(resp.Users[0].AllowedExits) != 1 || resp.Users[0].AllowedExits[0] != itoa(topo.exit.ID) {
-		t.Fatalf("allowed exits = %+v", resp.Users[0].AllowedExits)
+	var realUsers []auth.UserSpec
+	for _, u := range resp.Users {
+		if u.UserID == topo.user.ID {
+			realUsers = append(realUsers, u)
+		}
+	}
+	if len(realUsers) != 1 {
+		t.Fatalf("sync users = %+v, want %s", resp.Users, topo.user.ID)
+	}
+	if len(realUsers[0].AllowedExits) != 1 || realUsers[0].AllowedExits[0] != itoa(topo.exit.ID) {
+		t.Fatalf("allowed exits = %+v", realUsers[0].AllowedExits)
+	}
+	if realUsers[0].EncryptionPassword == "" || realUsers[0].EncryptionPassword != topo.user.EncryptionPassword {
+		t.Fatalf("sync user key = %q, want %q", realUsers[0].EncryptionPassword, topo.user.EncryptionPassword)
 	}
 	got, _ := store.GetUser(context.Background(), topo.user.ID)
 	if got.UsedUploadBytes != 100 || got.UsedDownloadBytes != 250 {
@@ -70,8 +83,10 @@ func TestNodeSyncTrafficAndUsers(t *testing.T) {
 	rec = perform(public, http.MethodPost, "/api/node/sync", body, withSecret(topo.exit.NodeSecret))
 	resp.Users = nil
 	_ = json.Unmarshal(rec.Body.Bytes(), &resp)
-	if len(resp.Users) != 0 {
-		t.Fatalf("expired user returned: %+v", resp.Users)
+	for _, u := range resp.Users {
+		if !strings.HasPrefix(u.UserID, "route-") {
+			t.Fatalf("expired user returned: %+v", resp.Users)
+		}
 	}
 }
 

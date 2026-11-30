@@ -41,7 +41,7 @@ func TestRedeployAllQueuesDeployedNodes(t *testing.T) {
 
 	create := func(name, host string, exit bool) panelstore.Node {
 		t.Helper()
-		body := `{"name":"` + name + `","ssh_host":"` + host + `","is_relay":true,"transports":[{"type":"raw_ws","domain":"` + name + `.example.com","enabled":true}]}`
+		body := `{"name":"` + name + `","ssh_host":"` + host + `","is_relay":true}`
 		if exit {
 			body = `{"name":"` + name + `","ssh_host":"` + host + `","is_exit":true}`
 		}
@@ -111,7 +111,7 @@ func TestUserChangesUseSoftSyncWithoutRedeploy(t *testing.T) {
 func TestNodeConfigUpdateTriggersRedeploy(t *testing.T) {
 	api, store, deployer, _ := newControlTestAPI(t)
 	h := api.Handler()
-	rec := perform(h, http.MethodPost, "/api/nodes", `{"name":"relay-update","ssh_host":"203.0.113.81","is_relay":true,"transports":[{"type":"raw_ws","domain":"ws.update.example.com","enabled":true}]}`, authRequest())
+	rec := perform(h, http.MethodPost, "/api/nodes", `{"name":"relay-update","ssh_host":"203.0.113.81","is_relay":true}`, authRequest())
 	if rec.Code != http.StatusCreated {
 		t.Fatalf("create = %d: %s", rec.Code, rec.Body.String())
 	}
@@ -121,7 +121,7 @@ func TestNodeConfigUpdateTriggersRedeploy(t *testing.T) {
 		t.Fatalf("deploy = %d: %s", rec.Code, rec.Body.String())
 	}
 	before := deployCalls(deployer)
-	body := `{"name":"relay-update","ssh_host":"203.0.113.81","is_relay":true,"transports":[{"type":"raw_ws","domain":"ws.updated.example.com","enabled":true}]}`
+	body := `{"name":"relay-update","ssh_host":"203.0.113.81","is_relay":true}`
 	if rec := perform(h, http.MethodPut, "/api/nodes/"+itoa(node.ID), body, authRequest()); rec.Code != http.StatusOK {
 		t.Fatalf("update = %d: %s", rec.Code, rec.Body.String())
 	}
@@ -132,8 +132,8 @@ func TestNodeConfigUpdateTriggersRedeploy(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.Transports[0].Domain != "ws.updated.example.com" {
-		t.Fatalf("transport domain = %q", got.Transports[0].Domain)
+	if got.Name != "relay-update" {
+		t.Fatalf("node after update = %+v", got)
 	}
 }
 

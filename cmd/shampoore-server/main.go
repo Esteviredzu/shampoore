@@ -16,6 +16,7 @@ import (
 	"github.com/Esteviredzu/shampoore/internal/logging"
 	"github.com/Esteviredzu/shampoore/internal/server/manager"
 	"github.com/Esteviredzu/shampoore/internal/socks5"
+	"github.com/Esteviredzu/shampoore/internal/version"
 
 	_ "github.com/Esteviredzu/shampoore/internal/transport/all"
 )
@@ -67,7 +68,13 @@ func main() {
 
 	encode := flag.Bool("encode", false,
 		"encode config as shampoore:// URL and exit (needs -c FILE)")
+	showVersion := flag.Bool("version", false, "print version and exit")
 	flag.Parse()
+
+	if *showVersion {
+		fmt.Println("shampoore-server", version.Full())
+		return
+	}
 
 	if *encode {
 		if len(configFiles) == 0 {

@@ -143,9 +143,6 @@ func (s *Server) authorized(r *http.Request, room string) bool {
 		return true
 	}
 	got := r.Header.Get("X-Room-Password")
-	if got == "" {
-		got = r.URL.Query().Get("password")
-	}
 	if got == "" || len(got) != len(s.password) {
 		return false
 	}

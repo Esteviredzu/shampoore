@@ -1019,7 +1019,7 @@ func (bc *BondConn) replyPong(sf *subflow, probeID, txMs uint32) {
 func framingHint(data []byte) string {
 	switch {
 	case bytes.HasPrefix(data, []byte("SPV2")):
-		return " (encrypted SPV2 message reached bond without SecurePipe: check encryption_password and the subflow wrapping)"
+		return " (an encrypted SPV2 frame reached bond: a subflow is encrypted twice or the peer did not unwrap its SecurePipe)"
 	case bytes.HasPrefix(data, []byte("TUN1")):
 		return " (raw TUN1 frame reached bond: the peer is not using bond framing; check the multi strategy)"
 	default:

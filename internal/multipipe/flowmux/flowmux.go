@@ -276,6 +276,8 @@ func (m *FlowMux) closeDone() {
 func (m *FlowMux) watchSubflows() {
 	defer m.wg.Done()
 
+	ctx := m.ctx
+
 	deadCh := make(chan struct{}, len(m.subflows))
 	monitored := 0
 	for _, sf := range m.subflows {
@@ -294,7 +296,7 @@ func (m *FlowMux) watchSubflows() {
 				case deadCh <- struct{}{}:
 				default:
 				}
-			case <-m.ctx.Done():
+			case <-ctx.Done():
 			}
 		}(done)
 	}
@@ -305,7 +307,7 @@ func (m *FlowMux) watchSubflows() {
 	remaining := monitored
 	for {
 		select {
-		case <-m.ctx.Done():
+		case <-ctx.Done():
 			return
 		case <-deadCh:
 			remaining--
@@ -953,12 +955,4 @@ func computeCompositeScore(
 	}
 
 	return (float64(effBW) / (latencyPenalty * loadPenalty)) * reliability
-}
-
-func (m *FlowMux) Throughputs() map[string]int64 {
-	out := make(map[string]int64, len(m.subflows))
-	for _, sf := range m.subflows {
-		out[sf.name] = sf.throughput.Load()
-	}
-	return out
 }

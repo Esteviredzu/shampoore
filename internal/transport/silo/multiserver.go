@@ -281,7 +281,12 @@ func (m *MultiServer) startSession(ctx context.Context, userID string) {
 				}
 				continue
 			}
-			secured, err := wrapEncryption(pipe, m.password, "server", m.logger)
+			password := m.password
+			var resolver func(string) (string, error)
+			if m.registry != nil {
+				resolver = auth.NewRegistryPasswordResolver(m.registry, password)
+			}
+			secured, err := wrapServerPipeForUser(pipe, password, userID, resolver, m.logger)
 			if err != nil {
 				m.logger.Warn("silo: user ", userID, " encryption: ", err)
 				if !waitRetry() {

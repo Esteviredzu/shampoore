@@ -122,6 +122,15 @@ if (err.isNotEmpty()) {
 // Запуск без VPN, в режиме SOCKS5
 val err2 = Mobile.startClient(configUrl, "127.0.0.1:1080")
 
+// Подписка /sub/<token>: JSON превращается в канонические shampoore:// ссылки.
+// Это единственный поддерживаемый способ разобрать подписку на клиенте:
+// configLinks сохраняет encryption_password, user_id, exit_node_id,
+// namespace/room/hash и не требует ручного переписывания полей.
+val links = Mobile.configLinks(subscriptionJson) // одна ссылка на строку
+
+// Либо запуск выбранного профиля напрямую из JSON подписки (index начинается с 0)
+val err3 = Mobile.startClientFromSubscription(subscriptionJson, 0)
+
 // Статистика и состояние
 val statsJson = Mobile.getStats()
 val state = Mobile.getState()

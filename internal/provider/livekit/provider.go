@@ -359,15 +359,11 @@ func (p *Provider) connectionToken() (token, signalURL, room string, err error) 
 		return p.cfg.Token, signalURL, room, nil
 	}
 
-	token, err = makeToken(p.cfg.APIKey, p.cfg.APISecret, room, p.identity)
+	token, err = makeTokenFor(p.cfg.APIKey, p.cfg.APISecret, room, p.identity, p.cfg.clientTokenTTL())
 	if err != nil {
 		return "", "", "", fmt.Errorf("livekit: make token: %w", err)
 	}
 	return token, signalURL, room, nil
-}
-
-func makeToken(apiKey, apiSecret, room, identity string) (string, error) {
-	return makeTokenFor(apiKey, apiSecret, room, identity, 24*time.Hour)
 }
 
 func (p *Provider) Pipe() *Pipe {

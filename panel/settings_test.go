@@ -78,8 +78,18 @@ func TestSettingsAPIUpdatesPublicURLAndCaddy(t *testing.T) {
 	}
 
 	if _, err := store.CreateNode(context.Background(), panelstore.Node{
-		Name: "local-relay", SSHHost: "127.0.0.1", IsRelay: true,
-		Transports: []panelstore.Transport{{Type: panelstore.TransportRawWS, Domain: "ws.example.com", Enabled: true}},
+		Name: "local-relay", SSHHost: "127.0.0.1", IsRelay: true, IsExit: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	relay, err := store.ListNode(context.Background())
+	if err != nil || len(relay) == 0 {
+		t.Fatalf("list nodes: %v", err)
+	}
+	local := relay[len(relay)-1]
+	if _, err := store.CreateRoute(context.Background(), panelstore.Route{
+		Name: "local-route", RelayNodeID: local.ID, ExitNodeID: local.ID,
+		TransportType: "raw_ws", Transport: []byte(`{"server_url":"wss://ws.example.com"}`), Enabled: true,
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -172,7 +182,6 @@ func TestDeleteNodeCleansServerAndHonoursForce(t *testing.T) {
 	api, store, deployer, _ := newControlTestAPI(t)
 	node, err := store.CreateNode(context.Background(), panelstore.Node{
 		Name: "relay", SSHHost: "203.0.113.10", IsRelay: true,
-		Transports: []panelstore.Transport{{Type: panelstore.TransportRawWS, Domain: "ws.example.com", Enabled: true}},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -200,11 +209,10 @@ func TestDeleteNodeCleansServerAndHonoursForce(t *testing.T) {
 	}
 }
 
-func TestRouteChangeRedeploysDeployedExit(t *testing.T) {
+func TestRouteChangeMarksNeedsDeployWithoutAutoDeploy(t *testing.T) {
 	api, store, deployer, _ := newControlTestAPI(t)
 	relay, err := store.CreateNode(context.Background(), panelstore.Node{
 		Name: "relay", SSHHost: "203.0.113.10", IsRelay: true,
-		Transports: []panelstore.Transport{{Type: panelstore.TransportRawWS, Domain: "ws.example.com", Enabled: true}},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -218,32 +226,39 @@ func TestRouteChangeRedeploysDeployedExit(t *testing.T) {
 	if err := store.SetNodeStatus(context.Background(), exit.ID, panelstore.NodeStatusDeployed, ""); err != nil {
 		t.Fatal(err)
 	}
-	started := make(chan struct{})
-	deployer.started = started
+	before := deployCalls(deployer)
 	h := api.Handler()
-	body := `{"name":"de-fr","entry_node_id":` + itoa(relay.ID) + `,"exit_node_id":` + itoa(exit.ID) + `,"transport_type":"raw_ws","enabled":true}`
+	body := `{"name":"de-fr","entry_node_id":` + itoa(relay.ID) + `,"exit_node_id":` + itoa(exit.ID) + `,"transport_type":"raw_ws","transport":{"server_url":"wss://ws.example.com","password":"ws-test"},"enabled":true}`
 	rec := perform(h, http.MethodPost, "/api/routes", body, authRequest())
 	if rec.Code != http.StatusCreated {
 		t.Fatalf("create route = %d: %s", rec.Code, rec.Body.String())
 	}
-	select {
-	case <-started:
-	case <-time.After(3 * time.Second):
-		t.Fatal("route change did not trigger a background redeploy")
+	time.Sleep(200 * time.Millisecond)
+	if calls := deployCalls(deployer); calls != before {
+		t.Fatalf("route save triggered %d deploys, want none", calls-before)
 	}
-	deadline := time.Now().Add(3 * time.Second)
-	for {
-		deployer.mu.Lock()
-		calls := deployer.calls
-		deployer.mu.Unlock()
-		if calls > 0 {
-			break
+	for _, id := range []int64{relay.ID, exit.ID} {
+		node, err := store.GetNode(context.Background(), id)
+		if err != nil || !node.NeedsDeploy {
+			t.Fatalf("node %d after route save = %+v, %v", id, node, err)
 		}
-		if time.Now().After(deadline) {
-			t.Fatal("background deploy did not run")
-		}
-		time.Sleep(10 * time.Millisecond)
 	}
+	rec = perform(h, http.MethodPost, "/api/nodes/deploy-pending", "", authRequest())
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("deploy-pending = %d: %s", rec.Code, rec.Body.String())
+	}
+	waitFor(t, "pending deploys", 5*time.Second, func() bool {
+		return deployCalls(deployer) >= before+2
+	})
+	waitFor(t, "nodes to settle", 5*time.Second, func() bool {
+		for _, id := range []int64{relay.ID, exit.ID} {
+			node, err := store.GetNode(context.Background(), id)
+			if err != nil || node.NeedsDeploy {
+				return false
+			}
+		}
+		return true
+	})
 }
 
 func TestDisableSubscriptionsDropsCaddySite(t *testing.T) {

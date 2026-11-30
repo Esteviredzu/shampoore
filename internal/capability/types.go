@@ -31,14 +31,26 @@ type RelayContext struct {
 	Domain     string
 	LocalRelay bool
 	Secrets    map[string]string
+
+	ServiceName string
+
+	Ports []int
+
+	RouteID      int64
+	SubflowIndex int
+
+	RouteIDs    []int64
+	ExitNodeIDs []int64
+	ExitDomains []string
 }
 
 type RelayAsset struct {
-	Name      string
-	Upstream  string
-	DependsOn []string
-	Compose   []byte
-	Files     []Asset
-	Steps     []NodeStep
-	Domains   []string
+	Name          string
+	Upstream      string
+	LocalUpstream string
+	DependsOn     []string
+	Compose       []byte
+	Files         []Asset
+	Steps         []NodeStep
+	Domains       []string
 }

@@ -44,6 +44,10 @@ func init() {
 		Description: "Aggregate multiple transports",
 		DecodeURL:   decodeURL,
 		EncodeURL:   encodeURL,
+
+		ClientTransport: func(json.RawMessage) (json.RawMessage, error) {
+			return json.RawMessage(`{}`), nil
+		},
 		Defaults: app.Values{
 			"mux_flush_ms":        20,
 			"mux_flush_threshold": 12000,
@@ -181,7 +185,7 @@ func build(
 
 	if role == "server" {
 		return buildServerMulti(cfg, outcomes, sessions, names, registry, logger, eff, result,
-			s.EncryptionPassword, s.ExitNodeID)
+			s.ExitNodeID)
 	}
 
 	switch cfg.Strategy {
@@ -208,7 +212,6 @@ func build(
 			return nil, fmt.Errorf("multipipe: bond: %w", err)
 		}
 		bm.SetIdentity(s.UserID, s.ExitNodeID)
-		bm.SetEncryptionPassword(s.EncryptionPassword)
 		result.StreamMux = bm
 		logger.Info("multipipe: bond enabled, subflows=", len(transports))
 		return result, nil
@@ -228,7 +231,6 @@ func buildServerMulti(
 	logger logging.ContextLogger,
 	eff app.Values,
 	result *app.BuildResult,
-	password string,
 	exitNodeID string,
 ) (*app.BuildResult, error) {
 	if len(sessions) != len(outcomes) {
@@ -241,6 +243,12 @@ func buildServerMulti(
 	for _, o := range outcomes {
 		tubeNames = append(tubeNames, o.name)
 	}
+	for i, child := range sessions {
+		if _, single := child.(*app.SingleSessionServer); single {
+			logger.Warn("multipipe: subflow ", tubeNames[i],
+				" is a single-session SaaS channel; concurrent users cannot be isolated on it")
+		}
+	}
 
 	switch cfg.Strategy {
 	case "bond":
@@ -250,7 +258,6 @@ func buildServerMulti(
 			Registry:       registry,
 		}
 		srv := bond.NewServer(tubeNames, sessions, logger, muxCfg, registry)
-		srv.SetEncryptionPassword(password)
 		srv.SetExitNodeID(exitNodeID)
 		for i, child := range sessions {
 			agg, ok := child.(app.AggregableSession)

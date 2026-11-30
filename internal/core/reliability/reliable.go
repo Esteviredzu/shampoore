@@ -42,6 +42,10 @@ type Config struct {
 	EncryptionPassword string
 
 	Role string
+
+	UserID string
+
+	PasswordResolver func(string) (string, error)
 }
 
 func DefaultConfig() Config {
@@ -130,13 +134,47 @@ func NewReliableSession(pipe transport.Pipe, log logging.ContextLogger, cfg Conf
 	}
 
 	encrypted := false
-	if cfg.EncryptionPassword != "" {
-		wrapped, err := security.WrapPipeWithRole(pipe, cfg.EncryptionPassword, cfg.Role, log)
+	switch cfg.Role {
+	case security.RoleClient:
+		wrapped, err := security.WrapClientPipe(pipe, cfg.EncryptionPassword, cfg.UserID, log)
 		if err != nil {
 			return nil, err
 		}
+		if _, ok := wrapped.(*security.SecurePipe); ok {
+			encrypted = true
+		}
 		pipe = wrapped
-		encrypted = true
+	case security.RoleServer:
+		wrapped, err := security.WrapServerPipe(pipe, security.ServerWrapOptions{
+			Password:         cfg.EncryptionPassword,
+			UserID:           cfg.UserID,
+			ResolvePassword:  cfg.PasswordResolver,
+			RequireHandshake: cfg.PasswordResolver != nil,
+		}, log)
+		if err != nil {
+			return nil, err
+		}
+		if _, ok := wrapped.(*security.SecurePipe); ok {
+			encrypted = true
+		}
+		pipe = wrapped
+	default:
+
+		if cfg.EncryptionPassword != "" {
+			wrapped, err := security.WrapPipeWithIdentity(pipe, cfg.EncryptionPassword, cfg.Role, log,
+				security.PipeIdentity{
+					UserID:          cfg.UserID,
+					ResolvePassword: cfg.PasswordResolver,
+					DefaultPassword: cfg.EncryptionPassword,
+				})
+			if err != nil {
+				return nil, err
+			}
+			pipe = wrapped
+			encrypted = true
+		}
+	}
+	if encrypted {
 		log.Info("reliable: encryption enabled")
 	}
 
@@ -196,8 +234,6 @@ func NewReliableSession(pipe transport.Pipe, log logging.ContextLogger, cfg Conf
 	}
 	return s, nil
 }
-
-func (s *ReliableSession) OwnSessionID() string { return s.ownSessionID }
 
 func (s *ReliableSession) MaxMessageSize() int {
 	return s.pipe.MaxMessageSize()
@@ -309,6 +345,8 @@ func (s *ReliableSession) Send(ctx context.Context, data []byte) error {
 	if len(data) == 0 {
 		return nil
 	}
+
+	data = append([]byte(nil), data...)
 	select {
 	case <-ctx.Done():
 		return ctx.Err()

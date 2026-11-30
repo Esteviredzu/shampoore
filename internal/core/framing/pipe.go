@@ -68,8 +68,6 @@ type Pipe struct {
 	stopOnce sync.Once
 	wg       sync.WaitGroup
 
-	sharing atomic.Bool
-
 	yuvBuf     []byte
 	idleYUV    []byte
 	payloadBuf []byte
@@ -221,7 +219,6 @@ func (p *Pipe) Stop(ctx context.Context) error {
 func (p *Pipe) SessionID() string                                   { return "framing" }
 func (p *Pipe) MaxMessageSize() int                                 { return p.maxMessage }
 func (p *Pipe) DeleteMessage(ctx context.Context, key string) error { return nil }
-func (p *Pipe) SetSharing(on bool)                                  { p.sharing.Store(on) }
 
 func (p *Pipe) WalkLayers() []transport.Layer {
 	return []transport.Layer{{Kind: "pipe", Type: "framing", Snapshot: p.ctr.Snapshot()}}
@@ -359,18 +356,7 @@ func (p *Pipe) emitPrepared(yuv []byte) error {
 	}
 
 	var werr error
-	if p.sharing.Load() {
-		type sharingWriter interface {
-			WriteSharingVP8([]byte) error
-		}
-		if sw, ok := p.ch.(sharingWriter); ok {
-			werr = sw.WriteSharingVP8(frame)
-		} else {
-			werr = p.ch.WriteRawVP8(frame)
-		}
-	} else {
-		werr = p.ch.WriteRawVP8(frame)
-	}
+	werr = p.ch.WriteRawVP8(frame)
 	if werr != nil {
 		return fmt.Errorf("framing: write: %w", werr)
 	}

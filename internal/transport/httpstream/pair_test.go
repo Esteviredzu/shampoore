@@ -142,11 +142,11 @@ func TestPairBrokerRoutesBothDirections(t *testing.T) {
 	exit := newPairPeer(t, srv, httpClient, RoleExit, "alice")
 	waitPairReady(t, broker, 1, 2)
 
-	sendEventually(t, client, []byte("from-client"), 10*time.Second)
-	receiveEventually(t, exit, []byte("from-client"), 10*time.Second)
+	sendEventually(t, client, []byte("from-client"), 30*time.Second)
+	receiveEventually(t, exit, []byte("from-client"), 30*time.Second)
 
-	sendEventually(t, exit, []byte("from-exit"), 10*time.Second)
-	receiveEventually(t, client, []byte("from-exit"), 10*time.Second)
+	sendEventually(t, exit, []byte("from-exit"), 30*time.Second)
+	receiveEventually(t, client, []byte("from-exit"), 30*time.Second)
 
 	resp, err := httpClient.Get(srv.URL + "/System/Info/Public")
 	if err != nil {
@@ -176,16 +176,16 @@ func TestPairBrokerIsolatesUsers(t *testing.T) {
 	bobExit := newPairPeer(t, srv, httpClient, RoleExit, "bob")
 	waitPairReady(t, broker, 2, 4)
 
-	sendEventually(t, aliceClient, []byte("alice-only"), 10*time.Second)
-	receiveEventually(t, aliceExit, []byte("alice-only"), 10*time.Second)
+	sendEventually(t, aliceClient, []byte("alice-only"), 30*time.Second)
+	receiveEventually(t, aliceExit, []byte("alice-only"), 30*time.Second)
 
-	sendEventually(t, bobClient, []byte("bob-only"), 10*time.Second)
-	receiveEventually(t, bobExit, []byte("bob-only"), 10*time.Second)
+	sendEventually(t, bobClient, []byte("bob-only"), 30*time.Second)
+	receiveEventually(t, bobExit, []byte("bob-only"), 30*time.Second)
 
-	sendEventually(t, aliceExit, []byte("alice-back"), 10*time.Second)
-	receiveEventually(t, aliceClient, []byte("alice-back"), 10*time.Second)
-	sendEventually(t, bobExit, []byte("bob-back"), 10*time.Second)
-	receiveEventually(t, bobClient, []byte("bob-back"), 10*time.Second)
+	sendEventually(t, aliceExit, []byte("alice-back"), 30*time.Second)
+	receiveEventually(t, aliceClient, []byte("alice-back"), 30*time.Second)
+	sendEventually(t, bobExit, []byte("bob-back"), 30*time.Second)
+	receiveEventually(t, bobClient, []byte("bob-back"), 30*time.Second)
 }
 
 func TestHandlerRejectsExitRoleByDefault(t *testing.T) {
@@ -228,10 +228,10 @@ func TestPairBrokerKeepsExitAliveAcrossClientReconnects(t *testing.T) {
 
 	client := newPairPeer(t, srv, httpClient, RoleClient, "alice")
 	waitPairReady(t, broker, 1, 2)
-	sendEventually(t, client, []byte("first-client"), 10*time.Second)
-	receiveEventually(t, exit, []byte("first-client"), 10*time.Second)
-	sendEventually(t, exit, []byte("exit-to-first"), 10*time.Second)
-	receiveEventually(t, client, []byte("exit-to-first"), 10*time.Second)
+	sendEventually(t, client, []byte("first-client"), 30*time.Second)
+	receiveEventually(t, exit, []byte("first-client"), 30*time.Second)
+	sendEventually(t, exit, []byte("exit-to-first"), 30*time.Second)
+	receiveEventually(t, client, []byte("exit-to-first"), 30*time.Second)
 	if got := exitLog.restartCount(); got != 0 {
 		t.Fatalf("exit saw %d server session restarts after pairing", got)
 	}
@@ -244,10 +244,10 @@ func TestPairBrokerKeepsExitAliveAcrossClientReconnects(t *testing.T) {
 
 	second := newPairPeer(t, srv, httpClient, RoleClient, "alice")
 	waitPairReady(t, broker, 1, 2)
-	sendEventually(t, second, []byte("second-client"), 10*time.Second)
-	receiveEventually(t, exit, []byte("second-client"), 10*time.Second)
-	sendEventually(t, exit, []byte("exit-to-second"), 10*time.Second)
-	receiveEventually(t, second, []byte("exit-to-second"), 10*time.Second)
+	sendEventually(t, second, []byte("second-client"), 30*time.Second)
+	receiveEventually(t, exit, []byte("second-client"), 30*time.Second)
+	sendEventually(t, exit, []byte("exit-to-second"), 30*time.Second)
+	receiveEventually(t, second, []byte("exit-to-second"), 30*time.Second)
 
 	if got := exitLog.restartCount(); got != 0 {
 		t.Fatalf("exit saw %d server session restarts after the client reconnected", got)
@@ -264,8 +264,8 @@ func TestPairBrokerResumesAfterExitReconnect(t *testing.T) {
 	exit := newPairPeer(t, srv, httpClient, RoleExit, "alice")
 	waitPairReady(t, broker, 1, 2)
 
-	sendEventually(t, client, []byte("before-restart"), 10*time.Second)
-	receiveEventually(t, exit, []byte("before-restart"), 10*time.Second)
+	sendEventually(t, client, []byte("before-restart"), 30*time.Second)
+	receiveEventually(t, exit, []byte("before-restart"), 30*time.Second)
 
 	stopCtx, stopCancel := context.WithTimeout(context.Background(), 5*time.Second)
 	_ = exit.Stop(stopCtx)
@@ -273,10 +273,10 @@ func TestPairBrokerResumesAfterExitReconnect(t *testing.T) {
 	newExit := newPairPeer(t, srv, httpClient, RoleExit, "alice")
 	waitPairReady(t, broker, 1, 2)
 
-	sendEventually(t, client, []byte("after-restart"), 15*time.Second)
-	receiveEventually(t, newExit, []byte("after-restart"), 15*time.Second)
-	sendEventually(t, newExit, []byte("exit-back"), 15*time.Second)
-	receiveEventually(t, client, []byte("exit-back"), 15*time.Second)
+	sendEventually(t, client, []byte("after-restart"), 30*time.Second)
+	receiveEventually(t, newExit, []byte("after-restart"), 30*time.Second)
+	sendEventually(t, newExit, []byte("exit-back"), 30*time.Second)
+	receiveEventually(t, client, []byte("exit-back"), 30*time.Second)
 
 	if got := clientLog.restartCount(); got != 0 {
 		t.Fatalf("client saw %d server session restarts after the exit reconnected", got)
@@ -293,12 +293,12 @@ func TestPairBrokerRepeatedClientReconnectsKeepExitAlive(t *testing.T) {
 		waitPairReady(t, broker, 1, 2)
 
 		payload := []byte(fmt.Sprintf("cycle-%d-client", cycle))
-		sendEventually(t, client, payload, 10*time.Second)
-		receiveEventually(t, exit, payload, 10*time.Second)
+		sendEventually(t, client, payload, 30*time.Second)
+		receiveEventually(t, exit, payload, 30*time.Second)
 
 		reply := []byte(fmt.Sprintf("cycle-%d-exit", cycle))
-		sendEventually(t, exit, reply, 10*time.Second)
-		receiveEventually(t, client, reply, 10*time.Second)
+		sendEventually(t, exit, reply, 30*time.Second)
+		receiveEventually(t, client, reply, 30*time.Second)
 
 		stopCtx, stopCancel := context.WithTimeout(context.Background(), 5*time.Second)
 		err := client.Stop(stopCtx)

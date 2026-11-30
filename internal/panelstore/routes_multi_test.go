@@ -12,11 +12,19 @@ func mkSingleRoutes(t *testing.T, store *Store, relay, exit Node) []Route {
 	ctx := context.Background()
 	out := make([]Route, 0, 3)
 	for _, kind := range []string{TransportRawWS, TransportSilo, TransportLiveKit} {
+		transport := rawWSTransport("ws.example.com")
+		switch kind {
+		case TransportSilo:
+			transport = siloTransport("s3.example.com")
+		case TransportLiveKit:
+			transport = livekitTransport("lk.example.com")
+		}
 		route, err := store.CreateRoute(ctx, Route{
 			Name:          "single-" + kind,
-			EntryNodeID:   relay.ID,
+			RelayNodeID:   relay.ID,
 			ExitNodeID:    exit.ID,
 			TransportType: kind,
+			Transport:     transport,
 			Enabled:       true,
 		})
 		if err != nil {
@@ -85,8 +93,8 @@ func TestMultiRoutePersistsAndCoexistsByStrategy(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create bond route: %v", err)
 	}
-	if bond.EntryNodeID != relay.ID || bond.ExitNodeID != exit.ID {
-		t.Fatalf("derived endpoints = %d/%d, want %d/%d", bond.EntryNodeID, bond.ExitNodeID, relay.ID, exit.ID)
+	if bond.RelayNodeID != 0 || bond.ExitNodeID != exit.ID {
+		t.Fatalf("derived endpoints = %d/%d, want relay=0 exit=%d", bond.RelayNodeID, bond.ExitNodeID, exit.ID)
 	}
 	got, err := store.GetRoute(ctx, bond.ID)
 	if err != nil {
@@ -155,9 +163,10 @@ func TestMultiRouteRejectsRecursionAndMixedEndpoints(t *testing.T) {
 	exit2 := mkExit(t, store, "exit-multi-other")
 	other, err := store.CreateRoute(ctx, Route{
 		Name:          "other-path",
-		EntryNodeID:   relay2.ID,
+		RelayNodeID:   relay2.ID,
 		ExitNodeID:    exit2.ID,
 		TransportType: TransportRawWS,
+		Transport:     rawWSTransport("ws.multi-other.example.com"),
 		Enabled:       true,
 	})
 	if err != nil {
@@ -227,6 +236,149 @@ func TestDeleteNodePrunesDependentMultiRoutes(t *testing.T) {
 	}
 	if _, err := store.GetNode(ctx, exit.ID); err != nil {
 		t.Fatalf("exit node must survive: %v", err)
+	}
+}
+
+func TestMultiRouteSubRoutesReplaceExplicitTransports(t *testing.T) {
+	store := newTestStore(t)
+	ctx := context.Background()
+	relay := mkRelay(t, store, "relay-multi-subroutes", "ws.subroutes.example.com")
+	exit := mkExit(t, store, "exit-multi-subroutes")
+	singles := mkSingleRoutes(t, store, relay, exit)
+
+	multi, err := store.CreateRoute(ctx, Route{
+		Name:          "subroutes-win",
+		TransportType: TransportMulti,
+		MultiStrategy: MultiStrategyBond,
+		SubRouteIDs:   []int64{singles[0].ID, singles[1].ID},
+		Transports:    []RouteSubflow{{Type: TransportRawWS, Transport: rawWSTransport("stale.example.com")}},
+		Enabled:       true,
+	})
+	if err != nil {
+		t.Fatalf("create multi route: %v", err)
+	}
+	if multi.ExitNodeID != exit.ID || len(multi.SubRouteIDs) != 2 {
+		t.Fatalf("multi route = %+v", multi)
+	}
+	if len(multi.Transports) != 0 {
+		t.Fatalf("explicit transports must be dropped when sub_route_ids are set: %+v", multi.Transports)
+	}
+	got, err := store.GetRoute(ctx, multi.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Transports) != 0 {
+		t.Fatalf("persisted transports = %+v, want empty", got.Transports)
+	}
+}
+
+func TestChildRouteUpdateMarksParentMultiNodesNeedsDeploy(t *testing.T) {
+	store := newTestStore(t)
+	ctx := context.Background()
+	relay := mkRelay(t, store, "relay-multi-child-update", "ws.child-update.example.com")
+	exit := mkExit(t, store, "exit-multi-child-update")
+	singles := mkSingleRoutes(t, store, relay, exit)
+	if _, err := store.CreateRoute(ctx, Route{
+		Name:          "child-update-bond",
+		TransportType: TransportMulti,
+		MultiStrategy: MultiStrategyBond,
+		SubRouteIDs:   []int64{singles[0].ID, singles[1].ID},
+		Enabled:       true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for _, node := range []Node{relay, exit} {
+		if err := store.ClearNodeNeedsDeploy(ctx, node.ID); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	child, err := store.GetRoute(ctx, singles[0].ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	child.Transport = rawWSTransport("ws.example.com")
+	if _, err := store.UpdateRoute(ctx, child); err != nil {
+		t.Fatalf("update child route: %v", err)
+	}
+	for _, node := range []Node{relay, exit} {
+		got, err := store.GetNode(ctx, node.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !got.NeedsDeploy {
+			t.Fatalf("node %q was not marked for deploy after its child route changed", node.Name)
+		}
+	}
+}
+
+func TestDeleteChildDetachesFromLargerMultiAndMarksNodes(t *testing.T) {
+	store := newTestStore(t)
+	ctx := context.Background()
+	relay := mkRelay(t, store, "relay-multi-detach", "ws.detach.example.com")
+	exit := mkExit(t, store, "exit-multi-detach")
+	singles := mkSingleRoutes(t, store, relay, exit)
+	multi, err := store.CreateRoute(ctx, Route{
+		Name:          "detach-bond",
+		TransportType: TransportMulti,
+		MultiStrategy: MultiStrategyBond,
+		SubRouteIDs:   []int64{singles[0].ID, singles[1].ID, singles[2].ID},
+		Enabled:       true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, node := range []Node{relay, exit} {
+		if err := store.ClearNodeNeedsDeploy(ctx, node.ID); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if err := store.DeleteRoute(ctx, singles[0].ID); err != nil {
+		t.Fatalf("delete child from a three-way multi: %v", err)
+	}
+	got, err := store.GetRoute(ctx, multi.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got.SubRouteIDs) != 2 || got.SubRouteIDs[0] != singles[1].ID || got.SubRouteIDs[1] != singles[2].ID {
+		t.Fatalf("parent sub-routes = %v, want %d,%d", got.SubRouteIDs, singles[1].ID, singles[2].ID)
+	}
+	for _, node := range []Node{relay, exit} {
+		gotNode, err := store.GetNode(ctx, node.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !gotNode.NeedsDeploy {
+			t.Fatalf("node %q was not marked for deploy after detaching a child", node.Name)
+		}
+	}
+}
+
+func TestChildRouteExitChangeBlockedByMulti(t *testing.T) {
+	store := newTestStore(t)
+	ctx := context.Background()
+	relay := mkRelay(t, store, "relay-multi-exit-guard", "ws.exit-guard.example.com")
+	exit := mkExit(t, store, "exit-multi-exit-guard")
+	singles := mkSingleRoutes(t, store, relay, exit)
+	if _, err := store.CreateRoute(ctx, Route{
+		Name:          "exit-guard-bond",
+		TransportType: TransportMulti,
+		MultiStrategy: MultiStrategyBond,
+		SubRouteIDs:   []int64{singles[0].ID, singles[1].ID},
+		Enabled:       true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	otherExit := mkExit(t, store, "exit-multi-exit-guard-other")
+
+	child, err := store.GetRoute(ctx, singles[0].ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	child.ExitNodeID = otherExit.ID
+	if _, err := store.UpdateRoute(ctx, child); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("exit change error = %v, want invalid", err)
 	}
 }
 

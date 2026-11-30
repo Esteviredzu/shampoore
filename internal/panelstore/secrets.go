@@ -1,12 +1,15 @@
 package panelstore
 
 import (
+	"bytes"
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"strings"
 
+	"github.com/Esteviredzu/shampoore/internal/app"
 	"github.com/Esteviredzu/shampoore/internal/capability"
 )
 
@@ -24,21 +27,6 @@ func randomBase64(n int) (string, error) {
 		return "", fmt.Errorf("panelstore: random: %w", err)
 	}
 	return base64.StdEncoding.EncodeToString(buf), nil
-}
-
-func validateSecretValue(key, value string) error {
-	if strings.TrimSpace(value) == "" {
-		return invalidf("secret %q must not be empty", key)
-	}
-	if len(value) > 512 {
-		return invalidf("secret %q is too long", key)
-	}
-	for _, r := range value {
-		if r < 0x20 || r == 0x7f {
-			return invalidf("secret %q contains control characters", key)
-		}
-	}
-	return nil
 }
 
 func generateSecret(gen capability.SecretGenerator) (string, error) {
@@ -66,48 +54,6 @@ func generateSecret(gen capability.SecretGenerator) (string, error) {
 	}
 }
 
-func applyRequestedSecrets(n *Node, policy TransportPolicy) error {
-	if len(n.Secrets) == 0 {
-		return nil
-	}
-	if n.GeneratedSecrets == nil {
-		n.GeneratedSecrets = make(map[string]string)
-	}
-	specs := secretSpecIndex(policy)
-	for rawKey, rawValue := range n.Secrets {
-		key := strings.TrimSpace(rawKey)
-		spec, ok := specs[key]
-		if !ok || !spec.Editable || !policy.EditableSecret(key) {
-			return invalidf("node %q: unsupported secret %q", n.Name, rawKey)
-		}
-		if err := validateSecretValue(key, rawValue); err != nil {
-			return fmt.Errorf("node %q: %w", n.Name, err)
-		}
-		n.GeneratedSecrets[key] = rawValue
-		for _, alias := range spec.Aliases {
-			n.GeneratedSecrets[alias] = rawValue
-		}
-	}
-	return nil
-}
-
-func pickNodeSecrets(gen map[string]string, policy TransportPolicy) map[string]string {
-	specs := policy.Secrets()
-	out := make(map[string]string, len(specs))
-	for _, spec := range specs {
-		if !spec.Editable {
-			continue
-		}
-		out[spec.Key] = gen[spec.Key]
-	}
-	return out
-}
-
-func hydrateNodeView(n *Node, policy TransportPolicy) {
-	n.EncryptionCipher = EncryptionCipherName
-	n.Secrets = pickNodeSecrets(n.GeneratedSecrets, policy)
-}
-
 func ensureSecrets(n *Node, policy TransportPolicy) error {
 	if n.NodeSecret == "" {
 		secret, err := randomHex(32)
@@ -117,39 +63,107 @@ func ensureSecrets(n *Node, policy TransportPolicy) error {
 		n.NodeSecret = secret
 	}
 	if n.GeneratedSecrets == nil {
-		n.GeneratedSecrets = make(map[string]string)
+		n.GeneratedSecrets = map[string]string{}
 	}
-	gen := n.GeneratedSecrets
-	specs := policy.Secrets()
-	for _, spec := range specs {
-		if spec.Key == "" || gen[spec.Key] != "" {
-			continue
-		}
-		value, err := generateSecret(spec.Generator)
+	if strings.TrimSpace(n.GeneratedSecrets["encryption_password"]) == "" {
+		value, err := generateSecret(capability.SecretGenerator{Kind: "hex", Bytes: 32})
 		if err != nil {
 			return err
 		}
-		gen[spec.Key] = value
+		n.GeneratedSecrets["encryption_password"] = value
 	}
-	for _, spec := range specs {
-		value := gen[spec.Key]
-		if value == "" {
-			continue
-		}
-		for _, alias := range spec.Aliases {
-			if gen[alias] == "" {
-				gen[alias] = value
-			}
-		}
-	}
+	_ = policy
 	return nil
 }
 
-func secretSpecIndex(policy TransportPolicy) map[string]capability.SecretSpec {
-	specs := policy.Secrets()
-	out := make(map[string]capability.SecretSpec, len(specs))
-	for _, spec := range specs {
-		out[spec.Key] = spec
+func prepareRouteTransport(kind string, raw, previous json.RawMessage, policy TransportPolicy) (json.RawMessage, error) {
+	obj := map[string]any{}
+	if len(bytes.TrimSpace(raw)) > 0 && !bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+		if err := json.Unmarshal(raw, &obj); err != nil {
+			return nil, invalidf("transport %q: invalid JSON: %v", kind, err)
+		}
 	}
-	return out
+	prev := map[string]any{}
+	if len(bytes.TrimSpace(previous)) > 0 {
+		_ = json.Unmarshal(previous, &prev)
+	}
+	normalizeDomainField(kind, obj)
+	for _, spec := range policy.SecretsFor(kind) {
+		if spec.Key == "" {
+			continue
+		}
+		value := firstStringValue(obj, append([]string{spec.Key}, spec.Aliases...)...)
+		if value == "" {
+			value = firstStringValue(prev, append([]string{spec.Key}, spec.Aliases...)...)
+		}
+		if value == "" {
+			generated, err := generateSecret(spec.Generator)
+			if err != nil {
+				return nil, err
+			}
+			value = generated
+		}
+		obj[spec.Key] = value
+		for _, alias := range spec.Aliases {
+			alias = strings.TrimSpace(alias)
+			if alias != "" {
+				obj[alias] = value
+			}
+		}
+	}
+	if decoyRaw, ok := obj["decoy_repo_url"]; ok {
+		decoy, _ := decoyRaw.(string)
+		if strings.TrimSpace(decoy) != "" {
+			if !policy.AllowsDecoy(kind) {
+				return nil, invalidf("decoy repo URL is not supported for transport %q", kind)
+			}
+			normalized, err := normalizeDecoyRepoURL(kind, decoy, policy)
+			if err != nil {
+				return nil, err
+			}
+			obj["decoy_repo_url"] = normalized
+		}
+	}
+	if len(obj) == 0 {
+		return raw, nil
+	}
+	out, err := json.Marshal(obj)
+	if err != nil {
+		return nil, err
+	}
+	if descriptor, ok := app.DescriptorFor(kind); ok && descriptor.NormalizeRouteTransport != nil {
+		normalized, normErr := descriptor.NormalizeRouteTransport(out)
+		if normErr != nil {
+			return nil, invalidf("transport %q: %v", kind, normErr)
+		}
+		return normalized, nil
+	}
+	return out, nil
+}
+
+func firstStringValue(obj map[string]any, keys ...string) string {
+	for _, key := range keys {
+		if key == "" {
+			continue
+		}
+		if value, ok := obj[key].(string); ok && strings.TrimSpace(value) != "" {
+			return value
+		}
+	}
+	return ""
+}
+
+func normalizeDomainField(kind string, obj map[string]any) {
+	descriptor, ok := app.DescriptorFor(kind)
+	if !ok || strings.TrimSpace(descriptor.DomainField) == "" {
+		return
+	}
+	value, ok := obj[descriptor.DomainField].(string)
+	if !ok {
+		return
+	}
+	normalized := app.NormalizeSchemeURL(value, descriptor.DefaultScheme)
+	if normalized != value {
+		obj[descriptor.DomainField] = normalized
+	}
 }

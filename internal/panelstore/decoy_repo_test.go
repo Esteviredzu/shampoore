@@ -2,6 +2,7 @@ package panelstore
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"testing"
 )
@@ -19,7 +20,7 @@ func TestNormalizeDecoyRepoURL(t *testing.T) {
 		{"https://codeload.github.com/owner/repo/zip/refs/heads/main.zip", "https://codeload.github.com/owner/repo/zip/refs/heads/main.zip"},
 	}
 	for _, tc := range valid {
-		got, err := normalizeDecoyRepoURL(TransportRawWS, tc.in, LegacyPolicy{})
+		got, err := normalizeDecoyRepoURL(TransportRawWS, tc.in, DescriptorPolicy{})
 		if err != nil {
 			t.Fatalf("normalizeDecoyRepoURL(%q) error: %v", tc.in, err)
 		}
@@ -40,63 +41,59 @@ func TestNormalizeDecoyRepoURL(t *testing.T) {
 		"ftp://github.com/owner/repo",
 	}
 	for _, raw := range invalid {
-		if got, err := normalizeDecoyRepoURL(TransportRawWS, raw, LegacyPolicy{}); err == nil {
+		if got, err := normalizeDecoyRepoURL(TransportRawWS, raw, DescriptorPolicy{}); err == nil {
 			t.Fatalf("normalizeDecoyRepoURL(%q) = %q, want error", raw, got)
 		}
 	}
 
-	if _, err := normalizeDecoyRepoURL(TransportSilo, "https://github.com/owner/repo", LegacyPolicy{}); !errors.Is(err, ErrInvalid) {
+	if _, err := normalizeDecoyRepoURL(TransportSilo, "https://github.com/owner/repo", DescriptorPolicy{}); !errors.Is(err, ErrInvalid) {
 		t.Fatalf("silo decoy url error = %v, want ErrInvalid", err)
 	}
-	if _, err := normalizeDecoyRepoURL(TransportLiveKit, "https://github.com/owner/repo", LegacyPolicy{}); !errors.Is(err, ErrInvalid) {
+	if _, err := normalizeDecoyRepoURL(TransportLiveKit, "https://github.com/owner/repo", DescriptorPolicy{}); !errors.Is(err, ErrInvalid) {
 		t.Fatalf("livekit decoy url error = %v, want ErrInvalid", err)
 	}
 }
 
-func TestNodeDecoyRepoURLRoundTrip(t *testing.T) {
+func TestRouteDecoyRepoURLRoundTrip(t *testing.T) {
 	store := newTestStore(t)
 	ctx := context.Background()
-	node, err := store.CreateNode(ctx, Node{
-		Name:    "relay-decoy",
-		SSHHost: "203.0.113.10",
-		IsRelay: true,
-		Transports: []Transport{
-			{Type: TransportRawWS, Domain: "ws.example.com", DecoyRepoURL: "https://github.com/Esteviredzu/example_website", Enabled: true},
-		},
+	relay := mkRelay(t, store, "relay-decoy", "ws.example.com")
+	exit := mkExit(t, store, "exit-decoy")
+	route, err := store.CreateRoute(ctx, Route{
+		Name:          "decoy-route",
+		RelayNodeID:   relay.ID,
+		ExitNodeID:    exit.ID,
+		TransportType: TransportRawWS,
+		Transport:     []byte(`{"server_url":"wss://ws.example.com","room":"r1","decoy_repo_url":"https://github.com/owner/repo/"}`),
+		Enabled:       true,
 	})
 	if err != nil {
-		t.Fatalf("create node: %v", err)
+		t.Fatalf("create route: %v", err)
 	}
-	if len(node.Transports) != 1 || node.Transports[0].DecoyRepoURL != "https://github.com/Esteviredzu/example_website" {
-		t.Fatalf("created transports = %+v", node.Transports)
+	var obj map[string]any
+	if err := json.Unmarshal(route.Transport, &obj); err != nil {
+		t.Fatal(err)
 	}
-	got, err := store.GetNode(ctx, node.ID)
-	if err != nil {
-		t.Fatalf("get node: %v", err)
+	if obj["decoy_repo_url"] != "https://github.com/owner/repo" {
+		t.Fatalf("stored decoy url = %v", obj["decoy_repo_url"])
 	}
-	if got.Transports[0].DecoyRepoURL != "https://github.com/Esteviredzu/example_website" {
-		t.Fatalf("persisted decoy url = %q", got.Transports[0].DecoyRepoURL)
-	}
-
-	got.Transports[0].DecoyRepoURL = ""
-	updated, err := store.UpdateNode(ctx, got)
-	if err != nil {
-		t.Fatalf("update node: %v", err)
-	}
-	if updated.Transports[0].DecoyRepoURL != "" {
-		t.Fatalf("updated decoy url = %q, want empty", updated.Transports[0].DecoyRepoURL)
+	if obj["raw_ws_password"] == nil || obj["password"] == nil {
+		t.Fatalf("route secrets were not generated: %s", route.Transport)
 	}
 }
 
-func TestNodeRejectsInvalidDecoyRepoURL(t *testing.T) {
+func TestRouteRejectsInvalidDecoyRepoURL(t *testing.T) {
 	store := newTestStore(t)
-	_, err := store.CreateNode(context.Background(), Node{
-		Name:    "relay-bad-decoy",
-		SSHHost: "203.0.113.10",
-		IsRelay: true,
-		Transports: []Transport{
-			{Type: TransportRawWS, Domain: "ws.example.com", DecoyRepoURL: "http://github.com/owner/repo", Enabled: true},
-		},
+	ctx := context.Background()
+	relay := mkRelay(t, store, "relay-bad-decoy", "ws.example.com")
+	exit := mkExit(t, store, "exit-bad-decoy")
+	_, err := store.CreateRoute(ctx, Route{
+		Name:          "bad-decoy",
+		RelayNodeID:   relay.ID,
+		ExitNodeID:    exit.ID,
+		TransportType: TransportRawWS,
+		Transport:     []byte(`{"server_url":"wss://ws.example.com","room":"r1","decoy_repo_url":"http://github.com/owner/repo"}`),
+		Enabled:       true,
 	})
 	if !errors.Is(err, ErrInvalid) {
 		t.Fatalf("create error = %v, want ErrInvalid", err)

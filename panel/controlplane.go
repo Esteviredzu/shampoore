@@ -10,8 +10,10 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Esteviredzu/shampoore/internal/app"
 	"github.com/Esteviredzu/shampoore/internal/panelstore"
 	"github.com/Esteviredzu/shampoore/internal/provisioner"
+	"github.com/Esteviredzu/shampoore/internal/routeplan"
 )
 
 func (a *API) registerControlPlane(mux *http.ServeMux) {
@@ -24,10 +26,12 @@ func (a *API) registerControlPlane(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/nodes/{id}/start", a.startNode)
 	mux.HandleFunc("POST /api/nodes/{id}/stop", a.stopNode)
 	mux.HandleFunc("POST /api/nodes/redeploy-all", a.redeployAllNodes)
+	mux.HandleFunc("POST /api/nodes/deploy-pending", a.deployPendingNodes)
 
 	mux.HandleFunc("GET /api/routes", a.listRoutes)
 	mux.HandleFunc("POST /api/routes", a.createRoute)
 	mux.HandleFunc("GET /api/routes/{id}", a.getRoute)
+	mux.HandleFunc("POST /api/routes/{id}/deploy", a.deployRouteNodes)
 	mux.HandleFunc("PUT /api/routes/{id}", a.updateRoute)
 	mux.HandleFunc("DELETE /api/routes/{id}", a.deleteRoute)
 
@@ -39,6 +43,7 @@ func (a *API) registerControlPlane(mux *http.ServeMux) {
 	mux.HandleFunc("PATCH /api/users/{id}", a.updateUser)
 	mux.HandleFunc("DELETE /api/users/{id}", a.deleteUser)
 	mux.HandleFunc("POST /api/users/{id}/reset-traffic", a.resetUserTraffic)
+	mux.HandleFunc("POST /api/users/{id}/rotate-key", a.rotateUserEncryptionKey)
 
 	mux.HandleFunc("GET /api/settings", a.getSettings)
 	mux.HandleFunc("PUT /api/settings", a.updateSettings)
@@ -280,7 +285,89 @@ func (a *API) listRoutes(w http.ResponseWriter, r *http.Request) {
 		writeStoreErr(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, routes)
+	nodes, _ := a.store.ListNode(r.Context())
+	byID := routeplan.NewNodeSet(nodes)
+	routesByID := make(map[int64]panelstore.Route, len(routes))
+	for _, route := range routes {
+		routesByID[route.ID] = route
+	}
+	out := make([]panelstore.Route, 0, len(routes))
+	for _, route := range routes {
+		out = append(out, a.decorateRoute(r.Context(), route, byID, routesByID))
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+func (a *API) decorateRoute(ctx context.Context, route panelstore.Route, nodes routeplan.NodeSet, routesByID map[int64]panelstore.Route) panelstore.Route {
+	view := route
+	routes := make([]panelstore.Route, 0, len(routesByID))
+	for _, item := range routesByID {
+		routes = append(routes, item)
+	}
+	parents := routeplan.MultiParents(routes)[route.ID]
+	if len(parents) > 0 {
+		view.InMulti = true
+		for _, parent := range parents {
+			view.MultiParents = append(view.MultiParents, panelstore.RouteParentView{
+				ID: parent.ID, Name: parent.Name, Type: parent.TransportType, Active: parent.Enabled,
+			})
+		}
+	}
+	relayName := func(id int64) string {
+		if node, ok := nodes[id]; ok {
+			return node.Name
+		}
+		return "#" + strconv.FormatInt(id, 10)
+	}
+	exitName := relayName(route.ExitNodeID)
+	if descriptor, ok := app.DescriptorFor(route.TransportType); ok && descriptor.Caps.Multi != nil {
+		parts := make([]string, 0, len(route.Transports))
+		for _, sf := range routeplan.Subflows(route, routesByID) {
+			name := sf.Type
+			if d, ok := app.DescriptorFor(sf.Type); ok && d.DisplayName != "" {
+				name = d.DisplayName
+			}
+			if sf.RelayNodeID > 0 {
+				parts = append(parts, "["+name+" via "+relayName(sf.RelayNodeID)+"]")
+			} else {
+				parts = append(parts, "["+name+"]")
+			}
+		}
+		view.Topology = "Client → " + strings.Join(parts, " + ") + " → " + exitName
+	} else {
+		name := route.TransportType
+		if d, ok := app.DescriptorFor(route.TransportType); ok && d.DisplayName != "" {
+			name = d.DisplayName
+		}
+		if route.RelayNodeID > 0 {
+			view.Topology = "Client → [" + relayName(route.RelayNodeID) + "] → " + exitName
+		} else {
+			view.Topology = "Client → [" + name + "] → " + exitName
+		}
+	}
+	seen := map[int64]struct{}{}
+	addNode := func(id int64, role string) {
+		if id <= 0 {
+			return
+		}
+		if _, ok := seen[id]; ok {
+			return
+		}
+		seen[id] = struct{}{}
+		if node, ok := nodes[id]; ok {
+			view.DeployNodes = append(view.DeployNodes, panelstore.RouteNodeView{
+				ID: node.ID, Name: node.Name, Role: role, Status: node.Status,
+				NeedsDeploy: node.NeedsDeploy,
+				LastError:   node.LastError, UpdatedAt: node.UpdatedAt,
+			})
+		}
+	}
+	for _, sf := range routeplan.Subflows(route, routesByID) {
+		addNode(sf.RelayNodeID, "relay")
+	}
+	addNode(route.RelayNodeID, "relay")
+	addNode(route.ExitNodeID, "exit")
+	return view
 }
 
 func (a *API) createRoute(w http.ResponseWriter, r *http.Request) {
@@ -295,7 +382,6 @@ func (a *API) createRoute(w http.ResponseWriter, r *http.Request) {
 		writeStoreErr(w, err)
 		return
 	}
-	a.scheduleRedeployIfDeployed(created.ExitNodeID)
 	writeJSON(w, http.StatusCreated, created)
 }
 
@@ -310,7 +396,13 @@ func (a *API) getRoute(w http.ResponseWriter, r *http.Request) {
 		writeStoreErr(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, route)
+	nodes, _ := a.store.ListNode(r.Context())
+	routes, _ := a.store.ListRoutes(r.Context())
+	routesByID := make(map[int64]panelstore.Route, len(routes))
+	for _, item := range routes {
+		routesByID[item.ID] = item
+	}
+	writeJSON(w, http.StatusOK, a.decorateRoute(r.Context(), route, routeplan.NewNodeSet(nodes), routesByID))
 }
 
 func (a *API) updateRoute(w http.ResponseWriter, r *http.Request) {
@@ -325,16 +417,11 @@ func (a *API) updateRoute(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	route.ID = id
-	old, oldErr := a.store.GetRoute(r.Context(), id)
 	updated, err := a.store.UpdateRoute(r.Context(), route)
 	if err != nil {
 		writeStoreErr(w, err)
 		return
 	}
-	if oldErr == nil && old.ExitNodeID != updated.ExitNodeID {
-		a.scheduleRedeployIfDeployed(old.ExitNodeID)
-	}
-	a.scheduleRedeployIfDeployed(updated.ExitNodeID)
 	writeJSON(w, http.StatusOK, updated)
 }
 
@@ -344,8 +431,7 @@ func (a *API) deleteRoute(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
-	route, err := a.store.GetRoute(r.Context(), id)
-	if err != nil {
+	if _, err := a.store.GetRoute(r.Context(), id); err != nil {
 		writeStoreErr(w, err)
 		return
 	}
@@ -353,7 +439,6 @@ func (a *API) deleteRoute(w http.ResponseWriter, r *http.Request) {
 		writeStoreErr(w, err)
 		return
 	}
-	a.scheduleRedeployIfDeployed(route.ExitNodeID)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
@@ -385,6 +470,9 @@ func (a *API) listUsers(w http.ResponseWriter, r *http.Request) {
 	}
 	out := make([]userView, 0, len(users))
 	for _, u := range users {
+		if u.IsService {
+			continue
+		}
 		out = append(out, a.userView(u))
 	}
 	writeJSON(w, http.StatusOK, out)
@@ -517,4 +605,13 @@ func (a *API) resetUserTraffic(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (a *API) rotateUserEncryptionKey(w http.ResponseWriter, r *http.Request) {
+	updated, err := a.store.RotateUserEncryptionPassword(r.Context(), r.PathValue("id"))
+	if err != nil {
+		writeStoreErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, a.userView(updated))
 }

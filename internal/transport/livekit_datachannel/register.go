@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
-	"strconv"
 	"strings"
 	"time"
 
@@ -19,7 +18,6 @@ import (
 	"github.com/Esteviredzu/shampoore/internal/net/utlsdial"
 	"github.com/Esteviredzu/shampoore/internal/netdial"
 	lk "github.com/Esteviredzu/shampoore/internal/provider/livekit"
-	"github.com/Esteviredzu/shampoore/internal/transport"
 )
 
 var defaults = app.Values{
@@ -35,10 +33,10 @@ func init() {
 		Fields: []app.Field{
 			{
 				Key:         "signal_url",
-				Label:       "Signal URL",
+				Label:       "Домен / Signal URL",
 				Type:        app.FieldTypeText,
 				Required:    true,
-				Placeholder: "wss://...",
+				Placeholder: "https://example.com",
 			},
 			{
 				Key:      "api_key",
@@ -53,15 +51,20 @@ func init() {
 				Required: true,
 			},
 			{
-				Key:      "room",
-				Label:    "Room",
-				Type:     app.FieldTypeText,
-				Required: true,
+				Key:         "room",
+				Label:       "Room",
+				Type:        app.FieldTypeText,
+				Required:    false,
+				Advanced:    true,
+				Default:     "room-1",
+				Placeholder: "room-1",
+				Hint:        "Room shared by the client and the exit; the default works for a single route",
 			},
 			{
 				Key:         "data_topic",
 				Label:       "Data Topic",
 				Type:        app.FieldTypeText,
+				Advanced:    true,
 				Placeholder: "shampoore",
 			},
 			{
@@ -69,6 +72,7 @@ func init() {
 				Label:    "User ID",
 				Type:     app.FieldTypeText,
 				Required: false,
+				Internal: true,
 				Hint:     "Multiuser: joins the personal room <room_prefix>-<user_id>",
 			},
 			{
@@ -76,6 +80,7 @@ func init() {
 				Label:    "Multiuser server",
 				Type:     app.FieldTypeBool,
 				Required: false,
+				Internal: true,
 				Hint:     "Server only: run one isolated room per active user",
 			},
 			{
@@ -83,6 +88,7 @@ func init() {
 				Label:       "Room Prefix",
 				Type:        app.FieldTypeText,
 				Required:    false,
+				Advanced:    true,
 				Placeholder: "shampoore",
 			},
 			{
@@ -96,7 +102,9 @@ func init() {
 				Hint:        "chrome (default), random, firefox, safari, ios, edge",
 			},
 		},
-		Defaults: defaults,
+		Defaults:      defaults,
+		DomainField:   "signal_url",
+		DefaultScheme: "https",
 		Caps: app.Capabilities{
 			Relay:     relayProvider{},
 			Multiuser: app.MultiuserConfig{},
@@ -106,12 +114,14 @@ func init() {
 						Key:       "livekit_api_key",
 						Label:     "LiveKit API Key",
 						Generator: capability.SecretGenerator{Kind: "hex", Bytes: 8},
+						Aliases:   []string{"api_key"},
 						Editable:  true,
 					},
 					{
 						Key:       "livekit_api_secret",
 						Label:     "LiveKit API Secret",
 						Generator: capability.SecretGenerator{Kind: "base64", Bytes: 32},
+						Aliases:   []string{"api_secret"},
 						Editable:  true,
 					},
 				}
@@ -121,6 +131,8 @@ func init() {
 		EncodeURL: lk.EncodeURL,
 		Validate:  validate,
 		Build:     build,
+
+		FinalizeRoute: finalizeRoute,
 
 		Aliases:                 []string{"livekit"},
 		BuildSubscriptionConfig: buildSubscriptionConfig,
@@ -141,16 +153,23 @@ func build(
 	eff app.Values,
 ) (*app.BuildResult, error) {
 	var cfg lk.Config
-	if data := s.TransportData(); len(data) > 0 {
-		if err := json.Unmarshal(data, &cfg); err != nil {
+	rawTransport := s.TransportData()
+	if len(rawTransport) > 0 {
+		if err := json.Unmarshal(rawTransport, &cfg); err != nil {
 			return nil, err
 		}
 	}
+	hasRoomPrefix := transportHasKey(rawTransport, "room_prefix")
 	if strings.TrimSpace(cfg.UserID) == "" {
 		cfg.UserID = strings.TrimSpace(s.UserID)
 	}
 	if strings.TrimSpace(cfg.ExitNodeID) == "" {
 		cfg.ExitNodeID = strings.TrimSpace(s.ExitNodeID)
+	}
+	cfg.SignalURL = lk.NormalizeSignalURL(cfg.SignalURL)
+
+	if hasRoomPrefix && strings.TrimSpace(cfg.RoomPrefix) != "" && strings.TrimSpace(cfg.UserID) != "" {
+		cfg.Room = lk.RoomForUser(cfg.RoomPrefix, cfg.UserID)
 	}
 
 	if strings.TrimSpace(s.UserID) == "" && cfg.UserID != "" {
@@ -196,18 +215,12 @@ func build(
 		return nil, err
 	}
 
-	var pipe transport.Pipe = provider.Pipe()
-	if pipe == nil {
+	pipe, err := security.WrapClientPipe(provider.Pipe(), s.EncryptionPassword, cfg.UserID, logger)
+	if err != nil {
 		_ = provider.Stop(ctx)
-		return nil, fmt.Errorf("livekit_datachannel: pipe not created")
+		return nil, fmt.Errorf("livekit_datachannel: wrap encryption: %w", err)
 	}
-	if s.EncryptionPassword != "" {
-		wrapped, err := security.WrapPipeWithRole(pipe, s.EncryptionPassword, role, logger)
-		if err != nil {
-			_ = provider.Stop(ctx)
-			return nil, fmt.Errorf("livekit_datachannel: wrap encryption: %w", err)
-		}
-		pipe = wrapped
+	if strings.TrimSpace(s.EncryptionPassword) != "" {
 		logger.Info("livekit_datachannel: XChaCha20-Poly1305 encryption enabled")
 	}
 
@@ -265,11 +278,8 @@ func normalizeClientIdentity(cfg *lk.Config) {
 }
 
 func routeRoomPrefix(p app.RouteParams) string {
-	if p.RouteID > 0 {
-		return "route-" + strconv.FormatInt(p.RouteID, 10)
-	}
-	if name := strings.TrimSpace(p.RouteName); name != "" {
-		return name
+	if p.RouteID > 0 || strings.TrimSpace(p.RouteName) != "" {
+		return p.Namespace()
 	}
 	return "route"
 }
@@ -348,5 +358,57 @@ func livekitSettings(cfg lk.Config, p app.RouteParams, server bool) (app.Setting
 	}
 	out.ExitNodeID = p.ExitNodeID
 	out.EncryptionPassword = p.Secret("encryption_password")
+	return out, nil
+}
+
+func transportHasKey(raw json.RawMessage, key string) bool {
+	if len(raw) == 0 {
+		return false
+	}
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &obj); err != nil {
+		return false
+	}
+	_, ok := obj[key]
+	return ok
+}
+
+func stringField(obj map[string]any, key string) string {
+	value, _ := obj[key].(string)
+	return value
+}
+
+func finalizeRoute(ctx app.RouteContext, raw json.RawMessage) (json.RawMessage, error) {
+	var obj map[string]any
+	if err := json.Unmarshal(raw, &obj); err != nil {
+		return nil, fmt.Errorf("livekit: finalize route transport: %w", err)
+	}
+	userID := strings.TrimSpace(stringField(obj, "user_id"))
+	prefix := strings.TrimSpace(stringField(obj, "room_prefix"))
+	if ctx.Role == app.RouteRoleSubscription {
+		if userID == "" {
+			userID = strings.TrimSpace(ctx.UserID)
+		}
+		if prefix == "" {
+			prefix = routeRoomPrefix(ctx)
+		}
+	}
+	if signal := strings.TrimSpace(stringField(obj, "signal_url")); signal != "" {
+		obj["signal_url"] = lk.NormalizeSignalURL(signal)
+	}
+	if prefix != "" && userID != "" {
+		obj["room_prefix"] = prefix
+		obj["user_id"] = userID
+		obj["room"] = lk.RoomForUser(prefix, userID)
+	}
+	for key, value := range obj {
+		if text, ok := value.(string); ok && strings.TrimSpace(text) == "" {
+			delete(obj, key)
+		}
+	}
+	out, err := json.Marshal(obj)
+	if err != nil {
+		return nil, fmt.Errorf("livekit: encode finalized route transport: %w", err)
+	}
 	return out, nil
 }

@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/Esteviredzu/shampoore/internal/logging"
+	"github.com/Esteviredzu/shampoore/internal/version"
 )
 
 const DefaultUpdateRepo = "Esteviredzu/shampoore"
@@ -1003,6 +1004,8 @@ func isUpdateBinaryName(name string) bool {
 func (a *API) systemVersion(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"version": a.version,
+		"commit":  version.Commit,
+		"built":   version.Built,
 		"os":      runtime.GOOS,
 		"arch":    runtime.GOARCH,
 	})

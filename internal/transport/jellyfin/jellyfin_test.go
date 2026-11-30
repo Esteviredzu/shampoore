@@ -98,20 +98,22 @@ func startMux(t *testing.T, cfg Config, exitNodeID string, httpClient *http.Clie
 		t.Fatalf("new client: %v", err)
 	}
 	ctx := context.Background()
-	if err := raw.Start(ctx); err != nil {
-		t.Fatalf("client start: %v", err)
-	}
 	var tr transport.Transport = raw
 	if password != "" {
-		secured, err := security.WrapTransport(raw, password, security.RoleClient, testLogger{})
+		secured, err := security.WrapClientTransport(raw, password, cfg.UserID, testLogger{})
 		if err != nil {
 			t.Fatalf("wrap client: %v", err)
 		}
 		tr = secured
 	}
+	if err := tr.Start(ctx); err != nil {
+		t.Fatalf("client start: %v", err)
+	}
 	mux := tunnel.New(tr, testLogger{}, tunnel.Config{
 		FlushThreshold: 12000,
 		FlushInterval:  5 * time.Millisecond,
+		UserID:         cfg.UserID,
+		ExitNodeID:     exitNodeID,
 	})
 	if err := mux.Start(ctx); err != nil {
 		t.Fatalf("mux start: %v", err)
@@ -120,7 +122,7 @@ func startMux(t *testing.T, cfg Config, exitNodeID string, httpClient *http.Clie
 		stopCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		_ = mux.Stop(stopCtx)
-		_ = raw.Stop(stopCtx)
+		_ = tr.Stop(stopCtx)
 	})
 	return raw, mux
 }
@@ -262,6 +264,10 @@ func TestProfileMatchesHAR(t *testing.T) {
 	}
 	if profile.UplinkBatchWindow != 15*time.Millisecond || profile.MaxUplinkBatchBytes != 32<<10 {
 		t.Fatalf("uplink batch = %s/%d", profile.UplinkBatchWindow, profile.MaxUplinkBatchBytes)
+	}
+	if profile.DownlinkReplayBytes != 16<<20 || profile.AckInterval != 500*time.Millisecond || profile.MaxUplinkInflight != 2 {
+		t.Fatalf("replay/ack/inflight = %d/%s/%d, want 16MiB/500ms/2 (stable tuning)",
+			profile.DownlinkReplayBytes, profile.AckInterval, profile.MaxUplinkInflight)
 	}
 	wantBuckets := []int{560, 1536, 4096, 16384, 65536}
 	if len(profile.Padding.TargetBuckets) != len(wantBuckets) {
@@ -529,7 +535,7 @@ func TestMultiuserAuthorizationQuotaAndTelemetry(t *testing.T) {
 	cfg.Multiuser = true
 	cfg.UserID = ""
 
-	srv, err := newServer(cfg, testLogger{}, registry, "")
+	srv, err := newServer(cfg, testLogger{}, registry, testPipeSecret)
 	if err != nil {
 		t.Fatalf("new server: %v", err)
 	}
@@ -548,11 +554,11 @@ func TestMultiuserAuthorizationQuotaAndTelemetry(t *testing.T) {
 
 	aliceCfg := base
 	aliceCfg.UserID = "alice"
-	_, aliceMux := startMux(t, aliceCfg, testExitNodeID, httpClient, "")
+	_, aliceMux := startMux(t, aliceCfg, testExitNodeID, httpClient, testPipeSecret)
 
 	bobCfg := base
 	bobCfg.UserID = "bob"
-	bobRaw, bobMux := startMux(t, bobCfg, testExitNodeID, httpClient, "")
+	bobRaw, bobMux := startMux(t, bobCfg, testExitNodeID, httpClient, testPipeSecret)
 
 	alicePayload := []byte("payload-from-alice")
 	bobPayload := []byte("payload-from-bob!!")
@@ -638,7 +644,6 @@ func TestBondAggregatesJellyfin(t *testing.T) {
 		Registry:       registry,
 	}
 	aggregator := bond.NewServer([]string{"0-jellyfin"}, []app.SessionServer{srv}, lg, aggCfg, registry)
-	aggregator.SetEncryptionPassword(testPipeSecret)
 	aggregator.SetExitNodeID(testExitNodeID)
 	aggregator.SetSessionHandler(echoStreams)
 	srv.SetTransportSink(aggregator.Sink("0-jellyfin"))
@@ -663,16 +668,7 @@ func TestBondAggregatesJellyfin(t *testing.T) {
 	if err != nil {
 		t.Fatalf("new client: %v", err)
 	}
-	if err := raw.Start(ctx); err != nil {
-		t.Fatalf("client start: %v", err)
-	}
-	defer func() {
-		stopCtx, stopCancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer stopCancel()
-		_ = raw.Stop(stopCtx)
-	}()
-
-	secured, err := security.WrapTransport(raw, testPipeSecret, security.RoleClient, testLogger{})
+	secured, err := security.WrapClientTransport(raw, testPipeSecret, "alice", testLogger{})
 	if err != nil {
 		t.Fatalf("wrap client: %v", err)
 	}
@@ -681,7 +677,6 @@ func TestBondAggregatesJellyfin(t *testing.T) {
 		t.Fatalf("bond mux: %v", err)
 	}
 	bm.SetIdentity("alice", testExitNodeID)
-	bm.SetEncryptionPassword(testPipeSecret)
 	if err := bm.Start(ctx); err != nil {
 		t.Fatalf("bond mux start: %v", err)
 	}
@@ -829,15 +824,17 @@ func TestProvisionerRendersJellyfinRelayPlan(t *testing.T) {
 		Name:    "media",
 		IsRelay: true,
 		GeneratedSecrets: map[string]string{
-			"jellyfin_secret": testSecret,
+			"encryption_password": "enc-media",
+			"jellyfin_secret":     testSecret,
 		},
-		Transports: []panelstore.Transport{{
-			Type:    "jellyfin",
-			Domain:  "media.example.com",
-			Enabled: true,
-		}},
 	}
-	plan, err := provisioner.RenderRelayPlan(node, provisioner.RenderOptions{})
+	route := panelstore.Route{
+		ID: 7, Name: "media-route", RelayNodeID: node.ID,
+		TransportType: "jellyfin",
+		Transport:     []byte(`{"url":"https://media.example.com","secret":"` + testSecret + `"}`),
+		Enabled:       true,
+	}
+	plan, err := provisioner.RenderRelayPlan(node, provisioner.RenderOptions{Routes: []panelstore.Route{route}, Nodes: []panelstore.Node{node}})
 	if err != nil {
 		t.Fatalf("render relay plan: %v", err)
 	}
@@ -848,13 +845,13 @@ func TestProvisionerRendersJellyfinRelayPlan(t *testing.T) {
 	compose := files["docker-compose.yml"]
 	if !strings.Contains(compose, "jellyfin/jellyfin:latest") ||
 		!strings.Contains(compose, "JELLYFIN_PublishedServerUrl") ||
-		!strings.Contains(compose, "jellyfin-broker:") ||
+		!strings.Contains(compose, "relay-route-7-broker:") ||
 		!strings.Contains(compose, "shampoore-relay") {
 		t.Fatalf("relay compose missing Jellyfin services:\n%s", compose)
 	}
 	caddy := files["Caddyfile"]
 	if !strings.Contains(caddy, "media.example.com") ||
-		!strings.Contains(caddy, "reverse_proxy jellyfin-broker:8097") {
+		!strings.Contains(caddy, "reverse_proxy relay-route-7-broker:8097") {
 		t.Fatalf("Caddyfile missing jellyfin broker upstream:\n%s", caddy)
 	}
 	if strings.Contains(caddy, "shampoore-server:8097") {

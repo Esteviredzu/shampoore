@@ -48,11 +48,6 @@ func TestSubscriptionUsesRegisteredPluginTransport(t *testing.T) {
 		Name:    "plugin-relay",
 		SSHHost: "203.0.113.11",
 		IsRelay: true,
-		Transports: []panelstore.Transport{{
-			Type:    panelPluginKind,
-			Domain:  "plugin.example.com",
-			Enabled: true,
-		}},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -67,13 +62,13 @@ func TestSubscriptionUsesRegisteredPluginTransport(t *testing.T) {
 	}
 	if _, err := store.CreateRoute(ctx, panelstore.Route{
 		Name:          "plugin-route",
-		EntryNodeID:   relay.ID,
 		ExitNodeID:    exit.ID,
 		TransportType: panelPluginKind,
 		Enabled:       true,
 	}); err != nil {
 		t.Fatal(err)
 	}
+	_ = relay
 	user, err := store.CreateUser(ctx, panelstore.User{Name: "Plugin User", Enabled: true})
 	if err != nil {
 		t.Fatal(err)

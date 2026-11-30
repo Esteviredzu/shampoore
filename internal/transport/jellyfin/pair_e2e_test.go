@@ -166,7 +166,6 @@ func TestPairE2EBondAggregatesExit(t *testing.T) {
 		Registry:       registry,
 	}
 	aggregator := bond.NewServer([]string{"0-jellyfin"}, []app.SessionServer{exitSrv}, lg, aggCfg, registry)
-	aggregator.SetEncryptionPassword(testPipeSecret)
 	aggregator.SetExitNodeID(testExitNodeID)
 	aggregator.SetSessionHandler(echoStreams)
 	exitSrv.SetTransportSink(aggregator.Sink("0-jellyfin"))
@@ -190,16 +189,7 @@ func TestPairE2EBondAggregatesExit(t *testing.T) {
 	if err != nil {
 		t.Fatalf("new client: %v", err)
 	}
-	if err := raw.Start(ctx); err != nil {
-		t.Fatalf("client start: %v", err)
-	}
-	defer func() {
-		stopCtx, stopCancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer stopCancel()
-		_ = raw.Stop(stopCtx)
-	}()
-
-	secured, err := security.WrapTransport(raw, testPipeSecret, security.RoleClient, testLogger{})
+	secured, err := security.WrapClientTransport(raw, testPipeSecret, "alice", testLogger{})
 	if err != nil {
 		t.Fatalf("wrap client: %v", err)
 	}
@@ -208,7 +198,6 @@ func TestPairE2EBondAggregatesExit(t *testing.T) {
 		t.Fatalf("bond mux: %v", err)
 	}
 	bm.SetIdentity("alice", testExitNodeID)
-	bm.SetEncryptionPassword(testPipeSecret)
 	if err := bm.Start(ctx); err != nil {
 		t.Fatalf("bond mux start: %v", err)
 	}
@@ -220,6 +209,89 @@ func TestPairE2EBondAggregatesExit(t *testing.T) {
 
 	waitForPair(t, broker, 2)
 	roundTrip(t, ctx, bm, bytes.Repeat([]byte("bond-pair-jellyfin-"), 1024))
+}
+
+type preludeSpy struct {
+	transport.Transport
+	mu    sync.Mutex
+	count int
+}
+
+func (s *preludeSpy) Send(ctx context.Context, data []byte) error {
+	if bytes.HasPrefix(data, []byte("SPV3")) {
+		s.mu.Lock()
+		s.count++
+		s.mu.Unlock()
+	}
+	return s.Transport.Send(ctx, data)
+}
+
+func (s *preludeSpy) preludes() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.count
+}
+
+func TestPairE2EHandshakeOncePerSession(t *testing.T) {
+	broker, front, httpClient := newRelayBrokerFront(t, "")
+	registry := testRegistry(t, "alice")
+	exitSrv := newExitServer(t, front.URL, registry, httpClient)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	startExitServer(t, ctx, exitSrv, echoStreams)
+
+	cfg := testConfig()
+	cfg.URL = front.URL
+	cfg.UserID = "alice"
+	cfg.Role = "client"
+	raw, err := newClient(cfg, testExitNodeID, httpClient, testLogger{})
+	if err != nil {
+		t.Fatalf("new client: %v", err)
+	}
+	if err := raw.Start(ctx); err != nil {
+		t.Fatalf("client start: %v", err)
+	}
+	defer func() {
+		stopCtx, stopCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer stopCancel()
+		_ = raw.Stop(stopCtx)
+	}()
+	waitForPair(t, broker, 1)
+
+	spy := &preludeSpy{Transport: raw}
+	secured, err := security.WrapTransportWithIdentity(spy, testPipeSecret, security.RoleClient, testLogger{},
+		security.PipeIdentity{UserID: "alice"})
+	if err != nil {
+		t.Fatalf("wrap client: %v", err)
+	}
+	mux := tunnel.New(secured, testLogger{}, tunnel.Config{
+		FlushThreshold: 12000,
+		FlushInterval:  5 * time.Millisecond,
+		UserID:         "alice",
+		ExitNodeID:     testExitNodeID,
+	})
+	if err := mux.Start(ctx); err != nil {
+		t.Fatalf("mux start: %v", err)
+	}
+	defer func() {
+		stopCtx, stopCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer stopCancel()
+		_ = mux.Stop(stopCtx)
+	}()
+
+	roundTrip(t, ctx, mux, bytes.Repeat([]byte("warmup-"), 256))
+	baseline := spy.preludes()
+	if baseline < 1 || baseline > 2 {
+		t.Fatalf("session used %d SPV3 preludes before warmup completed", baseline)
+	}
+
+	for i := 0; i < 6; i++ {
+		roundTrip(t, ctx, mux, bytes.Repeat([]byte("stream-"), 512))
+	}
+	if got := spy.preludes(); got != baseline {
+		t.Fatalf("SPV3 preludes grew from %d to %d across broker requests", baseline, got)
+	}
 }
 
 func TestBrokerListenAndFallback(t *testing.T) {

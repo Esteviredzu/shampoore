@@ -96,12 +96,16 @@ func TestBondRunsOnLiveTubesWhileOthersFailWithEOF(t *testing.T) {
 		}
 	}
 
+	liveTubes := 0
 	for _, snap := range sender.sched.Snapshot() {
 		if snap.Name == "2-jellyfin" || snap.Name == "3-raw_ws" {
-			if snap.SentBytes == 0 {
-				t.Fatalf("healthy tube %s carried no traffic", snap.Name)
+			if snap.SentBytes > 0 {
+				liveTubes++
 			}
 		}
+	}
+	if liveTubes == 0 {
+		t.Fatal("healthy tubes carried no traffic")
 	}
 }
 

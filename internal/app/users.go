@@ -51,6 +51,40 @@ func PatchMultiuserUsers(raw json.RawMessage, users []auth.UserSpec) (json.RawMe
 	return updated, true, nil
 }
 
+func ForceMultiuserUsers(raw json.RawMessage, users []auth.UserSpec) (json.RawMessage, bool, error) {
+	if len(raw) == 0 {
+		return raw, false, nil
+	}
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &obj); err != nil {
+		return raw, false, err
+	}
+	if users == nil {
+		users = []auth.UserSpec{}
+	}
+	newUsers, err := json.Marshal(users)
+	if err != nil {
+		return raw, false, err
+	}
+	changed := false
+	if old, ok := obj["multiuser"]; !ok || !bytes.Equal(bytes.TrimSpace(old), []byte("true")) {
+		obj["multiuser"] = json.RawMessage("true")
+		changed = true
+	}
+	if old, ok := obj["users"]; !ok || !bytes.Equal(bytes.TrimSpace(old), newUsers) {
+		obj["users"] = newUsers
+		changed = true
+	}
+	if !changed {
+		return raw, false, nil
+	}
+	updated, err := json.Marshal(obj)
+	if err != nil {
+		return raw, false, err
+	}
+	return updated, true, nil
+}
+
 func UsersFromTransport(raw json.RawMessage) []auth.UserSpec {
 	if len(raw) == 0 {
 		return nil

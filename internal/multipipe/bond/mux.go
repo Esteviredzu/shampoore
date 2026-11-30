@@ -7,19 +7,11 @@ import (
 	"sync"
 	"time"
 
-	"github.com/Esteviredzu/shampoore/internal/core/security"
 	"github.com/Esteviredzu/shampoore/internal/logging"
 	"github.com/Esteviredzu/shampoore/internal/multiplexing"
 	"github.com/Esteviredzu/shampoore/internal/multiplexing/tunnel"
 	"github.com/Esteviredzu/shampoore/internal/transport"
 )
-
-func wrapBondTube(tr transport.Transport, password, role string, logger logging.ContextLogger) (transport.Transport, error) {
-	if tr == nil || password == "" {
-		return tr, nil
-	}
-	return security.WrapTransport(tr, password, role, logger)
-}
 
 var payloadBufPool = sync.Pool{
 	New: func() any {
@@ -130,10 +122,6 @@ func (cm *connManager) addTube(name string, tube tubeLike) {
 	if cm.conn != nil {
 		cm.conn.addSubflow(name, tube)
 	}
-}
-
-func (cm *connManager) replaceTube(name string, tube tubeLike) {
-	cm.addTube(name, tube)
 }
 
 func (cm *connManager) dropTube(name string) {
@@ -325,7 +313,6 @@ type Mux struct {
 
 	userID      string
 	exitNodeID  string
-	password    string
 	active      []transport.Transport
 	activeNames []string
 }
@@ -334,12 +321,6 @@ func (m *Mux) SetIdentity(userID, exitNodeID string) {
 	m.mu.Lock()
 	m.userID = userID
 	m.exitNodeID = exitNodeID
-	m.mu.Unlock()
-}
-
-func (m *Mux) SetEncryptionPassword(password string) {
-	m.mu.Lock()
-	m.password = password
 	m.mu.Unlock()
 }
 
@@ -394,7 +375,6 @@ func (m *Mux) Start(ctx context.Context) error {
 	}
 	m.doneMu.Unlock()
 	logger := m.logger
-	password := m.password
 	userID := m.userID
 	exitNodeID := m.exitNodeID
 	transports := append([]transport.Transport(nil), m.transports...)
@@ -427,16 +407,7 @@ func (m *Mux) Start(ctx context.Context) error {
 		}
 	}
 
-	secured := make([]transport.Transport, len(transports))
-	for i, t := range transports {
-		wrapped, err := wrapBondTube(t, password, security.RoleClient, logger)
-		if err != nil {
-			runCancel()
-			stopEvery()
-			return finish(fmt.Errorf("bond: secure transport %s: %w", names[i], err))
-		}
-		secured[i] = wrapped
-	}
+	secured := transports
 
 	results := make(chan startResult, len(secured))
 	for i := range secured {

@@ -14,9 +14,9 @@ import (
 	"github.com/google/uuid"
 )
 
-const userColumns = `id, name, sub_token, enabled, expires_at, traffic_limit_bytes,
+const userColumns = `id, name, sub_token, encryption_password, enabled, expires_at, traffic_limit_bytes,
 	used_upload_bytes, used_download_bytes, allowed_route_ids_json, max_speed_kbps,
-	last_seen_at, last_seen_node, updated_at`
+	last_seen_at, last_seen_node, is_service, updated_at`
 
 func scanUser(scanner interface{ Scan(...any) error }) (User, error) {
 	var (
@@ -25,15 +25,17 @@ func scanUser(scanner interface{ Scan(...any) error }) (User, error) {
 		expires    int64
 		allowedRaw string
 		lastSeen   string
+		service    int
 		updatedRaw string
 	)
-	err := scanner.Scan(&u.ID, &u.Name, &u.SubToken, &enabled, &expires,
+	err := scanner.Scan(&u.ID, &u.Name, &u.SubToken, &u.EncryptionPassword, &enabled, &expires,
 		&u.TrafficLimitBytes, &u.UsedUploadBytes, &u.UsedDownloadBytes, &allowedRaw,
-		&u.MaxSpeedKBps, &lastSeen, &u.LastSeenNode, &updatedRaw)
+		&u.MaxSpeedKBps, &lastSeen, &u.LastSeenNode, &service, &updatedRaw)
 	if err != nil {
 		return User{}, err
 	}
 	u.Enabled = enabled != 0
+	u.IsService = service != 0
 	u.ExpiresAt = unixExpires(expires)
 	u.LastSeenAt = parseTime(lastSeen)
 	if err := json.Unmarshal([]byte(allowedRaw), &u.AllowedRouteIDs); err != nil {
@@ -85,8 +87,23 @@ func normalizeUser(u *User) error {
 	return nil
 }
 
+func generateUserEncryptionPassword(u *User) error {
+	if u == nil || strings.TrimSpace(u.EncryptionPassword) != "" {
+		return nil
+	}
+	value, err := randomHex(32)
+	if err != nil {
+		return err
+	}
+	u.EncryptionPassword = value
+	return nil
+}
+
 func (s *Store) CreateUser(ctx context.Context, u User) (User, error) {
 	if err := normalizeUser(&u); err != nil {
+		return User{}, err
+	}
+	if err := generateUserEncryptionPassword(&u); err != nil {
 		return User{}, err
 	}
 	if err := s.validateUserRoutes(ctx, u.AllowedRouteIDs); err != nil {
@@ -100,13 +117,13 @@ func (s *Store) CreateUser(ctx context.Context, u User) (User, error) {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 	_, err = s.db.ExecContext(ctx, `INSERT INTO users
-		(id, name, sub_token, enabled, expires_at, traffic_limit_bytes,
+		(id, name, sub_token, encryption_password, enabled, expires_at, traffic_limit_bytes,
 		 used_upload_bytes, used_download_bytes, allowed_route_ids_json,
-		 max_speed_kbps, last_seen_at, last_seen_node, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', 0, ?)`,
-		u.ID, u.Name, u.SubToken, boolInt(u.Enabled), expiresUnix(u.ExpiresAt),
+		 max_speed_kbps, last_seen_at, last_seen_node, is_service, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', 0, ?, ?)`,
+		u.ID, u.Name, u.SubToken, u.EncryptionPassword, boolInt(u.Enabled), expiresUnix(u.ExpiresAt),
 		u.TrafficLimitBytes, u.UsedUploadBytes, u.UsedDownloadBytes,
-		string(allowedRaw), u.MaxSpeedKBps, formatTime(now))
+		string(allowedRaw), u.MaxSpeedKBps, boolInt(u.IsService), formatTime(now))
 	if err != nil {
 		return User{}, wrapDBErr(err, "create user")
 	}
@@ -178,6 +195,9 @@ func (s *Store) UpdateUser(ctx context.Context, u User) (User, error) {
 	if u.SubToken == "" {
 		u.SubToken = existing.SubToken
 	}
+	if strings.TrimSpace(u.EncryptionPassword) == "" {
+		u.EncryptionPassword = existing.EncryptionPassword
+	}
 	if u.AllowedRouteIDs == nil {
 		u.AllowedRouteIDs = existing.AllowedRouteIDs
 	}
@@ -185,6 +205,7 @@ func (s *Store) UpdateUser(ctx context.Context, u User) (User, error) {
 	u.UsedDownloadBytes = existing.UsedDownloadBytes
 	u.LastSeenAt = existing.LastSeenAt
 	u.LastSeenNode = existing.LastSeenNode
+	u.IsService = existing.IsService
 	if u.TrafficLimitBytes < 0 {
 		u.TrafficLimitBytes = existing.TrafficLimitBytes
 	}
@@ -204,10 +225,10 @@ func (s *Store) UpdateUser(ctx context.Context, u User) (User, error) {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 	res, err := s.db.ExecContext(ctx, `UPDATE users SET
-		name = ?, sub_token = ?, enabled = ?, expires_at = ?, traffic_limit_bytes = ?,
+		name = ?, sub_token = ?, encryption_password = ?, enabled = ?, expires_at = ?, traffic_limit_bytes = ?,
 		max_speed_kbps = ?, allowed_route_ids_json = ?, updated_at = ?
 		WHERE id = ?`,
-		u.Name, u.SubToken, boolInt(u.Enabled), expiresUnix(u.ExpiresAt),
+		u.Name, u.SubToken, u.EncryptionPassword, boolInt(u.Enabled), expiresUnix(u.ExpiresAt),
 		u.TrafficLimitBytes, u.MaxSpeedKBps, string(allowedRaw), formatTime(time.Now()), u.ID)
 	if err != nil {
 		return User{}, wrapDBErr(err, "update user")
@@ -348,36 +369,12 @@ func (s *Store) ActiveUsers(ctx context.Context, now time.Time) ([]User, error) 
 	}
 	out := make([]User, 0, len(users))
 	for _, u := range users {
-		if u.Active(now) {
-			out = append(out, u)
-		}
-	}
-	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
-	return out, nil
-}
+		if u.IsService {
 
-func (s *Store) ActiveUsersForExit(ctx context.Context, exitNodeID int64, now time.Time) ([]User, error) {
-	routes, err := s.ListRoutesForExit(ctx, exitNodeID)
-	if err != nil {
-		return nil, err
-	}
-	if len(routes) == 0 {
-		return []User{}, nil
-	}
-	users, err := s.ListUsers(ctx)
-	if err != nil {
-		return nil, err
-	}
-	out := make([]User, 0, len(users))
-	for _, u := range users {
-		if !u.Active(now) {
 			continue
 		}
-		for _, r := range routes {
-			if u.RouteAllowed(r.ID) {
-				out = append(out, u)
-				break
-			}
+		if u.Active(now) {
+			out = append(out, u)
 		}
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
@@ -432,6 +429,111 @@ func (s *Store) validateUserRoutes(ctx context.Context, ids []int64) error {
 		return invalidf("user routes %v do not exist", missing)
 	}
 	return nil
+}
+
+func (s *Store) ensureUserSecrets(ctx context.Context) error {
+	var table string
+	if err := s.db.QueryRowContext(ctx,
+		`SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'users'`).Scan(&table); err != nil {
+		return nil
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT id FROM users WHERE TRIM(encryption_password) = '' ORDER BY id`)
+	if err != nil {
+		return wrapDBErr(err, "list users without encryption password")
+	}
+	ids := make([]string, 0)
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return wrapDBErr(err, "scan user without encryption password")
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return wrapDBErr(err, "list users without encryption password")
+	}
+	rows.Close()
+	if len(ids) == 0 {
+		return nil
+	}
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	for _, id := range ids {
+		value, err := randomHex(32)
+		if err != nil {
+			return err
+		}
+		if _, err := s.db.ExecContext(ctx,
+			`UPDATE users SET encryption_password = ?, updated_at = ? WHERE id = ?`,
+			value, formatTime(time.Now()), id); err != nil {
+			return wrapDBErr(err, "generate user encryption password")
+		}
+	}
+	return nil
+}
+
+func (s *Store) RotateUserEncryptionPassword(ctx context.Context, id string) (User, error) {
+	normalized, err := auth.NormalizeUserID(id)
+	if err != nil {
+		return User{}, fmt.Errorf("%w: %v", ErrInvalid, err)
+	}
+	user, err := s.GetUser(ctx, normalized)
+	if err != nil {
+		return User{}, err
+	}
+	value, err := randomHex(32)
+	if err != nil {
+		return User{}, err
+	}
+	affected, err := s.userAffectedNodeIDs(ctx, user)
+	if err != nil {
+		return User{}, err
+	}
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE users SET encryption_password = ?, updated_at = ? WHERE id = ?`,
+		value, formatTime(time.Now()), normalized)
+	if err != nil {
+		return User{}, wrapDBErr(err, "rotate user encryption password")
+	}
+	if rows, _ := res.RowsAffected(); rows == 0 {
+		return User{}, fmt.Errorf("%w: user %s", ErrNotFound, normalized)
+	}
+	user.EncryptionPassword = value
+	if err := s.markNodesNeedDeploy(ctx, affected); err != nil {
+		return User{}, err
+	}
+	return user, nil
+}
+
+func (s *Store) userAffectedNodeIDs(ctx context.Context, user User) ([]int64, error) {
+	routes, err := s.ListRoutes(ctx)
+	if err != nil {
+		return nil, err
+	}
+	seen := map[int64]struct{}{}
+	add := func(ids []int64) {
+		for _, id := range ids {
+			if id > 0 {
+				seen[id] = struct{}{}
+			}
+		}
+	}
+	for _, route := range routes {
+		if !user.RouteAllowed(route.ID) && route.UserID != user.ID {
+			continue
+		}
+		add(s.routeAffectedNodeIDs(ctx, route))
+	}
+	out := make([]int64, 0, len(seen))
+	for id := range seen {
+		out = append(out, id)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i] < out[j] })
+	return out, nil
 }
 
 func (s *Store) pruneUserRouteRefs(ctx context.Context, ids ...int64) error {

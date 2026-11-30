@@ -1,6 +1,7 @@
 package panelstore
 
 import (
+	"encoding/json"
 	"strings"
 
 	"github.com/Esteviredzu/shampoore/internal/capability"
@@ -12,7 +13,10 @@ type TransportPolicy interface {
 	MultiKinds() []string
 	MultiStrategies(kind string) []string
 	AllowsDecoy(kind string) bool
+	SupportsRelay(kind string) bool
+	ValidateTransport(kind string, raw json.RawMessage) error
 	Secrets() []capability.SecretSpec
+	SecretsFor(kind string) []capability.SecretSpec
 	EditableSecret(key string) bool
 }
 
@@ -30,7 +34,7 @@ func (s *Store) transportPolicy() TransportPolicy {
 	if s != nil && s.policy != nil {
 		return s.policy
 	}
-	return LegacyPolicy{}
+	return DescriptorPolicy{}
 }
 
 func containsString(values []string, want string) bool {

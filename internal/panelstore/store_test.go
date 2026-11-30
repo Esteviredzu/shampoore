@@ -24,16 +24,28 @@ func mkRelay(t *testing.T, s *Store, name, domain string) Node {
 		Name:    name,
 		SSHHost: "203.0.113.10",
 		IsRelay: true,
-		Transports: []Transport{
-			{Type: TransportRawWS, Domain: domain, Enabled: true},
-			{Type: TransportSilo, Domain: "s3." + domain, Enabled: true},
-			{Type: TransportLiveKit, Domain: "lk." + domain, Enabled: true},
-		},
 	})
 	if err != nil {
 		t.Fatalf("create relay: %v", err)
 	}
+	_ = domain
 	return n
+}
+
+func rawWSTransport(domain string) []byte {
+	return []byte(`{"server_url":"wss://` + domain + `","room":"room-1"}`)
+}
+
+func siloTransport(domain string) []byte {
+	return []byte(`{"endpoint":"` + domain + `"}`)
+}
+
+func livekitTransport(domain string) []byte {
+	return []byte(`{"signal_url":"wss://` + domain + `","room":"room-1","room_prefix":"shampoore"}`)
+}
+
+func yandexTransport() []byte {
+	return []byte(`{"hash":"0123456789abcdef0123456789abcdef"}`)
 }
 
 func mkExit(t *testing.T, s *Store, name string) Node {
@@ -80,19 +92,18 @@ func TestStorePersistsAcrossReopen(t *testing.T) {
 	}
 }
 
-func TestCreateNodeRejectsDuplicateTransportTypes(t *testing.T) {
+func TestCreateNodeNeedsDeploy(t *testing.T) {
 	store := newTestStore(t)
-	_, err := store.CreateNode(context.Background(), Node{
-		Name:    "duplicate",
+	node, err := store.CreateNode(context.Background(), Node{
+		Name:    "fresh",
 		SSHHost: "203.0.113.55",
 		IsRelay: true,
-		Transports: []Transport{
-			{Type: TransportRawWS, Domain: "one.example.com", Enabled: true},
-			{Type: TransportRawWS, Domain: "two.example.com", Enabled: true},
-		},
 	})
-	if !errors.Is(err, ErrInvalid) {
-		t.Fatalf("duplicate transport error = %v, want invalid", err)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !node.NeedsDeploy || node.ConfigRevision != 1 {
+		t.Fatalf("new node needs_deploy=%v revision=%d", node.NeedsDeploy, node.ConfigRevision)
 	}
 }
 
@@ -103,16 +114,17 @@ func TestNodeCRUDAndSecrets(t *testing.T) {
 	if relay.ID == 0 || relay.NodeSecret == "" {
 		t.Fatalf("node not initialized: %+v", relay)
 	}
-	for _, key := range []string{"encryption_password", "raw_ws_password", "livekit_api_key", "livekit_api_secret", "minio_root_password", "s3_access_key", "s3_secret_key", "s3_bucket"} {
-		if relay.GeneratedSecrets[key] == "" {
-			t.Fatalf("missing generated secret %q", key)
-		}
+	if relay.GeneratedSecrets["encryption_password"] == "" {
+		t.Fatal("missing encryption_password")
+	}
+	if len(relay.GeneratedSecrets) != 1 {
+		t.Fatalf("node secrets = %+v, want only encryption_password", relay.GeneratedSecrets)
 	}
 	got, err := s.GetNode(ctx, relay.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.Name != relay.Name || len(got.Transports) != 3 {
+	if got.Name != relay.Name {
 		t.Fatalf("unexpected node: %+v", got)
 	}
 	found, err := s.FindNodeBySecret(ctx, relay.NodeSecret)
@@ -121,13 +133,15 @@ func TestNodeCRUDAndSecrets(t *testing.T) {
 	}
 
 	got.Name = "relay-de-2"
-	got.Transports[0].Domain = "ws2.example.com"
 	updated, err := s.UpdateNode(ctx, got)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if updated.Name != "relay-de-2" || updated.GeneratedSecrets["raw_ws_password"] != relay.GeneratedSecrets["raw_ws_password"] {
+	if updated.Name != "relay-de-2" || updated.GeneratedSecrets["encryption_password"] != relay.GeneratedSecrets["encryption_password"] {
 		t.Fatalf("update changed secrets or name: %+v", updated)
+	}
+	if !updated.NeedsDeploy || updated.ConfigRevision <= relay.ConfigRevision {
+		t.Fatalf("update did not bump deploy revision: %+v", updated)
 	}
 
 	if _, err := s.CreateNode(ctx, relay); !errors.Is(err, ErrConflict) {
@@ -152,9 +166,10 @@ func TestRouteCRUDAndCascade(t *testing.T) {
 	}
 	_, err := s.CreateRoute(ctx, Route{
 		Name:          "direct",
-		EntryNodeID:   relay.ID,
+		RelayNodeID:   relay.ID,
 		ExitNodeID:    relay.ID,
 		TransportType: TransportRawWS,
+		Transport:     rawWSTransport("ws.example.com"),
 		Enabled:       true,
 	})
 	if err != nil {
@@ -162,9 +177,10 @@ func TestRouteCRUDAndCascade(t *testing.T) {
 	}
 	route, err := s.CreateRoute(ctx, Route{
 		Name:          "relay-exit",
-		EntryNodeID:   relay.ID,
+		RelayNodeID:   relay.ID,
 		ExitNodeID:    exit.ID,
 		TransportType: TransportSilo,
+		Transport:     siloTransport("s3.example.com"),
 		Enabled:       true,
 	})
 	if err != nil {
@@ -172,7 +188,7 @@ func TestRouteCRUDAndCascade(t *testing.T) {
 	}
 	if _, err := s.CreateRoute(ctx, Route{
 		Name:          "bad",
-		EntryNodeID:   relay.ID,
+		RelayNodeID:   relay.ID,
 		ExitNodeID:    exit.ID,
 		TransportType: "wireguard",
 		Enabled:       true,
@@ -279,16 +295,17 @@ func TestAddTrafficAtomicConcurrent(t *testing.T) {
 	}
 }
 
-func TestActiveUsersForExitAndLimits(t *testing.T) {
+func TestActiveUsersAndLimits(t *testing.T) {
 	s := newTestStore(t)
 	ctx := context.Background()
 	relay := mkRelay(t, s, "relay", "ws.example.com")
 	exit := mkExit(t, s, "exit")
 	route, err := s.CreateRoute(ctx, Route{
 		Name:          "route",
-		EntryNodeID:   relay.ID,
+		RelayNodeID:   relay.ID,
 		ExitNodeID:    exit.ID,
 		TransportType: TransportRawWS,
+		Transport:     rawWSTransport("ws.example.com"),
 		Enabled:       true,
 	})
 	if err != nil {
@@ -325,9 +342,10 @@ func TestActiveUsersForExitAndLimits(t *testing.T) {
 	otherExit := mkExit(t, s, "exit-other")
 	otherRoute, err := s.CreateRoute(ctx, Route{
 		Name:          "route-other",
-		EntryNodeID:   relay.ID,
+		RelayNodeID:   relay.ID,
 		ExitNodeID:    otherExit.ID,
 		TransportType: TransportSilo,
+		Transport:     siloTransport("s3.other.example.com"),
 		Enabled:       true,
 	})
 	if err != nil {
@@ -341,24 +359,31 @@ func TestActiveUsersForExitAndLimits(t *testing.T) {
 		t.Fatal("user with a non-existent route was accepted")
 	}
 
-	users, err := s.ActiveUsersForExit(ctx, exit.ID, time.Now())
+	all, err := s.ActiveUsers(ctx, time.Now())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(users) != 1 || users[0].ID != active.ID {
-		t.Fatalf("active users = %+v, want only %s", users, active.ID)
+	realUsers := make([]User, 0, len(all))
+	for _, u := range all {
+		if !u.IsService {
+			realUsers = append(realUsers, u)
+		}
+	}
+
+	if len(realUsers) != 2 {
+		t.Fatalf("active users = %+v, want active + disallowed", realUsers)
+	}
+	seen := map[string]bool{}
+	for _, u := range realUsers {
+		seen[u.ID] = true
+	}
+	if !seen[active.ID] || !seen[disallowed.ID] {
+		t.Fatalf("active users = %+v, want %s and %s", realUsers, active.ID, disallowed.ID)
 	}
 	if expired.Active(time.Now()) || limited.Active(time.Now()) {
 		t.Fatal("inactive users reported active")
 	}
 	if disallowed.RouteAllowed(route.ID) {
 		t.Fatal("disallowed user may use the route")
-	}
-	all, err := s.ActiveUsers(ctx, time.Now())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(all) != 2 {
-		t.Fatalf("active users = %d, want 2 (active + disallowed)", len(all))
 	}
 }

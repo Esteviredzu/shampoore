@@ -7,31 +7,31 @@ import (
 )
 
 type testPolicy struct {
-	LegacyPolicy
+	DescriptorPolicy
 }
 
 func (testPolicy) Known(kind string) bool {
-	return kind == "plugin_transport" || LegacyPolicy{}.Known(kind)
+	return kind == "plugin_transport" || DescriptorPolicy{}.Known(kind)
 }
 
-func TestLegacyPolicyMatchesHistoricalBehaviour(t *testing.T) {
-	policy := LegacyPolicy{}
+func TestDescriptorPolicyMatchesHistoricalBehaviour(t *testing.T) {
+	policy := DescriptorPolicy{}
 	for _, kind := range []string{TransportRawWS, TransportSilo, TransportLiveKit, TransportMulti} {
 		if !policy.Known(kind) {
-			t.Fatalf("LegacyPolicy does not know %q", kind)
+			t.Fatalf("DescriptorPolicy does not know %q", kind)
 		}
 	}
 	if policy.Known("plugin_transport") {
-		t.Fatal("LegacyPolicy accepted an unknown transport")
+		t.Fatal("DescriptorPolicy accepted an unknown transport")
 	}
 	if !policy.IsMulti(TransportMulti) || policy.IsMulti(TransportRawWS) {
-		t.Fatal("LegacyPolicy multi detection is wrong")
+		t.Fatal("DescriptorPolicy multi detection is wrong")
 	}
 	if len(policy.MultiStrategies(TransportMulti)) != 2 {
-		t.Fatalf("LegacyPolicy strategies = %+v", policy.MultiStrategies(TransportMulti))
+		t.Fatalf("DescriptorPolicy strategies = %+v", policy.MultiStrategies(TransportMulti))
 	}
 	if !policy.AllowsDecoy(TransportRawWS) || policy.AllowsDecoy(TransportSilo) {
-		t.Fatal("LegacyPolicy decoy policy is wrong")
+		t.Fatal("DescriptorPolicy decoy policy is wrong")
 	}
 	if !policy.EditableSecret("raw_ws_password") {
 		t.Fatal("raw_ws_password should be editable")
@@ -54,14 +54,11 @@ func TestStoreAcceptsInjectedTransportPolicy(t *testing.T) {
 		Name:    "plugin-relay",
 		SSHHost: "203.0.113.1",
 		IsRelay: true,
-		Transports: []Transport{
-			{Type: "plugin_transport", Domain: "plugin.example.com", Enabled: true},
-		},
 	})
 	if err != nil {
 		t.Fatalf("create node: %v", err)
 	}
-	if node.GeneratedSecrets["raw_ws_password"] == "" {
-		t.Fatal("legacy secrets were not generated through the policy")
+	if node.GeneratedSecrets["encryption_password"] == "" {
+		t.Fatal("encryption_password was not generated")
 	}
 }

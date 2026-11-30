@@ -4,11 +4,13 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/Esteviredzu/shampoore/internal/panelstore"
 	"github.com/Esteviredzu/shampoore/internal/provisioner"
+	"github.com/Esteviredzu/shampoore/internal/routeplan"
 )
 
 type deployJob struct {
@@ -32,12 +34,6 @@ func (a *API) nodeLock(id int64) *sync.Mutex {
 	mu := &sync.Mutex{}
 	a.nodeLocks[id] = mu
 	return mu
-}
-
-func (a *API) forgetNodeLock(id int64) {
-	a.nodeLocksMu.Lock()
-	delete(a.nodeLocks, id)
-	a.nodeLocksMu.Unlock()
 }
 
 func (a *API) enqueueDeploy(nodeID int64, reason string) *deployJob {
@@ -65,8 +61,12 @@ func (a *API) runDeployLoop(ctx context.Context, job *deployJob) {
 		a.deployMu.Lock()
 		reason, ok := a.pending[job.nodeID]
 		if !ok {
+			cancel := job.cancel
 			delete(a.deploys, job.nodeID)
 			a.deployMu.Unlock()
+			if cancel != nil {
+				cancel()
+			}
 			close(job.done)
 			return
 		}
@@ -77,9 +77,13 @@ func (a *API) runDeployLoop(ctx context.Context, job *deployJob) {
 
 		a.deployMu.Lock()
 		if _, again := a.pending[job.nodeID]; !again {
+			cancel := job.cancel
 			job.outcome = outcome
 			delete(a.deploys, job.nodeID)
 			a.deployMu.Unlock()
+			if cancel != nil {
+				cancel()
+			}
 			close(job.done)
 			return
 		}
@@ -110,6 +114,7 @@ func (a *API) performDeploy(ctx context.Context, nodeID int64, reason string) de
 		a.logger.Warn("panel: deploy: node disappeared: ", err)
 		return deployOutcome{err: err}
 	}
+	revision := node.ConfigRevision
 	_ = a.store.SetNodeStatus(ctx, nodeID, panelstore.NodeStatusDeploying, "")
 	a.logger.Info(fmt.Sprintf("panel: deploying node %d (%s)", nodeID, reason))
 	result, err := a.provisioner.DeployNode(ctx, node)
@@ -118,11 +123,11 @@ func (a *API) performDeploy(ctx context.Context, nodeID int64, reason string) de
 	if err != nil {
 
 		if ctx.Err() == nil {
-			_ = a.store.RecordNodeDeploy(statusCtx, nodeID, panelstore.NodeStatusError, err.Error())
+			_ = a.store.RecordNodeDeploy(statusCtx, nodeID, panelstore.NodeStatusError, err.Error(), revision)
 		}
 		return deployOutcome{result: result, err: err}
 	}
-	if err := a.store.RecordNodeDeploy(statusCtx, nodeID, panelstore.NodeStatusDeployed, ""); err != nil {
+	if err := a.store.RecordNodeDeploy(statusCtx, nodeID, panelstore.NodeStatusDeployed, "", revision); err != nil {
 		a.logger.Warn("panel: deploy: set status: ", err)
 	}
 	a.syncLocalCaddy(context.Background())
@@ -237,6 +242,56 @@ func (a *API) deployNode(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+type deployNodeRef struct {
+	ID     int64  `json:"id"`
+	Name   string `json:"name"`
+	Reason string `json:"reason,omitempty"`
+}
+
+type deployQueueResult struct {
+	Queued  []deployNodeRef `json:"queued"`
+	Skipped []deployNodeRef `json:"skipped"`
+}
+
+func deployableSkipReason(node panelstore.Node, requireDeployed bool) string {
+	switch {
+	case !node.IsRelay && !node.IsExit:
+		return "node has no relay/exit role"
+	case strings.TrimSpace(node.SSHHost) == "":
+		return "ssh_host is not configured"
+	case node.Status == panelstore.NodeStatusDeploying:
+		return "deploy is already running"
+	case requireDeployed && node.Status != panelstore.NodeStatusDeployed && node.Status != panelstore.NodeStatusOnline:
+		return "node is not deployed yet"
+	}
+	return ""
+}
+
+func (a *API) queueDeployNodes(nodes []panelstore.Node, reason string, requireDeployed bool) deployQueueResult {
+	result := deployQueueResult{Queued: []deployNodeRef{}, Skipped: []deployNodeRef{}}
+	for _, node := range nodes {
+		if skip := deployableSkipReason(node, requireDeployed); skip != "" {
+			result.Skipped = append(result.Skipped, deployNodeRef{ID: node.ID, Name: node.Name, Reason: skip})
+			continue
+		}
+		_ = a.store.SetNodeStatus(context.Background(), node.ID, panelstore.NodeStatusDeploying, "")
+		if job := a.enqueueDeploy(node.ID, reason); job == nil {
+			result.Skipped = append(result.Skipped, deployNodeRef{ID: node.ID, Name: node.Name, Reason: "provisioner is not configured"})
+			continue
+		}
+		result.Queued = append(result.Queued, deployNodeRef{ID: node.ID, Name: node.Name})
+	}
+	return result
+}
+
+func writeDeployQueue(w http.ResponseWriter, result deployQueueResult) {
+	writeJSON(w, http.StatusAccepted, map[string]any{
+		"ok":      true,
+		"queued":  result.Queued,
+		"skipped": result.Skipped,
+	})
+}
+
 func (a *API) redeployAllNodes(w http.ResponseWriter, r *http.Request) {
 	if a.provisioner == nil {
 		writeErr(w, http.StatusServiceUnavailable, fmt.Errorf("provisioner is not configured"))
@@ -247,24 +302,61 @@ func (a *API) redeployAllNodes(w http.ResponseWriter, r *http.Request) {
 		writeStoreErr(w, err)
 		return
 	}
-	type nodeRef struct {
-		ID   int64  `json:"id"`
-		Name string `json:"name"`
+	writeDeployQueue(w, a.queueDeployNodes(nodes, "redeploy all requested", true))
+}
+
+func (a *API) deployPendingNodes(w http.ResponseWriter, r *http.Request) {
+	if a.provisioner == nil {
+		writeErr(w, http.StatusServiceUnavailable, fmt.Errorf("provisioner is not configured"))
+		return
 	}
-	queued := make([]nodeRef, 0, len(nodes))
-	skipped := make([]nodeRef, 0)
+	nodes, err := a.store.ListNodesNeedingDeploy(r.Context())
+	if err != nil {
+		writeStoreErr(w, err)
+		return
+	}
+	writeDeployQueue(w, a.queueDeployNodes(nodes, "routes changed", false))
+}
+
+func (a *API) deployRouteNodes(w http.ResponseWriter, r *http.Request) {
+	if a.provisioner == nil {
+		writeErr(w, http.StatusServiceUnavailable, fmt.Errorf("provisioner is not configured"))
+		return
+	}
+	id, err := pathID(r)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	route, err := a.store.GetRoute(r.Context(), id)
+	if err != nil {
+		writeStoreErr(w, err)
+		return
+	}
+	routes, err := a.store.ListRoutes(r.Context())
+	if err != nil {
+		writeStoreErr(w, err)
+		return
+	}
+	nodes, err := a.store.ListNode(r.Context())
+	if err != nil {
+		writeStoreErr(w, err)
+		return
+	}
+	routesByID := make(map[int64]panelstore.Route, len(routes))
+	for _, item := range routes {
+		routesByID[item.ID] = item
+	}
+	affected := routeplan.AffectedNodeIDs(route, routesByID)
+	byID := make(map[int64]panelstore.Node, len(nodes))
 	for _, node := range nodes {
-		if node.Status != panelstore.NodeStatusDeployed && node.Status != panelstore.NodeStatusOnline {
-			skipped = append(skipped, nodeRef{ID: node.ID, Name: node.Name})
-			continue
-		}
-		_ = a.store.SetNodeStatus(context.Background(), node.ID, panelstore.NodeStatusDeploying, "")
-		a.enqueueDeploy(node.ID, "redeploy all requested")
-		queued = append(queued, nodeRef{ID: node.ID, Name: node.Name})
+		byID[node.ID] = node
 	}
-	writeJSON(w, http.StatusAccepted, map[string]any{
-		"ok":      true,
-		"queued":  queued,
-		"skipped": skipped,
-	})
+	targets := make([]panelstore.Node, 0, len(affected))
+	for _, nodeID := range affected {
+		if node, ok := byID[nodeID]; ok {
+			targets = append(targets, node)
+		}
+	}
+	writeDeployQueue(w, a.queueDeployNodes(targets, fmt.Sprintf("route %d changed", route.ID), false))
 }

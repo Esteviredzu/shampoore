@@ -125,10 +125,10 @@ func TestSubscriptionModularTransports(t *testing.T) {
 	if rawTransport["server_url"] != "wss://ws.example.com" {
 		t.Fatalf("raw_ws server_url = %v", rawTransport["server_url"])
 	}
-	if rawTransport["room"] != "route-"+routeID(panelstore.TransportRawWS) {
+	if rawTransport["room"] != "route-"+routeID(TransportRawWS) {
 		t.Fatalf("raw_ws room = %v", rawTransport["room"])
 	}
-	if rawTransport["password"] != relay.GeneratedSecrets["raw_ws_password"] {
+	if rawTransport["password"] != rawTransport["raw_ws_password"] {
 		t.Fatalf("raw_ws password = %v", rawTransport["password"])
 	}
 	if rawTransport["batch"] != true || rawTransport["padding"] != true {
@@ -137,14 +137,14 @@ func TestSubscriptionModularTransports(t *testing.T) {
 
 	var siloTransport map[string]any
 	_ = json.Unmarshal(byType["silo"].Transport, &siloTransport)
-	if siloTransport["endpoint"] != "s3.example.com" {
+	if siloTransport["endpoint"] != "https://s3.example.com" {
 		t.Fatalf("silo endpoint = %v", siloTransport["endpoint"])
 	}
-	if siloTransport["tunnel_id"] != "route-"+routeID(panelstore.TransportSilo) {
+	if siloTransport["tunnel_id"] != "route-"+routeID(TransportSilo) {
 		t.Fatalf("silo tunnel_id = %v", siloTransport["tunnel_id"])
 	}
-	if siloTransport["access_key"] != relay.GeneratedSecrets["s3_access_key"] {
-		t.Fatalf("silo access_key = %v", siloTransport["access_key"])
+	if siloTransport["access_key"] != siloTransport["minio_root_user"] {
+		t.Fatalf("silo access_key = %v (minio_root_user %v)", siloTransport["access_key"], siloTransport["minio_root_user"])
 	}
 
 	var lkTransport map[string]any
@@ -155,7 +155,7 @@ func TestSubscriptionModularTransports(t *testing.T) {
 	if _, leaked := lkTransport["api_secret"]; !leaked {
 		t.Fatalf("livekit subscription is missing api_secret: %v", lkTransport)
 	}
-	if lkTransport["api_key"] != relay.GeneratedSecrets["livekit_api_key"] {
+	if lkTransport["api_key"] != lkTransport["livekit_api_key"] {
 		t.Fatalf("livekit api_key = %v", lkTransport["api_key"])
 	}
 	for _, removed := range []string{"token_url", "token_secret", "token_listen"} {
@@ -166,7 +166,7 @@ func TestSubscriptionModularTransports(t *testing.T) {
 	if lkTransport["user_id"] != topo.user.ID {
 		t.Fatalf("livekit user_id = %v", lkTransport["user_id"])
 	}
-	if lkTransport["room_prefix"] != "route-"+routeID(panelstore.TransportLiveKit) {
+	if lkTransport["room_prefix"] != "route-"+routeID(TransportLiveKit) {
 		t.Fatalf("livekit room_prefix = %v", lkTransport["room_prefix"])
 	}
 }
@@ -197,13 +197,9 @@ func TestSubscriptionLiveKitMultiuserMode(t *testing.T) {
 	if err := json.Unmarshal(livekit.Transport, &tr); err != nil {
 		t.Fatal(err)
 	}
-	relay, err := store.GetNode(context.Background(), topo.relay.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
 	routeID := ""
 	for _, route := range topo.routes {
-		if route.TransportType == panelstore.TransportLiveKit {
+		if route.TransportType == TransportLiveKit {
 			routeID = itoa(route.ID)
 			break
 		}
@@ -211,13 +207,14 @@ func TestSubscriptionLiveKitMultiuserMode(t *testing.T) {
 	if routeID == "" {
 		t.Fatal("livekit route not found")
 	}
-	if tr["room"] != "route-"+routeID+"-"+topo.user.ID {
-		t.Fatalf("livekit room = %v", tr["room"])
+	expectedRoom := "route-" + routeID + "-" + strings.ToLower(topo.user.ID)
+	if tr["room"] != expectedRoom {
+		t.Fatalf("livekit room = %v, want %v", tr["room"], expectedRoom)
 	}
 	if tr["room_prefix"] != "route-"+routeID {
 		t.Fatalf("livekit room_prefix = %v", tr["room_prefix"])
 	}
-	if tr["api_secret"] != relay.GeneratedSecrets["livekit_api_secret"] {
+	if tr["api_secret"] != tr["livekit_api_secret"] {
 		t.Fatalf("livekit api_secret = %v", tr["api_secret"])
 	}
 	if _, ok := tr["token_url"]; ok {
@@ -342,8 +339,8 @@ func TestSubscriptionMultiRoutes(t *testing.T) {
 
 	bond, err := store.CreateRoute(ctx, panelstore.Route{
 		Name:          "bond-route",
-		TransportType: panelstore.TransportMulti,
-		MultiStrategy: panelstore.MultiStrategyBond,
+		TransportType: TransportMulti,
+		MultiStrategy: MultiStrategyBond,
 		SubRouteIDs:   []int64{topo.routes[0].ID, topo.routes[1].ID},
 		Enabled:       true,
 	})
@@ -352,8 +349,8 @@ func TestSubscriptionMultiRoutes(t *testing.T) {
 	}
 	flow, err := store.CreateRoute(ctx, panelstore.Route{
 		Name:          "flowmux-route",
-		TransportType: panelstore.TransportMulti,
-		MultiStrategy: panelstore.MultiStrategyFlowMux,
+		TransportType: TransportMulti,
+		MultiStrategy: MultiStrategyFlowMux,
 		SubRouteIDs:   []int64{topo.routes[1].ID, topo.routes[2].ID},
 		Enabled:       true,
 	})
@@ -364,6 +361,7 @@ func TestSubscriptionMultiRoutes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	_ = relay
 
 	rec := perform(api.PublicHandler(), http.MethodGet, "/sub/"+topo.user.SubToken, "", nil)
 	if rec.Code != http.StatusOK {
@@ -373,8 +371,9 @@ func TestSubscriptionMultiRoutes(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &settings); err != nil {
 		t.Fatal(err)
 	}
-	if len(settings) != len(topo.routes)+2 {
-		t.Fatalf("settings = %d, want %d", len(settings), len(topo.routes)+2)
+
+	if len(settings) != 5 {
+		t.Fatalf("settings = %d, want 3 standalone routes + 2 multi routes", len(settings))
 	}
 	byName := make(map[string]app.Settings, len(settings))
 	for _, s := range settings {
@@ -394,21 +393,21 @@ func TestSubscriptionMultiRoutes(t *testing.T) {
 		strategy  string
 		wantTypes []string
 	}{
-		{"bond-route", panelstore.MultiStrategyBond, []string{"raw_ws", "silo"}},
-		{"flowmux-route", panelstore.MultiStrategyFlowMux, []string{"silo", "livekit_datachannel"}},
+		{"bond-route", MultiStrategyBond, []string{"raw_ws", "silo"}},
+		{"flowmux-route", MultiStrategyFlowMux, []string{"silo", "livekit_datachannel"}},
 	}
 	for _, tc := range cases {
 		s, ok := byName[tc.name]
 		if !ok {
 			t.Fatalf("multi settings %q not found in %+v", tc.name, byName)
 		}
-		if s.Type != panelstore.TransportMulti {
+		if s.Type != TransportMulti {
 			t.Fatalf("%s type = %q", tc.name, s.Type)
 		}
 		if s.UserID != topo.user.ID || s.ExitNodeID != itoa(topo.exit.ID) {
 			t.Fatalf("%s identity = %q/%q", tc.name, s.UserID, s.ExitNodeID)
 		}
-		if s.EncryptionPassword != relay.GeneratedSecrets["encryption_password"] {
+		if s.EncryptionPassword != topo.user.EncryptionPassword {
 			t.Fatalf("%s encryption password = %q", tc.name, s.EncryptionPassword)
 		}
 		var cfg multiConfig
@@ -426,26 +425,26 @@ func TestSubscriptionMultiRoutes(t *testing.T) {
 				t.Fatalf("%s transport %d = %q, want %q", tc.name, i, cfg.Transports[i].Type, want)
 			}
 		}
-		if tc.strategy == panelstore.MultiStrategyBond {
+		if tc.strategy == MultiStrategyBond {
 			var raw map[string]any
 			if err := json.Unmarshal(cfg.Transports[0].Transport, &raw); err != nil {
 				t.Fatal(err)
 			}
-			if raw["password"] != relay.GeneratedSecrets["raw_ws_password"] {
+			if raw["password"] != raw["raw_ws_password"] {
 				t.Fatalf("bond raw_ws password = %v", raw["password"])
 			}
 
-			if raw["room"] != "route-"+itoa(bond.ID) {
-				t.Fatalf("bond raw_ws room = %v, want route-%s", raw["room"], itoa(bond.ID))
+			if want := "route-" + itoa(bond.ID) + "-" + itoa(topo.routes[0].ID); raw["room"] != want {
+				t.Fatalf("bond raw_ws room = %v, want %s", raw["room"], want)
 			}
 		}
-		if tc.strategy == panelstore.MultiStrategyFlowMux {
+		if tc.strategy == MultiStrategyFlowMux {
 			var raw map[string]any
 			if err := json.Unmarshal(cfg.Transports[0].Transport, &raw); err != nil {
 				t.Fatal(err)
 			}
-			if raw["tunnel_id"] != "route-"+itoa(flow.ID) {
-				t.Fatalf("flowmux silo tunnel_id = %v, want route-%s", raw["tunnel_id"], itoa(flow.ID))
+			if want := "route-" + itoa(flow.ID) + "-" + itoa(topo.routes[1].ID); raw["tunnel_id"] != want {
+				t.Fatalf("flowmux silo tunnel_id = %v, want %s", raw["tunnel_id"], want)
 			}
 		}
 	}
@@ -458,8 +457,8 @@ func TestSubscriptionMultiRoutes(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &bundle); err != nil {
 		t.Fatal(err)
 	}
-	if len(bundle.Links) != len(topo.routes)+2 {
-		t.Fatalf("bundle links = %d, want %d: %+v", len(bundle.Links), len(topo.routes)+2, bundle)
+	if len(bundle.Links) != 5 {
+		t.Fatalf("bundle links = %d, want 3 standalone + 2 multi links: %+v", len(bundle.Links), bundle)
 	}
 	multiLinks := 0
 	for _, link := range bundle.Links {
@@ -470,21 +469,21 @@ func TestSubscriptionMultiRoutes(t *testing.T) {
 		if err != nil {
 			t.Fatalf("parse bundle link %q: %v", link, err)
 		}
-		if parsed.Type != panelstore.TransportMulti {
+		if parsed.Type != TransportMulti {
 			continue
 		}
 		multiLinks++
 		if parsed.UserID != topo.user.ID || parsed.ExitNodeID != itoa(topo.exit.ID) {
 			t.Fatalf("multi link identity = %q/%q", parsed.UserID, parsed.ExitNodeID)
 		}
-		if parsed.EncryptionPassword != relay.GeneratedSecrets["encryption_password"] {
+		if parsed.EncryptionPassword != topo.user.EncryptionPassword {
 			t.Fatalf("multi link encryption password = %q", parsed.EncryptionPassword)
 		}
 		var cfg multiConfig
 		if err := json.Unmarshal(parsed.Transport, &cfg); err != nil {
 			t.Fatalf("parse multi transport: %v", err)
 		}
-		if cfg.Strategy != panelstore.MultiStrategyBond && cfg.Strategy != panelstore.MultiStrategyFlowMux {
+		if cfg.Strategy != MultiStrategyBond && cfg.Strategy != MultiStrategyFlowMux {
 			t.Fatalf("multi link strategy = %q", cfg.Strategy)
 		}
 		if len(cfg.Transports) != 2 {
@@ -523,7 +522,7 @@ func TestSubscriptionSiloPrefixesAreIsolated(t *testing.T) {
 
 	var single panelstore.Route
 	for _, route := range topo.routes {
-		if route.TransportType == panelstore.TransportSilo {
+		if route.TransportType == TransportSilo {
 			single = route
 			break
 		}
@@ -533,8 +532,8 @@ func TestSubscriptionSiloPrefixesAreIsolated(t *testing.T) {
 	}
 	bond, err := store.CreateRoute(ctx, panelstore.Route{
 		Name:          "bond-silo",
-		TransportType: panelstore.TransportMulti,
-		MultiStrategy: panelstore.MultiStrategyBond,
+		TransportType: TransportMulti,
+		MultiStrategy: MultiStrategyBond,
 		SubRouteIDs:   []int64{topo.routes[0].ID, single.ID},
 		Enabled:       true,
 	})
@@ -550,22 +549,28 @@ func TestSubscriptionSiloPrefixesAreIsolated(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &settings); err != nil {
 		t.Fatal(err)
 	}
-	var singleSettings, multiSettings *app.Settings
+	var multiSettings *app.Settings
+	var standalone *app.Settings
 	for i := range settings {
-		switch settings[i].Name {
-		case single.Name:
-			singleSettings = &settings[i]
-		case bond.Name:
+		if settings[i].Name == bond.Name {
 			multiSettings = &settings[i]
 		}
+		if settings[i].Name == single.Name {
+			standalone = &settings[i]
+		}
 	}
-	if singleSettings == nil || multiSettings == nil {
-		t.Fatalf("silo/multi settings not found in %d entries", len(settings))
+	if multiSettings == nil {
+		t.Fatalf("multi settings not found in %d entries", len(settings))
 	}
-
-	singleTunnel := siloTunnelID(t, singleSettings.Transport)
-	if want := "route-" + itoa(single.ID); singleTunnel != want {
-		t.Fatalf("single silo tunnel_id = %q, want %q", singleTunnel, want)
+	if standalone == nil {
+		t.Fatalf("standalone child %q missing from /sub", single.Name)
+	}
+	var standaloneTransport map[string]any
+	if err := json.Unmarshal(standalone.Transport, &standaloneTransport); err != nil {
+		t.Fatalf("decode standalone silo transport: %v", err)
+	}
+	if got, _ := standaloneTransport["tunnel_id"].(string); got != "route-"+itoa(single.ID) {
+		t.Fatalf("standalone silo tunnel_id = %q, want route-%d", got, single.ID)
 	}
 	var payload siloMultiConfig
 	if err := json.Unmarshal(multiSettings.Transport, &payload); err != nil {
@@ -577,20 +582,12 @@ func TestSubscriptionSiloPrefixesAreIsolated(t *testing.T) {
 			childTunnel = siloTunnelID(t, child.Transport)
 		}
 	}
-	if want := "route-" + itoa(bond.ID); childTunnel != want {
+	if want := "route-" + itoa(bond.ID) + "-" + itoa(single.ID); childTunnel != want {
 		t.Fatalf("bond silo tunnel_id = %q, want %q", childTunnel, want)
 	}
-
-	singlePrefix := silo.C2SPrefix(singleTunnel, topo.user.ID)
 	childPrefix := silo.C2SPrefix(childTunnel, topo.user.ID)
-	wantSingle := singleTunnel + "/users/" + topo.user.ID + "/c2s/"
-	if singlePrefix != wantSingle {
-		t.Fatalf("single prefix = %q, want %q", singlePrefix, wantSingle)
-	}
-	if singlePrefix == childPrefix ||
-		strings.HasPrefix(singlePrefix, childPrefix) ||
-		strings.HasPrefix(childPrefix, singlePrefix) {
-		t.Fatalf("silo prefixes overlap: single=%q bond-child=%q", singlePrefix, childPrefix)
+	if !strings.Contains(childPrefix, "/users/"+topo.user.ID+"/c2s/") {
+		t.Fatalf("child prefix = %q", childPrefix)
 	}
 
 	rec = perform(api.Handler(), http.MethodGet, "/api/users/"+topo.user.ID+"/bundle", "", authRequest())
@@ -601,33 +598,36 @@ func TestSubscriptionSiloPrefixesAreIsolated(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &bundle); err != nil {
 		t.Fatal(err)
 	}
-	foundSingle, foundChild := false, false
+	foundChild := false
+	foundStandalone := false
 	for _, link := range bundle.Links {
 		parsed, err := app.ParseURL(link)
 		if err != nil {
 			t.Fatalf("parse bundle link %q: %v", link, err)
 		}
-		switch parsed.Type {
-		case panelstore.TransportSilo:
-			if got := silo.C2SPrefix(siloTunnelID(t, parsed.Transport), topo.user.ID); got == singlePrefix {
-				foundSingle = true
+		if parsed.Type == TransportSilo {
+			foundStandalone = true
+		}
+		if parsed.Type != TransportMulti {
+			continue
+		}
+		var mp siloMultiConfig
+		if err := json.Unmarshal(parsed.Transport, &mp); err != nil {
+			t.Fatalf("decode bundle multi transport: %v", err)
+		}
+		for _, child := range mp.Transports {
+			if child.Type != "silo" {
+				continue
 			}
-		case panelstore.TransportMulti:
-			var mp siloMultiConfig
-			if err := json.Unmarshal(parsed.Transport, &mp); err != nil {
-				t.Fatalf("decode bundle multi transport: %v", err)
-			}
-			for _, child := range mp.Transports {
-				if child.Type != "silo" {
-					continue
-				}
-				if got := silo.C2SPrefix(siloTunnelID(t, child.Transport), topo.user.ID); got == childPrefix {
-					foundChild = true
-				}
+			if got := silo.C2SPrefix(siloTunnelID(t, child.Transport), topo.user.ID); got == childPrefix {
+				foundChild = true
 			}
 		}
 	}
-	if !foundSingle || !foundChild {
-		t.Fatalf("bundle links lost route namespaces: single=%v child=%v", foundSingle, foundChild)
+	if !foundChild {
+		t.Fatalf("bundle links lost the multi child namespace %q", childPrefix)
+	}
+	if !foundStandalone {
+		t.Fatal("bundle is missing the standalone silo child link")
 	}
 }

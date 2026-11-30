@@ -5,15 +5,18 @@ import (
 	"embed"
 	"encoding/json"
 	"fmt"
-	"strconv"
+	"net"
 	"strings"
 	"text/template"
+	"time"
 
 	"gopkg.in/yaml.v3"
 
 	"github.com/Esteviredzu/shampoore/internal/app"
+	"github.com/Esteviredzu/shampoore/internal/auth"
 	"github.com/Esteviredzu/shampoore/internal/capability"
 	"github.com/Esteviredzu/shampoore/internal/panelstore"
+	"github.com/Esteviredzu/shampoore/internal/routeplan"
 )
 
 //go:embed templates
@@ -23,6 +26,9 @@ type RenderOptions struct {
 	PanelURL   string
 	LocalRelay bool
 	RuleFiles  []File
+	Routes     []panelstore.Route
+	Nodes      []panelstore.Node
+	Users      []panelstore.User
 }
 
 type relaySite struct {
@@ -37,7 +43,6 @@ type relayService struct {
 
 type relayData struct {
 	Node       panelstore.Node
-	Secrets    map[string]string
 	Sites      []relaySite
 	Services   []relayService
 	LocalRelay bool
@@ -74,41 +79,47 @@ func RenderRelayPlan(node panelstore.Node, opts RenderOptions) (RenderResult, er
 	}
 	data := relayData{
 		Node:       node,
-		Secrets:    cloneSecrets(node.GeneratedSecrets),
 		LocalRelay: opts.LocalRelay,
 		PanelURL:   strings.TrimSpace(opts.PanelURL),
+	}
+	instances, err := routeplan.RelayInstances(node, opts.Routes, opts.Nodes, opts.LocalRelay)
+	if err != nil {
+		return RenderResult{}, fmt.Errorf("provisioner: relay %q: %w", node.Name, err)
 	}
 	siteIndex := make(map[string]int)
 	seenServices := make(map[string]struct{})
 	var steps []capability.NodeStep
 	var extraFiles []File
-	for _, tr := range node.Transports {
-		if !tr.Enabled || strings.TrimSpace(tr.Domain) == "" {
-			continue
-		}
-		descriptor, ok := app.DescriptorFor(tr.Type)
+	for _, instance := range instances {
+		descriptor, ok := app.DescriptorFor(instance.Kind)
 		if !ok || descriptor.Caps.Relay == nil {
 			continue
 		}
 		for _, key := range descriptor.Caps.Relay.RelaySecrets() {
-			if strings.TrimSpace(data.Secrets[key]) == "" {
-				return RenderResult{}, fmt.Errorf("provisioner: relay %q has no %s for %s", node.Name, key, tr.Type)
+			if strings.TrimSpace(instance.Secrets[key]) == "" {
+				return RenderResult{}, fmt.Errorf("provisioner: relay %q has no %s for route %d (%s)",
+					node.Name, key, instance.RouteID, instance.Kind)
 			}
 		}
-		domain := app.SiteAddress(tr.Domain)
 		asset, err := descriptor.Caps.Relay.RelayAsset(capability.RelayContext{
-			NodeID:     node.ID,
-			NodeName:   node.Name,
-			Domain:     domain,
-			LocalRelay: opts.LocalRelay,
-			Secrets:    data.Secrets,
+			NodeID:       node.ID,
+			NodeName:     node.Name,
+			Domain:       instance.Domain,
+			LocalRelay:   opts.LocalRelay,
+			Secrets:      instance.Secrets,
+			ServiceName:  instance.ServiceName,
+			Ports:        instance.Ports,
+			RouteID:      instance.RouteID,
+			SubflowIndex: instance.SubflowIndex,
+			RouteIDs:     []int64{instance.RouteID},
+			ExitDomains:  []string{instance.Domain},
 		})
 		if err != nil {
 			return RenderResult{}, fmt.Errorf("provisioner: relay %q: %w", node.Name, err)
 		}
 		name := strings.TrimSpace(asset.Name)
 		if name == "" {
-			name = descriptor.Kind
+			name = instance.ServiceName
 		}
 		if _, ok := seenServices[name]; !ok && len(asset.Compose) > 0 {
 			seenServices[name] = struct{}{}
@@ -120,6 +131,13 @@ func RenderRelayPlan(node panelstore.Node, opts RenderOptions) (RenderResult, er
 		steps = append(steps, asset.Steps...)
 
 		upstream := strings.TrimSpace(asset.Upstream)
+		if opts.LocalRelay {
+			if local := strings.TrimSpace(asset.LocalUpstream); local != "" {
+				upstream = local
+			} else if loopback := loopbackUpstream(upstream); loopback != "" {
+				upstream = loopback
+			}
+		}
 		if upstream == "" {
 			continue
 		}
@@ -129,10 +147,10 @@ func RenderRelayPlan(node panelstore.Node, opts RenderOptions) (RenderResult, er
 			siteIndex[upstream] = idx
 			data.Sites = append(data.Sites, relaySite{Upstream: upstream})
 		}
-		data.Sites[idx].Domains = append(data.Sites[idx].Domains, domain)
+		data.Sites[idx].Domains = append(data.Sites[idx].Domains, instance.Domain)
 	}
 	if len(data.Sites) == 0 {
-		return RenderResult{}, fmt.Errorf("provisioner: relay %q has no enabled transports with domains", node.Name)
+		return RenderResult{Files: emptyRelayFiles(data)}, nil
 	}
 	fileList, err := renderTemplates("templates/relay/*.tmpl", data)
 	if err != nil {
@@ -143,6 +161,40 @@ func RenderRelayPlan(node panelstore.Node, opts RenderOptions) (RenderResult, er
 		fileList = append(fileList, agentEnvFile(data.Node, data.PanelURL))
 	}
 	return RenderResult{Files: fileList, Steps: steps}, nil
+}
+
+func loopbackUpstream(upstream string) string {
+	upstream = strings.TrimSpace(upstream)
+	if upstream == "" {
+		return ""
+	}
+	_, port, err := net.SplitHostPort(upstream)
+	if err != nil {
+		return ""
+	}
+	return net.JoinHostPort("127.0.0.1", port)
+}
+
+func emptyRelayFiles(data relayData) []File {
+	compose := "services:\n"
+	files := []File{}
+	if data.UsesAgent() {
+		compose += "  node-agent:\n" +
+			"    image: debian:bookworm-slim\n" +
+			"    restart: unless-stopped\n" +
+			"    command:\n" +
+			"      - /opt/shampoore/bin/shampoore-node-agent\n" +
+			"    env_file:\n" +
+			"      - ./agent.env\n" +
+			"    volumes:\n" +
+			"      - ./bin/shampoore-node-agent:/opt/shampoore/bin/shampoore-node-agent:ro\n" +
+			"      - agent_state:/opt/shampoore/state\n" +
+			"      - /etc/ssl/certs:/etc/ssl/certs:ro\n" +
+			"volumes:\n" +
+			"  agent_state:\n"
+		files = append(files, agentEnvFile(data.Node, data.PanelURL))
+	}
+	return append(files, File{Name: "docker-compose.yml", Mode: 0o600, Data: []byte(compose)})
 }
 
 func agentEnvFile(node panelstore.Node, panelURL string) File {
@@ -162,10 +214,7 @@ func RenderExit(node panelstore.Node, routes []panelstore.Route, nodes []panelst
 	if panelURL == "" {
 		return nil, fmt.Errorf("provisioner: panel public URL is required for the exit agent")
 	}
-	byID := make(map[int64]panelstore.Node, len(nodes))
-	for _, n := range nodes {
-		byID[n.ID] = n
-	}
+	nodeSet := routeplan.NewNodeSet(nodes)
 	data := exitData{
 		Node:     node,
 		Secrets:  cloneSecrets(node.GeneratedSecrets),
@@ -177,23 +226,21 @@ func RenderExit(node panelstore.Node, routes []panelstore.Route, nodes []panelst
 	for _, route := range routes {
 		routesByID[route.ID] = route
 	}
-	for _, route := range routes {
+	now := time.Now()
+
+	for _, route := range routeplan.StandaloneRoutes(routes) {
 		if !route.Enabled {
 			continue
 		}
-		entry, ok := byID[route.EntryNodeID]
-		if !ok {
-			return nil, fmt.Errorf("provisioner: route %d references missing entry node %d", route.ID, route.EntryNodeID)
+		users := routeUsers(route, node.ID, opts.Users, now)
+		settings, err := routeplan.RouteSettings(route, nodeSet, routesByID, routeplan.Identity{}, true, users)
+		if err != nil {
+			return nil, fmt.Errorf("provisioner: route %d: %w", route.ID, err)
 		}
-		settings, err := exitRouteSettings(node, entry, route, routesByID)
+		raw, err := marshalEnabledSettings(settings)
 		if err != nil {
 			return nil, err
 		}
-		raw, err := json.MarshalIndent(settings, "", "  ")
-		if err != nil {
-			return nil, err
-		}
-		raw = append(raw, '\n')
 		name := "configs/" + configFileName(route) + ".json"
 		data.ConfigFiles = append(data.ConfigFiles, name)
 		configFiles = append(configFiles, File{Name: name, Mode: 0o600, Data: raw})
@@ -281,100 +328,54 @@ func configFileName(route panelstore.Route) string {
 	return fmt.Sprintf("route-%d", route.ID)
 }
 
-func exitRouteSettings(
-	node, entry panelstore.Node,
-	route panelstore.Route,
-	routesByID map[int64]panelstore.Route,
-) (app.Settings, error) {
-	descriptor, ok := app.DescriptorFor(route.TransportType)
-	if ok && descriptor.Caps.Multi != nil {
-		return multiExitSettings(node, entry, route, routesByID)
+func routeUsers(route panelstore.Route, exitNodeID int64, subscribed []panelstore.User, now time.Time) []auth.UserSpec {
+	exitID := fmt.Sprintf("%d", exitNodeID)
+	specs := make([]auth.UserSpec, 0, len(subscribed))
+	seen := make(map[string]struct{}, len(subscribed))
+	add := func(spec auth.UserSpec) {
+		spec.UserID = strings.TrimSpace(spec.UserID)
+		if spec.UserID == "" {
+			return
+		}
+		if _, ok := seen[spec.UserID]; ok {
+			return
+		}
+		seen[spec.UserID] = struct{}{}
+		spec.Enabled = true
+		spec.AllowedExits = []string{exitID}
+		specs = append(specs, spec)
 	}
-	return singleExitSettings(node, entry, route, route)
-}
 
-func singleExitSettings(
-	node, entry panelstore.Node,
-	route panelstore.Route,
-	namespace panelstore.Route,
-) (app.Settings, error) {
-	tr, ok := entry.EnabledTransport(route.TransportType)
-	if !ok {
-		return app.Settings{}, fmt.Errorf("provisioner: route %d entry node %q has no enabled %s transport", route.ID, entry.Name, route.TransportType)
-	}
-	descriptor, ok := app.DescriptorFor(route.TransportType)
-	if !ok || descriptor.Caps.Server == nil {
-		return app.Settings{}, fmt.Errorf("provisioner: unsupported route transport %q", route.TransportType)
-	}
-	ctx := app.RouteContext{
-		Role:               app.RouteRoleExit,
-		RouteID:            namespace.ID,
-		RouteName:          namespace.Name,
-		UserID:             "",
-		ExitNodeID:         strconv.FormatInt(node.ID, 10),
-		Domain:             tr.Domain,
-		EncryptionPassword: entry.GeneratedSecrets["encryption_password"],
-		Secrets:            entry.GeneratedSecrets,
-	}
-	var settings app.Settings
-	var err error
-	if route.ID != namespace.ID {
-		ctx.Role = app.RouteRoleExitSubflow
-		ctx.SubRouteID = route.ID
-		ctx.SubRouteName = route.Name
-		settings, err = descriptor.ExitSubflowConfig(ctx)
-	} else {
-		settings, err = descriptor.ExitConfig(ctx)
-	}
-	if err != nil {
-		return app.Settings{}, fmt.Errorf("provisioner: route %d: %w", route.ID, err)
-	}
-	if strings.TrimSpace(settings.Name) == "" {
-		settings.Name = route.Name
-	}
-	return settings, nil
-}
-
-func multiExitSettings(
-	node, entry panelstore.Node,
-	route panelstore.Route,
-	routesByID map[int64]panelstore.Route,
-) (app.Settings, error) {
-	descriptor, ok := app.DescriptorFor(route.TransportType)
-	if !ok || descriptor.Caps.Multi == nil {
-		return app.Settings{}, fmt.Errorf("provisioner: route %d: transport %q is not a multi composer",
-			route.ID, route.TransportType)
-	}
-	req := app.MultiRequest{
-		Strategy:           route.MultiStrategy,
-		RouteID:            route.ID,
-		RouteName:          route.Name,
-		ExitNodeID:         strconv.FormatInt(node.ID, 10),
-		EncryptionPassword: entry.GeneratedSecrets["encryption_password"],
-	}
-	for _, id := range route.SubRouteIDs {
-		child, ok := routesByID[id]
-		if !ok {
-			return app.Settings{}, fmt.Errorf("provisioner: multi route %d: sub-route %d not found", route.ID, id)
+	for _, u := range subscribed {
+		if !u.Active(now) {
+			continue
 		}
-		childDescriptor, ok := app.DescriptorFor(child.TransportType)
-		if ok && childDescriptor.Caps.Multi != nil {
-			return app.Settings{}, fmt.Errorf("provisioner: multi route %d: nested multi route %d", route.ID, id)
-		}
-		childSettings, err := singleExitSettings(node, entry, child, route)
-		if err != nil {
-			return app.Settings{}, err
-		}
-		req.Subflows = append(req.Subflows, app.SubflowSpec{
-			Type:      childSettings.Type,
-			Name:      child.Name,
-			Transport: childSettings.Transport,
+		add(auth.UserSpec{
+			UserID:             u.ID,
+			ExpiresAt:          u.ExpiresAt,
+			TrafficLimitBytes:  u.TrafficLimitBytes,
+			MaxSpeedKBps:       u.MaxSpeedKBps,
+			EncryptionPassword: u.EncryptionPassword,
 		})
 	}
-	if err := descriptor.Caps.Multi.Validate(req); err != nil {
-		return app.Settings{}, fmt.Errorf("provisioner: route %d: %w", route.ID, err)
+	return specs
+}
+
+func marshalEnabledSettings(settings app.Settings) ([]byte, error) {
+	raw, err := json.MarshalIndent(settings, "", "  ")
+	if err != nil {
+		return nil, err
 	}
-	return descriptor.Caps.Multi.BuildExit(req)
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &obj); err != nil {
+		return nil, err
+	}
+	obj["enabled"] = json.RawMessage("true")
+	raw, err = json.MarshalIndent(obj, "", "  ")
+	if err != nil {
+		return nil, err
+	}
+	return append(raw, '\n'), nil
 }
 
 func renderTemplates(pattern string, data any) ([]File, error) {

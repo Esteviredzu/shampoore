@@ -4,16 +4,12 @@ services:
     restart: unless-stopped
     command:
       - /opt/shampoore/bin/shampoore-server
-      - --configs-dir=/opt/shampoore/configs
+      - --configs-dir=/var/lib/shampoore/configs
       - --control-socket=/run/shampoore/shampoore.sock
       - --rules-dir=/opt/shampoore/rules
-{{- range .ConfigFiles }}
-      - -c
-      - /opt/shampoore/{{ . }}
-{{- end }}
     volumes:
       - ./bin/shampoore-server:/opt/shampoore/bin/shampoore-server:ro
-      - ./configs:/opt/shampoore/configs
+      - /var/lib/shampoore/configs:/var/lib/shampoore/configs
       - ./rules:/opt/shampoore/rules:ro
       - shampoore-run:/run/shampoore
       - /etc/ssl/certs:/etc/ssl/certs:ro
@@ -29,7 +25,7 @@ services:
       - shampoore-server
     volumes:
       - ./bin/shampoore-node-agent:/opt/shampoore/bin/shampoore-node-agent:ro
-      - ./configs:/opt/shampoore/configs
+      - /var/lib/shampoore/configs:/var/lib/shampoore/configs
       - shampoore-run:/run/shampoore
       - agent_state:/opt/shampoore/state
       - /etc/ssl/certs:/etc/ssl/certs:ro

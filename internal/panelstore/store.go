@@ -34,7 +34,6 @@ var migrations = []string{
 		ssh_password           TEXT    NOT NULL DEFAULT '',
 		is_relay               INTEGER NOT NULL DEFAULT 0,
 		is_exit                INTEGER NOT NULL DEFAULT 0,
-		transports_json        TEXT    NOT NULL DEFAULT '[]',
 		node_secret            TEXT    NOT NULL UNIQUE,
 		generated_secrets_json TEXT    NOT NULL DEFAULT '{}',
 		socks_port             INTEGER NOT NULL DEFAULT 0,
@@ -47,7 +46,7 @@ var migrations = []string{
 		name              TEXT    NOT NULL UNIQUE,
 		entry_node_id     INTEGER NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
 		exit_node_id      INTEGER NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
-		transport_type    TEXT    NOT NULL CHECK (transport_type IN ('raw_ws','silo','livekit','multi')),
+		transport_type    TEXT    NOT NULL,
 		multi_strategy    TEXT    NOT NULL DEFAULT '',
 		sub_route_ids_json TEXT   NOT NULL DEFAULT '[]',
 		enabled           INTEGER NOT NULL DEFAULT 1
@@ -116,7 +115,7 @@ var migrations = []string{
 		name               TEXT    NOT NULL UNIQUE,
 		entry_node_id      INTEGER NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
 		exit_node_id       INTEGER NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
-		transport_type     TEXT    NOT NULL CHECK (transport_type IN ('raw_ws','silo','livekit','multi')),
+		transport_type     TEXT    NOT NULL,
 		multi_strategy     TEXT    NOT NULL DEFAULT '',
 		sub_route_ids_json TEXT    NOT NULL DEFAULT '[]',
 		enabled            INTEGER NOT NULL DEFAULT 1
@@ -199,6 +198,12 @@ var migrations = []string{
 	BEGIN
 		SELECT RAISE(ABORT, 'UNIQUE constraint failed: routes.entry_node_id, routes.exit_node_id, routes.transport_type');
 	END;`,
+	`ALTER TABLE routes ADD COLUMN relay_node_id INTEGER NULL REFERENCES nodes(id) ON DELETE CASCADE;
+	ALTER TABLE routes ADD COLUMN transport_json TEXT NOT NULL DEFAULT '{}';
+	ALTER TABLE routes ADD COLUMN transports_json TEXT NOT NULL DEFAULT '[]';
+	ALTER TABLE routes ADD COLUMN user_id TEXT NOT NULL DEFAULT '';
+	UPDATE routes SET relay_node_id = entry_node_id WHERE relay_node_id IS NULL;
+	CREATE INDEX IF NOT EXISTS idx_routes_relay ON routes(relay_node_id);`,
 }
 
 func Open(ctx context.Context, path string, opts ...Option) (*Store, error) {
@@ -219,7 +224,7 @@ func Open(ctx context.Context, path string, opts ...Option) (*Store, error) {
 	db.SetMaxOpenConns(1)
 	db.SetMaxIdleConns(1)
 
-	s := &Store{db: db, policy: LegacyPolicy{}}
+	s := &Store{db: db, policy: DescriptorPolicy{}}
 	for _, opt := range opts {
 		if opt != nil {
 			opt(s)
@@ -247,11 +252,24 @@ func Open(ctx context.Context, path string, opts ...Option) (*Store, error) {
 		_ = db.Close()
 		return nil, err
 	}
+
+	if err := s.migrateLegacyRouteTransports(ctx); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
 	if err := s.ensureNodeTelemetryColumns(ctx); err != nil {
 		_ = db.Close()
 		return nil, err
 	}
 	if err := s.ensureUserColumns(ctx); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	if err := s.cleanupRouteServiceUsers(ctx); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	if err := s.ensureUserSecrets(ctx); err != nil {
 		_ = db.Close()
 		return nil, err
 	}
@@ -314,6 +332,8 @@ func (s *Store) ensureNodeTelemetryColumns(ctx context.Context) error {
 		{"disk_used_bytes", "ALTER TABLE nodes ADD COLUMN disk_used_bytes INTEGER NOT NULL DEFAULT 0"},
 		{"disk_total_bytes", "ALTER TABLE nodes ADD COLUMN disk_total_bytes INTEGER NOT NULL DEFAULT 0"},
 		{"last_seen", "ALTER TABLE nodes ADD COLUMN last_seen TEXT NOT NULL DEFAULT ''"},
+		{"needs_deploy", "ALTER TABLE nodes ADD COLUMN needs_deploy INTEGER NOT NULL DEFAULT 0"},
+		{"config_revision", "ALTER TABLE nodes ADD COLUMN config_revision INTEGER NOT NULL DEFAULT 0"},
 	}
 	existing := make(map[string]struct{}, len(columns))
 	rows, err := s.db.QueryContext(ctx, `SELECT name FROM pragma_table_info('nodes')`)
@@ -341,6 +361,12 @@ func (s *Store) ensureNodeTelemetryColumns(ctx context.Context) error {
 			return fmt.Errorf("panelstore: add nodes.%s: %w", column.name, err)
 		}
 	}
+
+	if _, ok := existing["transports_json"]; ok {
+		if _, err := s.db.ExecContext(ctx, `ALTER TABLE nodes DROP COLUMN transports_json`); err != nil {
+			return fmt.Errorf("panelstore: drop nodes.transports_json: %w", err)
+		}
+	}
 	return nil
 }
 
@@ -352,6 +378,8 @@ func (s *Store) ensureUserColumns(ctx context.Context) error {
 		{"max_speed_kbps", "ALTER TABLE users ADD COLUMN max_speed_kbps INTEGER NOT NULL DEFAULT 0"},
 		{"last_seen_at", "ALTER TABLE users ADD COLUMN last_seen_at TEXT NOT NULL DEFAULT ''"},
 		{"last_seen_node", "ALTER TABLE users ADD COLUMN last_seen_node INTEGER NOT NULL DEFAULT 0"},
+		{"is_service", "ALTER TABLE users ADD COLUMN is_service INTEGER NOT NULL DEFAULT 0"},
+		{"encryption_password", "ALTER TABLE users ADD COLUMN encryption_password TEXT NOT NULL DEFAULT ''"},
 	}
 	existing := make(map[string]struct{}, len(columns))
 	rows, err := s.db.QueryContext(ctx, `SELECT name FROM pragma_table_info('users')`)

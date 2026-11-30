@@ -158,7 +158,6 @@ func TestBondThreeTubesRoundTripAndIdle(t *testing.T) {
 		FlushThreshold: 8192,
 		FlushInterval:  5 * time.Millisecond,
 	}, registry)
-	aggregator.SetEncryptionPassword(tubesPassword)
 	aggregator.SetExitNodeID("42")
 
 	ready := make(chan struct{})
@@ -204,7 +203,6 @@ func TestBondThreeTubesRoundTripAndIdle(t *testing.T) {
 		t.Fatalf("client mux: %v", err)
 	}
 	clientMux.SetIdentity("alice", "42")
-	clientMux.SetEncryptionPassword(tubesPassword)
 	if err := clientMux.Start(ctx); err != nil {
 		t.Fatalf("client start: %v", err)
 	}

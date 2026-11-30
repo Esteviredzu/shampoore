@@ -1,4 +1,4 @@
-  relay:
+  {{ .Name }}:
     image: debian:bookworm-slim
     restart: unless-stopped
     command:
@@ -11,7 +11,7 @@
       - /opt/shampoore/decoy
     volumes:
       - ./bin/shampoore-relay:/opt/shampoore/bin/shampoore-relay:ro
-      - ./decoy:/opt/shampoore/decoy:ro
+      - ./decoy/{{ .Name }}:/opt/shampoore/decoy:ro
 {{ if .LocalRelay }}    ports:
-      - "127.0.0.1:8787:8787"
+      - "127.0.0.1:{{ .Port }}:8787"
 {{ end }}

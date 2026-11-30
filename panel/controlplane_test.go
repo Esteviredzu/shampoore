@@ -23,6 +23,7 @@ type fakeDeployer struct {
 	calls        int
 	cleanupCalls int
 	serviceCalls int
+	deployedIDs  []int64
 	lastRunning  bool
 	started      chan struct{}
 	block        chan struct{}
@@ -49,6 +50,7 @@ func (f *fakeDeployer) CleanupNode(_ context.Context, node panelstore.Node) (*pr
 func (f *fakeDeployer) DeployNode(_ context.Context, node panelstore.Node) (*provisioner.DeployResult, error) {
 	f.mu.Lock()
 	f.calls++
+	f.deployedIDs = append(f.deployedIDs, node.ID)
 	f.mu.Unlock()
 	if f.started != nil {
 		f.once.Do(func() { close(f.started) })
@@ -92,7 +94,6 @@ func newControlTestAPI(t *testing.T) (*API, *panelstore.Store, *fakeDeployer, st
 		&fakeManager{},
 		logging.New("panel-test", false),
 		"secret-token",
-		dir,
 		nil,
 		"",
 		WithStore(store),
@@ -125,10 +126,7 @@ func TestControlPlaneNodeRouteUserCRUD(t *testing.T) {
 	h := api.Handler()
 
 	relayBody := `{
-		"name":"relay-de","ssh_host":"203.0.113.10","is_relay":true,
-		"transports":[{"type":"raw_ws","domain":"ws.example.com","enabled":true},
-		              {"type":"silo","domain":"s3.example.com","enabled":true},
-		              {"type":"livekit","domain":"lk.example.com","enabled":true}]
+		"name":"relay-de","ssh_host":"203.0.113.10","is_relay":true
 	}`
 	rec := perform(h, http.MethodPost, "/api/nodes", relayBody, authRequest())
 	if rec.Code != http.StatusCreated {
@@ -138,11 +136,18 @@ func TestControlPlaneNodeRouteUserCRUD(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &relay); err != nil {
 		t.Fatal(err)
 	}
-	if relay.ID == 0 || relay.NodeSecret == "" || len(relay.Secrets) == 0 {
+	if relay.ID == 0 || !relay.NeedsDeploy {
 		t.Fatalf("relay not initialized: %+v", relay)
 	}
-	if relay.EncryptionCipher != panelstore.EncryptionCipherName {
-		t.Fatalf("encryption cipher = %q", relay.EncryptionCipher)
+	storedRelay, err := store.GetNode(context.Background(), relay.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if storedRelay.NodeSecret == "" {
+		t.Fatalf("relay node secret was not generated: %+v", storedRelay)
+	}
+	if strings.Contains(rec.Body.String(), `"transports"`) {
+		t.Fatalf("node API still exposes transports: %s", rec.Body.String())
 	}
 
 	exitBody := `{"name":"exit-fr","ssh_host":"198.51.100.20","is_exit":true}`
@@ -153,7 +158,7 @@ func TestControlPlaneNodeRouteUserCRUD(t *testing.T) {
 	var exit panelstore.Node
 	_ = json.Unmarshal(rec.Body.Bytes(), &exit)
 
-	routeBody := `{"name":"de-fr","entry_node_id":` + itoa(relay.ID) + `,"exit_node_id":` + itoa(exit.ID) + `,"transport_type":"raw_ws","enabled":true}`
+	routeBody := `{"name":"de-fr","entry_node_id":` + itoa(relay.ID) + `,"exit_node_id":` + itoa(exit.ID) + `,"transport_type":"raw_ws","transport":{"server_url":"wss://ws.example.com","endpoint":"wss://ws.example.com","signal_url":"wss://ws.example.com","url":"wss://ws.example.com","password":"ws-test","bucket":"bucket-test"},"enabled":true}`
 	rec = perform(h, http.MethodPost, "/api/routes", routeBody, authRequest())
 	if rec.Code != http.StatusCreated {
 		t.Fatalf("create route = %d: %s", rec.Code, rec.Body.String())
@@ -201,7 +206,7 @@ func TestNodeServiceToggleUpdatesStatus(t *testing.T) {
 	api, store, deployer, _ := newControlTestAPI(t)
 	h := api.Handler()
 
-	rec := perform(h, http.MethodPost, "/api/nodes", `{"name":"relay","ssh_host":"203.0.113.1","is_relay":true,"transports":[{"type":"raw_ws","domain":"ws.example.com","enabled":true}]}`, authRequest())
+	rec := perform(h, http.MethodPost, "/api/nodes", `{"name":"relay","ssh_host":"203.0.113.1","is_relay":true}`, authRequest())
 	if rec.Code != http.StatusCreated {
 		t.Fatalf("create node = %d: %s", rec.Code, rec.Body.String())
 	}
@@ -254,7 +259,7 @@ func TestNodeServiceToggleUpdatesStatus(t *testing.T) {
 func TestDeployNodeAndConflict(t *testing.T) {
 	api, store, deployer, _ := newControlTestAPI(t)
 	h := api.Handler()
-	rec := perform(h, http.MethodPost, "/api/nodes", `{"name":"relay","ssh_host":"203.0.113.1","is_relay":true,"transports":[{"type":"raw_ws","domain":"ws.example.com","enabled":true}]}`, authRequest())
+	rec := perform(h, http.MethodPost, "/api/nodes", `{"name":"relay","ssh_host":"203.0.113.1","is_relay":true}`, authRequest())
 	if rec.Code != http.StatusCreated {
 		t.Fatalf("create node = %d: %s", rec.Code, rec.Body.String())
 	}
@@ -315,86 +320,67 @@ func TestDeployNodeAndConflict(t *testing.T) {
 	}
 }
 
-func TestControlPlaneRejectsDuplicateTransportTypes(t *testing.T) {
-	api, _, _, _ := newControlTestAPI(t)
-	rec := perform(api.Handler(), http.MethodPost, "/api/nodes", `{
-		"name":"relay-dup","ssh_host":"203.0.113.44","is_relay":true,
-		"transports":[
-			{"type":"livekit","domain":"lk-one.example.com","enabled":true},
-			{"type":"livekit","domain":"lk-two.example.com","enabled":true}
-		]
-	}`, authRequest())
-	if rec.Code != http.StatusBadRequest {
-		t.Fatalf("duplicate transports = %d, want 400: %s", rec.Code, rec.Body.String())
+func TestControlPlaneRejectsDuplicateRelayDomain(t *testing.T) {
+	api, store, _, _ := newControlTestAPI(t)
+	h := api.Handler()
+	ctx := context.Background()
+	relay, err := store.CreateNode(ctx, panelstore.Node{Name: "relay-domain", SSHHost: "203.0.113.44", IsRelay: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	exit, err := store.CreateNode(ctx, panelstore.Node{Name: "exit-domain", SSHHost: "198.51.100.44", IsExit: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	first := `{"name":"domain-a","relay_node_id":` + itoa(relay.ID) + `,"exit_node_id":` + itoa(exit.ID) +
+		`,"transport_type":"raw_ws","transport":{"server_url":"wss://ws.example.com"},"enabled":true}`
+	if rec := perform(h, http.MethodPost, "/api/routes", first, authRequest()); rec.Code != http.StatusCreated {
+		t.Fatalf("first route = %d: %s", rec.Code, rec.Body.String())
+	}
+	duplicate := `{"name":"domain-b","relay_node_id":` + itoa(relay.ID) + `,"exit_node_id":` + itoa(exit.ID) +
+		`,"transport_type":"silo","transport":{"endpoint":"ws.example.com"},"enabled":true}`
+	if rec := perform(h, http.MethodPost, "/api/routes", duplicate, authRequest()); rec.Code != http.StatusConflict {
+		t.Fatalf("duplicate domain = %d, want 409: %s", rec.Code, rec.Body.String())
+	}
+	other := `{"name":"domain-c","relay_node_id":` + itoa(relay.ID) + `,"exit_node_id":` + itoa(exit.ID) +
+		`,"transport_type":"silo","transport":{"endpoint":"s3.example.com"},"enabled":true}`
+	if rec := perform(h, http.MethodPost, "/api/routes", other, authRequest()); rec.Code != http.StatusCreated {
+		t.Fatalf("distinct domain = %d: %s", rec.Code, rec.Body.String())
 	}
 }
 
-func TestControlPlaneNodeSecretsExposedAndEditable(t *testing.T) {
+func TestControlPlaneNodeIsInfrastructureOnly(t *testing.T) {
 	api, _, _, _ := newControlTestAPI(t)
 	h := api.Handler()
 
 	createBody := `{
-		"name":"relay-secrets","ssh_host":"203.0.113.77","is_relay":true,
+		"name":"relay-infra","ssh_host":"203.0.113.77","is_relay":true,
 		"transports":[{"type":"raw_ws","domain":"ws.example.com","enabled":true}],
-		"secrets":{
-			"encryption_password":"custom-enc",
-			"raw_ws_password":"custom-raw",
-			"livekit_api_key":"custom-key",
-			"livekit_api_secret":"custom-secret",
-			"minio_root_user":"custom-minio",
-			"minio_root_password":"custom-minio-pass",
-			"s3_bucket":"custom-bucket"
-		}
+		"secrets":{"raw_ws_password":"custom-raw"}
 	}`
 	rec := perform(h, http.MethodPost, "/api/nodes", createBody, authRequest())
 	if rec.Code != http.StatusCreated {
 		t.Fatalf("create node = %d: %s", rec.Code, rec.Body.String())
 	}
+	for _, forbidden := range []string{"transports", "secrets", "generated_secrets", "encryption_cipher"} {
+		if strings.Contains(rec.Body.String(), `"`+forbidden+`"`) {
+			t.Fatalf("node response leaks %s: %s", forbidden, rec.Body.String())
+		}
+	}
 	var created panelstore.Node
 	if err := json.Unmarshal(rec.Body.Bytes(), &created); err != nil {
 		t.Fatal(err)
 	}
-	if created.EncryptionCipher != panelstore.EncryptionCipherName {
-		t.Fatalf("encryption_cipher = %q", created.EncryptionCipher)
-	}
-	for key, want := range map[string]string{
-		"encryption_password": "custom-enc",
-		"raw_ws_password":     "custom-raw",
-		"livekit_api_key":     "custom-key",
-		"livekit_api_secret":  "custom-secret",
-		"minio_root_user":     "custom-minio",
-		"minio_root_password": "custom-minio-pass",
-		"s3_bucket":           "custom-bucket",
-	} {
-		if got := created.Secrets[key]; got != want {
-			t.Fatalf("created secret %q = %q, want %q", key, got, want)
-		}
+	if !created.NeedsDeploy || created.ConfigRevision == 0 {
+		t.Fatalf("new node deploy flags = %+v", created)
 	}
 
 	rec = perform(h, http.MethodGet, "/api/nodes/"+itoa(created.ID), "", authRequest())
-	if rec.Code != http.StatusOK {
-		t.Fatalf("get node = %d: %s", rec.Code, rec.Body.String())
-	}
-	if strings.Contains(rec.Body.String(), "generated_secrets") {
-		t.Fatalf("GET /api/nodes leaked generated_secrets: %s", rec.Body.String())
-	}
-	var fetched panelstore.Node
-	if err := json.Unmarshal(rec.Body.Bytes(), &fetched); err != nil {
-		t.Fatal(err)
-	}
-	if fetched.Secrets["raw_ws_password"] != "custom-raw" || fetched.EncryptionCipher != panelstore.EncryptionCipherName {
-		t.Fatalf("fetched node secrets/cipher = %+v", fetched)
-	}
-	rec = perform(h, http.MethodGet, "/api/nodes", "", authRequest())
-	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"secrets"`) || !strings.Contains(rec.Body.String(), `"encryption_cipher"`) {
-		t.Fatalf("list nodes = %d: %s", rec.Code, rec.Body.String())
+	if rec.Code != http.StatusOK || strings.Contains(rec.Body.String(), "generated_secrets") {
+		t.Fatalf("GET node = %d: %s", rec.Code, rec.Body.String())
 	}
 
-	updateBody := `{
-		"name":"relay-secrets","ssh_host":"203.0.113.77","is_relay":true,
-		"transports":[{"type":"raw_ws","domain":"ws.example.com","enabled":true}],
-		"secrets":{"raw_ws_password":"rotated-raw"}
-	}`
+	updateBody := `{"name":"relay-infra-2","ssh_host":"203.0.113.77","is_relay":true}`
 	rec = perform(h, http.MethodPut, "/api/nodes/"+itoa(created.ID), updateBody, authRequest())
 	if rec.Code != http.StatusOK {
 		t.Fatalf("update node = %d: %s", rec.Code, rec.Body.String())
@@ -403,21 +389,8 @@ func TestControlPlaneNodeSecretsExposedAndEditable(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &updated); err != nil {
 		t.Fatal(err)
 	}
-	if updated.Secrets["raw_ws_password"] != "rotated-raw" {
-		t.Fatalf("rotated raw_ws_password = %q", updated.Secrets["raw_ws_password"])
-	}
-	if updated.Secrets["encryption_password"] != "custom-enc" {
-		t.Fatalf("partial update rotated encryption_password: %q", updated.Secrets["encryption_password"])
-	}
-
-	badBody := `{
-		"name":"relay-secrets","ssh_host":"203.0.113.77","is_relay":true,
-		"transports":[{"type":"raw_ws","domain":"ws.example.com","enabled":true}],
-		"secrets":{"raw_ws_password":"bad\nvalue"}
-	}`
-	rec = perform(h, http.MethodPut, "/api/nodes/"+itoa(created.ID), badBody, authRequest())
-	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "control characters") {
-		t.Fatalf("invalid secret update = %d, want 400 control-character error: %s", rec.Code, rec.Body.String())
+	if updated.ConfigRevision <= created.ConfigRevision || !updated.NeedsDeploy {
+		t.Fatalf("update did not bump deploy revision: %+v", updated)
 	}
 }
 
@@ -426,9 +399,7 @@ func TestControlPlaneMultiRouteAPI(t *testing.T) {
 	h := api.Handler()
 
 	rec := perform(h, http.MethodPost, "/api/nodes", `{
-		"name":"relay-multi-api","ssh_host":"203.0.113.60","is_relay":true,
-		"transports":[{"type":"raw_ws","domain":"ws.example.com","enabled":true},
-		              {"type":"silo","domain":"s3.example.com","enabled":true}]
+		"name":"relay-multi-api","ssh_host":"203.0.113.60","is_relay":true
 	}`, authRequest())
 	if rec.Code != http.StatusCreated {
 		t.Fatalf("create relay = %d: %s", rec.Code, rec.Body.String())
@@ -444,8 +415,12 @@ func TestControlPlaneMultiRouteAPI(t *testing.T) {
 
 	var singles []panelstore.Route
 	for _, kind := range []string{"raw_ws", "silo"} {
+		transport := `{"server_url":"wss://ws.example.com"}`
+		if kind == "silo" {
+			transport = `{"endpoint":"s3.example.com"}`
+		}
 		body := `{"name":"multi-api-` + kind + `","entry_node_id":` + itoa(relay.ID) +
-			`,"exit_node_id":` + itoa(exit.ID) + `,"transport_type":"` + kind + `","enabled":true}`
+			`,"exit_node_id":` + itoa(exit.ID) + `,"transport_type":"` + kind + `","transport":` + transport + `,"enabled":true}`
 		rec = perform(h, http.MethodPost, "/api/routes", body, authRequest())
 		if rec.Code != http.StatusCreated {
 			t.Fatalf("create %s route = %d: %s", kind, rec.Code, rec.Body.String())
@@ -465,16 +440,36 @@ func TestControlPlaneMultiRouteAPI(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &multi); err != nil {
 		t.Fatal(err)
 	}
-	if multi.TransportType != panelstore.TransportMulti || multi.MultiStrategy != panelstore.MultiStrategyBond {
+	if multi.TransportType != TransportMulti || multi.MultiStrategy != MultiStrategyBond {
 		t.Fatalf("multi route = %+v", multi)
 	}
-	if len(multi.SubRouteIDs) != 2 || multi.EntryNodeID != relay.ID || multi.ExitNodeID != exit.ID {
+	if len(multi.SubRouteIDs) != 2 || multi.RelayNodeID != 0 || multi.ExitNodeID != exit.ID {
 		t.Fatalf("multi route endpoints/sub-routes = %+v", multi)
 	}
 
 	rec = perform(h, http.MethodGet, "/api/routes", "", authRequest())
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"sub_route_ids"`) {
 		t.Fatalf("list routes = %d: %s", rec.Code, rec.Body.String())
+	}
+	var routeViews []panelstore.Route
+	if err := json.Unmarshal(rec.Body.Bytes(), &routeViews); err != nil {
+		t.Fatal(err)
+	}
+	for _, view := range routeViews {
+		if view.ID != multi.ID {
+			continue
+		}
+		if !strings.Contains(view.Topology, "Raw WebSocket") || !strings.Contains(view.Topology, "Silo") ||
+			!strings.Contains(view.Topology, exit.Name) {
+			t.Fatalf("multi topology = %q, want both child transports and %q", view.Topology, exit.Name)
+		}
+		deploy := map[int64]bool{}
+		for _, node := range view.DeployNodes {
+			deploy[node.ID] = true
+		}
+		if !deploy[relay.ID] || !deploy[exit.ID] {
+			t.Fatalf("multi deploy nodes = %+v, want relay %d and exit %d", view.DeployNodes, relay.ID, exit.ID)
+		}
 	}
 
 	rec = perform(h, http.MethodDelete, "/api/routes/"+itoa(singles[0].ID), "", authRequest())

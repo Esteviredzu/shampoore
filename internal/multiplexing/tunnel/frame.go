@@ -26,6 +26,8 @@ const (
 
 	FrameHeaderSize = 30
 
+	maxFramePayload = 16 << 20
+
 	frameOffMagic    = 0
 	frameOffVersion  = 4
 	frameOffType     = 5
@@ -160,6 +162,10 @@ func EncodeFrame(f *TunnelFrame) ([]byte, error) {
 		return nil, fmt.Errorf("tunnel: unknown frame type: %d", byte(f.Type))
 	}
 
+	if len(payload) > maxFramePayload {
+		return nil, fmt.Errorf("tunnel: frame payload too large: %d", len(payload))
+	}
+
 	out := make([]byte, FrameHeaderSize+len(payload))
 	copy(out[frameOffMagic:frameOffMagic+4], frameMagic[:])
 	out[frameOffVersion] = frameVersion
@@ -223,6 +229,9 @@ func (d *FrameDecoder) Feed(data []byte) ([]*TunnelFrame, error) {
 		payloadSize := binary.BigEndian.Uint32(hdr[frameOffLength : frameOffLength+4])
 		epoch := binary.BigEndian.Uint32(hdr[frameOffEpoch : frameOffEpoch+4])
 
+		if payloadSize > maxFramePayload {
+			return frames, fmt.Errorf("tunnel: frame payload too large: %d", payloadSize)
+		}
 		total := FrameHeaderSize + int(payloadSize)
 		if avail < total {
 			break

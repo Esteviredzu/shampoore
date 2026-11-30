@@ -8,7 +8,6 @@ import (
 
 	"github.com/Esteviredzu/shampoore/internal/app"
 	"github.com/Esteviredzu/shampoore/internal/auth"
-	"github.com/Esteviredzu/shampoore/internal/core/security"
 	"github.com/Esteviredzu/shampoore/internal/logging"
 	"github.com/Esteviredzu/shampoore/internal/multiplexing"
 	"github.com/Esteviredzu/shampoore/internal/multiplexing/tunnel"
@@ -26,7 +25,6 @@ type Server struct {
 	registry *auth.UserRegistry
 	children []app.SessionServer
 
-	password   string
 	exitNodeID string
 
 	mu      sync.Mutex
@@ -82,12 +80,6 @@ func NewServer(
 func (s *Server) SetSessionHandler(handler app.SessionHandler) {
 	s.mu.Lock()
 	s.handler = handler
-	s.mu.Unlock()
-}
-
-func (s *Server) SetEncryptionPassword(password string) {
-	s.mu.Lock()
-	s.password = password
 	s.mu.Unlock()
 }
 
@@ -248,16 +240,11 @@ func (s *Server) attachTube(agg *aggregate, tube string, raw transport.Transport
 		return
 	}
 	s.mu.Lock()
-	password := s.password
 	logger := s.logger
 	aggCtx := agg.ctx
 	s.mu.Unlock()
 
-	wrapped, err := wrapBondTube(raw, password, security.RoleServer, logger)
-	if err != nil {
-		logger.Warn("bond: secure tube ", tube, ": ", err)
-		return
-	}
+	wrapped := raw
 
 	backoff := tubeStartRetryBase
 	for {

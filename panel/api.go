@@ -11,18 +11,15 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
-	"github.com/Esteviredzu/shampoore/internal/app"
 	"github.com/Esteviredzu/shampoore/internal/control"
 	"github.com/Esteviredzu/shampoore/internal/geofilter"
 	"github.com/Esteviredzu/shampoore/internal/logging"
 	"github.com/Esteviredzu/shampoore/internal/panelstore"
-	"github.com/Esteviredzu/shampoore/internal/server/manager"
 	"github.com/Esteviredzu/shampoore/internal/version"
 )
 
@@ -30,14 +27,13 @@ import (
 var staticFS embed.FS
 
 type API struct {
-	client     *control.Client
-	sup        ServerManager
-	logger     *logging.Logger
-	token      string
-	configsDir string
-	filter     *geofilter.Filter
-	rulesDir   string
-	limiter    *loginLimiter
+	client   *control.Client
+	sup      ServerManager
+	logger   *logging.Logger
+	token    string
+	filter   *geofilter.Filter
+	rulesDir string
+	limiter  *loginLimiter
 
 	store       *panelstore.Store
 	provisioner NodeDeployer
@@ -66,13 +62,12 @@ type API struct {
 	updater   *updater
 }
 
-func New(client *control.Client, sup ServerManager, logger *logging.Logger, token, configsDir string, filter *geofilter.Filter, rulesDir string, opts ...Option) *API {
+func New(client *control.Client, sup ServerManager, logger *logging.Logger, token string, filter *geofilter.Filter, rulesDir string, opts ...Option) *API {
 	a := &API{
 		client:         client,
 		sup:            sup,
 		logger:         logger,
 		token:          strings.TrimSpace(token),
-		configsDir:     configsDir,
 		filter:         filter,
 		rulesDir:       rulesDir,
 		limiter:        newLoginLimiter(),
@@ -122,17 +117,6 @@ func (a *API) Handler() http.Handler {
 	a.registerSystemRoutes(mux)
 
 	mux.HandleFunc("GET /api/templates", a.templates)
-	mux.HandleFunc("GET /api/configs", a.list)
-	mux.HandleFunc("POST /api/configs", a.add)
-	mux.HandleFunc("POST /api/configs/validate", a.validate)
-	mux.HandleFunc("GET /api/configs/{name}", a.get)
-	mux.HandleFunc("GET /api/configs/{name}/export", a.exportConfig)
-	mux.HandleFunc("PUT /api/configs/{name}", a.update)
-	mux.HandleFunc("DELETE /api/configs/{name}", a.remove)
-	mux.HandleFunc("POST /api/configs/{name}/enable", a.enable)
-	mux.HandleFunc("POST /api/configs/{name}/disable", a.disable)
-	mux.HandleFunc("POST /api/configs/{name}/restart", a.restart)
-	mux.HandleFunc("GET /api/configs/{name}/logs", a.logs)
 
 	mux.HandleFunc("GET /api/rules", a.listRules)
 	mux.HandleFunc("POST /api/rules/{name}/enable", a.enableRule)
@@ -174,6 +158,11 @@ func (a *API) Handler() http.Handler {
 
 		if a.token == "" {
 			writeErr(w, http.StatusInternalServerError, fmt.Errorf("panel token is not configured"))
+			return
+		}
+
+		if isUnsafeMethod(r.Method) && !sameOrigin(r) {
+			writeErr(w, http.StatusForbidden, fmt.Errorf("cross-origin request rejected"))
 			return
 		}
 
@@ -360,89 +349,6 @@ func (a *API) applyRules(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, 200, map[string]any{"ok": true, "restarted": true})
 }
 
-func (a *API) findConfigPath(name string) (string, error) {
-	entries, err := os.ReadDir(a.configsDir)
-	if err != nil {
-		return "", err
-	}
-	for _, e := range entries {
-		if e.IsDir() || strings.HasPrefix(e.Name(), ".") || !strings.HasSuffix(e.Name(), ".json") {
-			continue
-		}
-		path := filepath.Join(a.configsDir, e.Name())
-		data, err := os.ReadFile(path)
-		if err != nil {
-			continue
-		}
-		settings, err := manager.ParseConfigContent(string(data))
-		if err != nil || settings == nil {
-			continue
-		}
-		n := settings.Name
-		if n == "" {
-			n = strings.TrimSuffix(e.Name(), ".json")
-		}
-		if n == name {
-			return path, nil
-		}
-	}
-	return "", fmt.Errorf("config file not found for name: %s", name)
-}
-
-func (a *API) listConfigsFromDisk() ([]manager.EntryView, error) {
-	st, err := manager.LoadState(a.configsDir)
-	if err != nil {
-		return nil, err
-	}
-	entries, err := os.ReadDir(a.configsDir)
-	if err != nil {
-		return nil, err
-	}
-	var out []manager.EntryView
-	for _, e := range entries {
-		if e.IsDir() || strings.HasPrefix(e.Name(), ".") || !strings.HasSuffix(e.Name(), ".json") {
-			continue
-		}
-		path := filepath.Join(a.configsDir, e.Name())
-		data, err := os.ReadFile(path)
-		if err != nil {
-			continue
-		}
-		settings, err := manager.ParseConfigContent(string(data))
-		if err != nil || settings == nil {
-			continue
-		}
-		if err := settings.ApplyDefaults(); err != nil {
-			a.logger.Warn("panel: skip config ", e.Name(), ": ", err)
-			continue
-		}
-		name := settings.Name
-		if name == "" {
-			name = strings.TrimSuffix(e.Name(), ".json")
-		}
-		info, _ := e.Info()
-		updatedAt := time.Now()
-		if info != nil {
-			updatedAt = info.ModTime()
-		}
-		enabled := false
-		if st != nil {
-			enabled = st.IsEnabled(name)
-		}
-		out = append(out, manager.EntryView{
-			Name:      name,
-			Enabled:   enabled,
-			Kind:      settings.Type,
-			Settings:  settings,
-			Status:    manager.StatusStopped,
-			UpdatedAt: updatedAt,
-			FilePath:  path,
-		})
-	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
-	return out, nil
-}
-
 func (a *API) serverStatus(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, 200, map[string]any{"running": a.sup.IsRunning()})
 }
@@ -557,398 +463,6 @@ func (a *API) statsStream(w http.ResponseWriter, r *http.Request) {
 
 func (a *API) templates(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, 200, LoadTemplates())
-}
-
-func (a *API) list(w http.ResponseWriter, _ *http.Request) {
-	if a.sup.IsRunning() {
-		v, err := a.client.List()
-		if err == nil {
-			writeJSON(w, 200, v)
-			return
-		}
-	}
-	v, err := a.listConfigsFromDisk()
-	if err != nil {
-		writeErr(w, 500, err)
-		return
-	}
-	writeJSON(w, 200, v)
-}
-
-func (a *API) get(w http.ResponseWriter, r *http.Request) {
-	name := r.PathValue("name")
-	if a.sup.IsRunning() {
-		v, err := a.client.Get(name)
-		if err == nil {
-			writeJSON(w, 200, v)
-			return
-		}
-	}
-	path, err := a.findConfigPath(name)
-	if err != nil {
-		writeErr(w, 404, err)
-		return
-	}
-	data, err := os.ReadFile(path)
-	if err != nil {
-		writeErr(w, 500, err)
-		return
-	}
-	settings, err := manager.ParseConfigContent(string(data))
-	if err != nil {
-		writeErr(w, 500, err)
-		return
-	}
-	if settings == nil {
-		writeErr(w, 500, fmt.Errorf("invalid config"))
-		return
-	}
-	if err := settings.ApplyDefaults(); err != nil {
-		writeErr(w, 500, err)
-		return
-	}
-	st, err := manager.LoadState(a.configsDir)
-	if err != nil {
-		writeErr(w, 500, err)
-		return
-	}
-	enabled := st.IsEnabled(name)
-	writeJSON(w, 200, manager.EntryView{
-		Name:     name,
-		Enabled:  enabled,
-		Kind:     settings.Type,
-		Settings: settings,
-		Status:   manager.StatusStopped,
-		FilePath: path,
-	})
-}
-
-func (a *API) exportConfig(w http.ResponseWriter, r *http.Request) {
-	name := r.PathValue("name")
-	var settings *app.Settings
-
-	if a.sup.IsRunning() {
-		v, err := a.client.Get(name)
-		if err != nil {
-			writeControlErr(w, err)
-			return
-		}
-		settings = v.Settings
-	} else {
-		path, err := a.findConfigPath(name)
-		if err != nil {
-			writeErr(w, 404, err)
-			return
-		}
-		data, readErr := os.ReadFile(path)
-		if readErr != nil {
-			writeErr(w, 500, readErr)
-			return
-		}
-		settings, err = manager.ParseConfigContent(string(data))
-		if err != nil {
-			writeErr(w, 500, err)
-			return
-		}
-	}
-
-	if settings == nil {
-		writeErr(w, 400, fmt.Errorf("config has no settings"))
-		return
-	}
-
-	url, err := app.EncodeURL(settings)
-	if err != nil {
-		writeErr(w, 500, fmt.Errorf("encode url: %w", err))
-		return
-	}
-	writeJSON(w, 200, map[string]any{"url": url})
-}
-
-func (a *API) add(w http.ResponseWriter, r *http.Request) {
-	var req struct {
-		Name     string `json:"name"`
-		Template string `json:"template,omitempty"`
-		Content  string `json:"content"`
-	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeErr(w, 400, err)
-		return
-	}
-	if strings.TrimSpace(req.Content) == "" {
-		writeErr(w, 400, fmt.Errorf("content is required"))
-		return
-	}
-
-	if a.sup.IsRunning() {
-		if err := a.client.Add(req.Name, req.Template, req.Content); err != nil {
-			writeControlErr(w, err)
-			return
-		}
-	} else {
-		settings, err := manager.ParseConfigContent(req.Content)
-		if err != nil {
-			writeErr(w, 400, err)
-			return
-		}
-		if err := manager.ValidateSettings(settings); err != nil {
-			writeErr(w, 400, err)
-			return
-		}
-		if req.Name == "" {
-			req.Name = settings.Name
-		}
-		if req.Name == "" {
-			writeErr(w, 400, fmt.Errorf("name is required"))
-			return
-		}
-		settings.Name = req.Name
-
-		safe := sanitizeName(req.Name)
-		path := filepath.Join(a.configsDir, safe+".json")
-
-		cleanBase := filepath.Clean(a.configsDir) + string(os.PathSeparator)
-		cleanPath := filepath.Clean(path)
-		if !strings.HasPrefix(cleanPath, cleanBase) {
-			writeErr(w, 400, fmt.Errorf("invalid name"))
-			return
-		}
-
-		data, err := json.MarshalIndent(settings, "", "  ")
-		if err != nil {
-			writeErr(w, 500, err)
-			return
-		}
-		if err := writeFile0600(cleanPath, data); err != nil {
-			writeErr(w, 500, err)
-			return
-		}
-		st, err := manager.LoadState(a.configsDir)
-		if err != nil {
-			writeErr(w, 500, err)
-			return
-		}
-		if err := st.Set(req.Name, true); err != nil {
-			writeErr(w, 500, err)
-			return
-		}
-	}
-	writeJSON(w, 201, map[string]any{"ok": true})
-}
-
-func (a *API) validate(w http.ResponseWriter, r *http.Request) {
-	var req struct {
-		Content string `json:"content"`
-	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeErr(w, 400, err)
-		return
-	}
-	s, err := manager.ParseConfigContent(req.Content)
-	if err != nil {
-		writeJSON(w, 400, map[string]any{"ok": false, "error": err.Error()})
-		return
-	}
-	if err := manager.ValidateSettings(s); err != nil {
-		writeJSON(w, 400, map[string]any{"ok": false, "error": err.Error()})
-		return
-	}
-	writeJSON(w, 200, map[string]any{
-		"ok":     true,
-		"name":   s.Name,
-		"type":   s.Type,
-		"is_url": strings.HasPrefix(strings.TrimSpace(req.Content), "shampoore://"),
-	})
-}
-
-func (a *API) update(w http.ResponseWriter, r *http.Request) {
-	name := r.PathValue("name")
-	var entry manager.ConfigEntry
-	if err := json.NewDecoder(r.Body).Decode(&entry); err != nil {
-		writeErr(w, 400, err)
-		return
-	}
-
-	if a.sup.IsRunning() {
-		if err := a.client.Update(name, entry); err != nil {
-			writeControlErr(w, err)
-			return
-		}
-	} else {
-		path, err := a.findConfigPath(name)
-		if err != nil {
-			writeErr(w, 404, err)
-			return
-		}
-		if entry.Settings == nil {
-			writeErr(w, 400, fmt.Errorf("settings required"))
-			return
-		}
-
-		newName := entry.Settings.Name
-		if newName == "" {
-			newName = name
-		}
-		entry.Settings.Name = newName
-		if err := entry.Settings.ApplyDefaults(); err != nil {
-			writeErr(w, 400, err)
-			return
-		}
-		if err := manager.ValidateSettings(entry.Settings); err != nil {
-			writeErr(w, 400, err)
-			return
-		}
-
-		data, err := json.MarshalIndent(entry.Settings, "", "  ")
-		if err != nil {
-			writeErr(w, 500, err)
-			return
-		}
-
-		if newName != name {
-			oldPath := path
-			newPath := filepath.Join(a.configsDir, sanitizeName(newName)+".json")
-			if err := writeFile0600(newPath, data); err != nil {
-				writeErr(w, 500, err)
-				return
-			}
-			if err := os.Remove(oldPath); err != nil && !errors.Is(err, os.ErrNotExist) {
-				writeErr(w, 500, err)
-				return
-			}
-
-			st, err := manager.LoadState(a.configsDir)
-			if err != nil {
-				writeErr(w, 500, err)
-				return
-			}
-			wasEnabled := st.IsEnabled(name)
-			if err := st.Remove(name); err != nil {
-				writeErr(w, 500, err)
-				return
-			}
-			if wasEnabled {
-				if err := st.Set(newName, true); err != nil {
-					writeErr(w, 500, err)
-					return
-				}
-			}
-		} else {
-			if err := writeFile0600(path, data); err != nil {
-				writeErr(w, 500, err)
-				return
-			}
-		}
-	}
-	writeJSON(w, 200, map[string]any{"ok": true})
-}
-
-func (a *API) remove(w http.ResponseWriter, r *http.Request) {
-	name := r.PathValue("name")
-	if a.sup.IsRunning() {
-		if err := a.client.Remove(name); err != nil {
-			writeControlErr(w, err)
-			return
-		}
-	} else {
-		path, err := a.findConfigPath(name)
-		if err != nil {
-			writeErr(w, 404, err)
-			return
-		}
-		if err := os.Remove(path); err != nil {
-			writeErr(w, 500, err)
-			return
-		}
-		st, err := manager.LoadState(a.configsDir)
-		if err != nil {
-			writeErr(w, 500, err)
-			return
-		}
-		if err := st.Remove(name); err != nil {
-			writeErr(w, 500, err)
-			return
-		}
-	}
-	writeJSON(w, 200, map[string]any{"ok": true})
-}
-
-func (a *API) enable(w http.ResponseWriter, r *http.Request) {
-	name := r.PathValue("name")
-	if a.sup.IsRunning() {
-		if err := a.client.SetEnabled(name, true); err != nil {
-			writeControlErr(w, err)
-			return
-		}
-	} else {
-		st, err := manager.LoadState(a.configsDir)
-		if err != nil {
-			writeErr(w, 500, err)
-			return
-		}
-		if err := st.Set(name, true); err != nil {
-			writeErr(w, 500, err)
-			return
-		}
-	}
-	writeJSON(w, 200, map[string]any{"ok": true})
-}
-
-func (a *API) disable(w http.ResponseWriter, r *http.Request) {
-	name := r.PathValue("name")
-	if a.sup.IsRunning() {
-		if err := a.client.SetEnabled(name, false); err != nil {
-			writeControlErr(w, err)
-			return
-		}
-	} else {
-		st, err := manager.LoadState(a.configsDir)
-		if err != nil {
-			writeErr(w, 500, err)
-			return
-		}
-		if err := st.Remove(name); err != nil {
-			writeErr(w, 500, err)
-			return
-		}
-	}
-	writeJSON(w, 200, map[string]any{"ok": true})
-}
-
-func (a *API) restart(w http.ResponseWriter, r *http.Request) {
-	name := r.PathValue("name")
-	if a.sup.IsRunning() {
-		if err := a.client.Restart(name); err != nil {
-			writeControlErr(w, err)
-			return
-		}
-		writeJSON(w, 200, map[string]any{"ok": true, "started": false})
-		return
-	}
-	if err := a.sup.Start(); err != nil {
-		writeErr(w, 500, fmt.Errorf("start server: %w", err))
-		return
-	}
-	writeJSON(w, 200, map[string]any{"ok": true, "started": true})
-}
-
-func (a *API) logs(w http.ResponseWriter, r *http.Request) {
-	limit := 200
-	if q := r.URL.Query().Get("limit"); q != "" {
-		if n, err := strconv.Atoi(q); err == nil && n > 0 {
-			limit = n
-		}
-	}
-
-	if a.sup.IsRunning() {
-		lines, err := a.client.Logs(r.PathValue("name"), limit)
-		if err == nil {
-			writeJSON(w, 200, map[string]any{"lines": lines})
-			return
-		}
-	}
-
-	writeJSON(w, 200, map[string]any{"lines": []string{"Server is offline, no logs available."}})
 }
 
 func sanitizeName(name string) string {

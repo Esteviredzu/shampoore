@@ -13,7 +13,6 @@ import (
 	"github.com/Esteviredzu/shampoore/internal/geofilter"
 	"github.com/Esteviredzu/shampoore/internal/logging"
 	"github.com/Esteviredzu/shampoore/internal/multiplexing"
-	"github.com/Esteviredzu/shampoore/internal/multiplexing/tunnel"
 	"github.com/Esteviredzu/shampoore/internal/netdial"
 	"github.com/Esteviredzu/shampoore/internal/runtime"
 	"github.com/Esteviredzu/shampoore/internal/socks5"
@@ -284,6 +283,12 @@ type clientSession struct {
 }
 
 func startClient(source string, mode runMode, vpnFD int, vpnMTU int) string {
+	return startClientLoad(func() (*app.Settings, error) {
+		return app.ParseSource(source)
+	}, mode, vpnFD, vpnMTU)
+}
+
+func startClientLoad(load func() (*app.Settings, error), mode runMode, vpnFD int, vpnMTU int) string {
 	lifecycleMu.Lock()
 	defer lifecycleMu.Unlock()
 
@@ -341,7 +346,7 @@ func startClient(source string, mode runMode, vpnFD int, vpnMTU int) string {
 	}
 
 	transitionState(StateStarting, "")
-	sess, err := startLocked(rootCtx, rootCancel, sessionDone, gen, source, mode, vpnFD, vpnMTU)
+	sess, err := startLocked(rootCtx, rootCancel, sessionDone, gen, load, mode, vpnFD, vpnMTU)
 	if err != nil {
 		cancelled := rootCtx.Err() != nil
 		clearStart()
@@ -385,10 +390,16 @@ func startClient(source string, mode runMode, vpnFD int, vpnMTU int) string {
 	return ""
 }
 
-func startLocked(parent context.Context, rootCancel context.CancelFunc, sessionDone chan struct{}, gen uint64, source string, mode runMode, vpnFD int, vpnMTU int) (*clientSession, error) {
-	s, err := app.ParseSource(source)
+func startLocked(parent context.Context, rootCancel context.CancelFunc, sessionDone chan struct{}, gen uint64, load func() (*app.Settings, error), mode runMode, vpnFD int, vpnMTU int) (*clientSession, error) {
+	if load == nil {
+		return nil, errors.New("mobile: config loader is nil")
+	}
+	s, err := load()
 	if err != nil {
 		return nil, err
+	}
+	if s == nil {
+		return nil, errors.New("mobile: config is empty")
 	}
 	lg := logging.New("mobile", app.LogLevel == "debug")
 
@@ -401,12 +412,6 @@ func startLocked(parent context.Context, rootCancel context.CancelFunc, sessionD
 	}
 	ctx, cancelFn := context.WithCancel(parent)
 
-	rt, err := app.BuildRuntime(ctx, s, "client", lg)
-	if err != nil {
-		cancelFn()
-		return nil, err
-	}
-
 	fatalCh := make(chan error, 1)
 	reportFatal := func(err error) {
 		select {
@@ -415,21 +420,12 @@ func startLocked(parent context.Context, rootCancel context.CancelFunc, sessionD
 		}
 	}
 
-	var mux multiplexing.StreamMultiplexer
-	if rt.StreamMux != nil {
-		mux = rt.StreamMux
-		lg.Info("mobile: using flowmux")
-	} else {
-		muxCfg := tunnel.Config{
-			FlushThreshold: rt.MuxConfig.FlushThreshold,
-			FlushInterval:  time.Duration(rt.MuxConfig.FlushMs) * time.Millisecond,
-			UserID:         rt.MuxConfig.UserID,
-			ExitNodeID:     rt.MuxConfig.ExitNodeID,
-			OnSessionError: func(err error) {
-				reportFatal(fmt.Errorf("mobile: tunnel session failed: %w", err))
-			},
-		}
-		mux = tunnel.New(rt.Transport, lg, muxCfg)
+	rt, mux, err := app.BuildClient(ctx, s, lg, app.WithSessionError(func(err error) {
+		reportFatal(fmt.Errorf("mobile: tunnel session failed: %w", err))
+	}))
+	if err != nil {
+		cancelFn()
+		return nil, err
 	}
 	muxDone := muxDoneOf(mux)
 

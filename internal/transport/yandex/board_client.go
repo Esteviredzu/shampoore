@@ -14,12 +14,16 @@ import (
 	"github.com/Esteviredzu/shampoore/internal/net/utlsdial"
 )
 
-const (
+var (
 	boardsWSPath = "wss://socket92.boards.yandex.ru/socket.io/?EIO=4&transport=websocket"
 	boardsOrigin = "https://boards.yandex.ru"
+)
 
+const (
 	reconnectInitialDelay = 1 * time.Second
 	reconnectMaxDelay     = 30 * time.Second
+
+	maxBoardFrameBytes = 32 << 20
 )
 
 type BoardConfig struct {
@@ -173,7 +177,7 @@ func (c *BoardClient) establishConnection(ctx context.Context) error {
 		}
 		return err
 	}
-	ws.SetReadLimit(-1)
+	ws.SetReadLimit(maxBoardFrameBytes)
 
 	c.mu.Lock()
 	c.ws = ws

@@ -40,6 +40,10 @@ type Config struct {
 	EncryptionPassword string
 
 	Role string
+
+	UserID string
+
+	PasswordResolver func(string) (string, error)
 }
 
 func DefaultConfig() Config {
@@ -102,13 +106,29 @@ func NewSession(
 		cfg.Conv = 1
 	}
 
-	if cfg.EncryptionPassword != "" {
-		wrapped, err := security.WrapPipeWithRole(pipe, cfg.EncryptionPassword, cfg.Role, logger)
+	if cfg.Role == security.RoleClient {
+		wrapped, err := security.WrapClientPipe(pipe, cfg.EncryptionPassword, cfg.UserID, logger)
 		if err != nil {
 			return nil, err
 		}
+		if _, ok := wrapped.(*security.SecurePipe); ok {
+			logger.Info("kcp: encryption enabled")
+		}
 		pipe = wrapped
-		logger.Info("kcp: encryption enabled")
+	} else {
+		wrapped, err := security.WrapServerPipe(pipe, security.ServerWrapOptions{
+			Password:         cfg.EncryptionPassword,
+			UserID:           cfg.UserID,
+			ResolvePassword:  cfg.PasswordResolver,
+			RequireHandshake: cfg.PasswordResolver != nil,
+		}, logger)
+		if err != nil {
+			return nil, err
+		}
+		if _, ok := wrapped.(*security.SecurePipe); ok {
+			logger.Info("kcp: encryption enabled")
+		}
+		pipe = wrapped
 	}
 
 	if cfg.FECEnabled {

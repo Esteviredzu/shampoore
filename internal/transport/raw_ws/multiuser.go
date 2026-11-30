@@ -9,6 +9,7 @@ import (
 
 	"github.com/Esteviredzu/shampoore/internal/app"
 	"github.com/Esteviredzu/shampoore/internal/auth"
+	"github.com/Esteviredzu/shampoore/internal/core/security"
 	"github.com/Esteviredzu/shampoore/internal/logging"
 	"github.com/Esteviredzu/shampoore/internal/multiplexing"
 	"github.com/Esteviredzu/shampoore/internal/multiplexing/tunnel"
@@ -38,6 +39,7 @@ func buildUserRegistry(specs []auth.UserSpec) (*auth.UserRegistry, error) {
 
 type multiSession struct {
 	userID string
+	key    string
 	cancel context.CancelFunc
 }
 
@@ -46,6 +48,7 @@ type MultiServer struct {
 	logger   logging.ContextLogger
 	registry *auth.UserRegistry
 	muxCfg   tunnel.Config
+	password string
 
 	exitNodeID string
 
@@ -97,6 +100,23 @@ func (m *MultiServer) SetExitNodeID(id string) {
 	m.mu.Lock()
 	m.exitNodeID = strings.TrimSpace(id)
 	m.mu.Unlock()
+}
+
+func (m *MultiServer) SetEncryptionPassword(password string) {
+	m.mu.Lock()
+	m.password = strings.TrimSpace(password)
+	m.mu.Unlock()
+}
+
+func (m *MultiServer) resolveKey(userID string) (string, error) {
+	m.mu.Lock()
+	registry := m.registry
+	fallback := m.password
+	m.mu.Unlock()
+	if registry == nil || registry.Len() == 0 {
+		return fallback, nil
+	}
+	return auth.NewRegistryPasswordResolver(registry, fallback)(userID)
 }
 
 func (m *MultiServer) transportSink() app.SessionTransportSink {
@@ -176,30 +196,54 @@ func (m *MultiServer) syncUsers() {
 		return
 	}
 	ctx := m.ctx
+	sessions := make(map[string]*multiSession, len(m.sessions))
+	for id, session := range m.sessions {
+		sessions[id] = session
+	}
 	active := make(map[string]struct{})
 	if m.registry != nil {
 		for _, spec := range m.registry.ActiveUsers() {
 			active[spec.UserID] = struct{}{}
 		}
 	}
+	m.mu.Unlock()
 
-	var toStart []string
+	var toStop []*multiSession
+	restart := make(map[string]struct{})
+	for userID, session := range sessions {
+		if _, ok := active[userID]; !ok {
+			toStop = append(toStop, session)
+			delete(sessions, userID)
+			continue
+		}
+
+		if key, err := m.resolveKey(userID); err != nil || strings.TrimSpace(key) != session.key {
+			toStop = append(toStop, session)
+			restart[userID] = struct{}{}
+			delete(sessions, userID)
+		}
+	}
+
+	m.mu.Lock()
+	for _, session := range toStop {
+		if m.sessions[session.userID] == session {
+			delete(m.sessions, session.userID)
+		}
+	}
+	toStart := make([]string, 0, len(active))
 	for userID := range active {
 		if _, ok := m.sessions[userID]; !ok {
 			toStart = append(toStart, userID)
 		}
 	}
-	var toStop []*multiSession
-	for userID, session := range m.sessions {
-		if _, ok := active[userID]; !ok {
-			toStop = append(toStop, session)
-			delete(m.sessions, userID)
-		}
-	}
 	m.mu.Unlock()
 
 	for _, session := range toStop {
-		m.logger.Info("raw_ws: stopping user session ", session.userID)
+		if _, ok := restart[session.userID]; ok {
+			m.logger.Info("raw_ws: restarting user session after key change ", session.userID)
+		} else {
+			m.logger.Info("raw_ws: stopping user session ", session.userID)
+		}
 		session.cancel()
 	}
 	for _, userID := range toStart {
@@ -212,7 +256,14 @@ func (m *MultiServer) startSession(ctx context.Context, userID string) {
 		return
 	}
 	sessionCtx, cancel := context.WithCancel(ctx)
-	session := &multiSession{userID: userID, cancel: cancel}
+	key, keyErr := m.resolveKey(userID)
+	key = strings.TrimSpace(key)
+	if keyErr != nil || key == "" {
+		cancel()
+		m.logger.Warn("raw_ws: user ", userID, " has no encryption key: ", keyErr)
+		return
+	}
+	session := &multiSession{userID: userID, key: key, cancel: cancel}
 
 	m.mu.Lock()
 	if !m.started {
@@ -266,10 +317,25 @@ func (m *MultiServer) startSession(ctx context.Context, userID string) {
 			cfg := m.cfg
 			cfg.UserID = userID
 			cfg.Multiuser = false
-			tr := newTransport(cfg, m.logger)
+			var tr transport.Transport = newTransport(cfg, m.logger)
 			if tr == nil {
 				return
 			}
+			secured, err := security.WrapServerTransport(tr, security.ServerWrapOptions{
+				Password:         key,
+				UserID:           userID,
+				ResolvePassword:  func(id string) (string, error) { return m.resolveKey(id) },
+				RequireHandshake: true,
+			}, m.logger)
+			if err != nil {
+				m.logger.Warn("raw_ws: user ", userID, " encryption: ", err)
+				stopTransport(tr, 5*time.Second)
+				if !waitRetry() {
+					return
+				}
+				continue
+			}
+			tr = secured
 
 			if sink := m.transportSink(); sink != nil {
 				release, aggregated := sink(userID, tr)

@@ -19,6 +19,7 @@ import (
 	"github.com/Esteviredzu/shampoore/internal/provisioner"
 	"github.com/Esteviredzu/shampoore/internal/version"
 	"github.com/Esteviredzu/shampoore/panel"
+	"golang.org/x/crypto/ssh"
 
 	_ "github.com/Esteviredzu/shampoore/internal/transport/all"
 )
@@ -28,10 +29,13 @@ func main() {
 	listen := flag.String("listen", "127.0.0.1:8080", "panel admin HTTP listen (loopback only; use -allow-public-admin to override)")
 	token := flag.String("token", "", "panel access token; generated and logged when empty")
 	configsDir := flag.String("configs-dir", "./configs", "directory with managed configs")
+	binDir := flag.String("bin-dir", "", "directory with shampoore-server/relay/node-agent binaries (empty = directory of this panel binary)")
 	rulesDir := flag.String("rules-dir", "./rules", "directory with geoip rule files")
 	dbPath := flag.String("db", "./panel.db", "SQLite database path for the multiuser control plane (empty disables it)")
 	publicListen := flag.String("public-listen", "", "public HTTP listen for /sub/{token} and /api/node/sync (empty = settings/default 127.0.0.1:8443, \"off\" disables)")
 	publicURL := flag.String("public-url", "", "externally reachable panel URL override, e.g. https://sub.example.com (empty = use panel settings)")
+	sshKnownHosts := flag.String("ssh-known-hosts", "",
+		"comma-separated known_hosts files used to verify SSH host keys (empty = do not verify, legacy behaviour)")
 	allowPublicAdmin := flag.Bool("allow-public-admin", false,
 		"allow the admin UI to listen on a non-loopback interface (not recommended; use an SSH tunnel)")
 	autoStart := flag.Bool("auto-start-server", false,
@@ -46,12 +50,17 @@ func main() {
 	logger := logging.New("panel", true)
 
 	if *showVersion {
-		fmt.Println("shampoore-panel", version.Current())
+		fmt.Println("shampoore-panel", version.Full())
 		return
 	}
 
+	hostKeys, hostKeysOK := sshHostKeyCallback(*sshKnownHosts, logger)
+	if !hostKeysOK {
+		os.Exit(1)
+	}
+
 	if *cleanupAllNodes {
-		os.Exit(runCleanupAllNodes(*dbPath, *publicURL, logger))
+		os.Exit(runCleanupAllNodes(*dbPath, *publicURL, hostKeys, logger))
 	}
 
 	logger.Info("panel: starting version ", version.Current())
@@ -94,7 +103,7 @@ func main() {
 		opts  []panel.Option
 	)
 	opts = append(opts,
-		panel.WithPanelVersion(version.Current()),
+		panel.WithPanelVersion(version.Full()),
 		panel.WithUpdateRepo(*updateRepo),
 		panel.WithUpdateToken(os.Getenv("SHAMPOORE_GITHUB_TOKEN")),
 	)
@@ -131,10 +140,12 @@ func main() {
 			logger.Warn("panel: public URL is not set; using ", externalURL, " (set the subscription domain in the panel UI)")
 		}
 		prov = provisioner.New(store, provisioner.Options{
-			PanelURL:   strings.TrimSpace(*publicURL),
-			RulesDir:   *rulesDir,
-			Logger:     logger,
-			LocalHosts: provisioner.LocalHostIPs(),
+			PanelURL:        strings.TrimSpace(*publicURL),
+			LocalBinDir:     strings.TrimSpace(*binDir),
+			RulesDir:        *rulesDir,
+			Logger:          logger,
+			LocalHosts:      provisioner.LocalHostIPs(),
+			HostKeyCallback: hostKeys,
 		})
 		opts = append(opts,
 			panel.WithStore(store),
@@ -150,7 +161,7 @@ func main() {
 		}
 	}
 
-	api := panel.New(client, sup, logger, tokenValue, *configsDir, filter, *rulesDir, opts...)
+	api := panel.New(client, sup, logger, tokenValue, filter, *rulesDir, opts...)
 	api.StartGeoRuleUpdater(ctx)
 
 	srv := &http.Server{
@@ -217,7 +228,28 @@ type nodeCleaner interface {
 	CleanupNode(ctx context.Context, node panelstore.Node) (*provisioner.CleanupResult, error)
 }
 
-func runCleanupAllNodes(dbPath, publicURL string, logger *logging.Logger) int {
+func sshHostKeyCallback(raw string, logger *logging.Logger) (ssh.HostKeyCallback, bool) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		logger.Warn("panel: SSH host keys are not verified; pass --ssh-known-hosts to enable known_hosts checking")
+		return nil, true
+	}
+	var paths []string
+	for _, path := range strings.Split(raw, ",") {
+		if path = strings.TrimSpace(path); path != "" {
+			paths = append(paths, path)
+		}
+	}
+	callback, err := provisioner.KnownHostsCallback(paths)
+	if err != nil {
+		logger.Error("panel: ", err)
+		return nil, false
+	}
+	logger.Info("panel: SSH host keys are verified against ", strings.Join(paths, ", "))
+	return callback, true
+}
+
+func runCleanupAllNodes(dbPath, publicURL string, hostKey ssh.HostKeyCallback, logger *logging.Logger) int {
 	dbPath = strings.TrimSpace(dbPath)
 	if dbPath == "" {
 		logger.Error("panel: --cleanup-all-nodes requires a non-empty --db path")
@@ -253,9 +285,10 @@ func runCleanupAllNodes(dbPath, publicURL string, logger *logging.Logger) int {
 	}
 
 	cleaner := provisioner.New(store, provisioner.Options{
-		PanelURL:   strings.TrimSpace(publicURL),
-		Logger:     logger,
-		LocalHosts: provisioner.LocalHostIPs(),
+		PanelURL:        strings.TrimSpace(publicURL),
+		Logger:          logger,
+		LocalHosts:      provisioner.LocalHostIPs(),
+		HostKeyCallback: hostKey,
 	})
 	ok, failed := cleanupNodes(ctx, nodes, cleaner, logger)
 	logger.Info("panel: cleanup finished: ", ok, " ok, ", failed, " failed")

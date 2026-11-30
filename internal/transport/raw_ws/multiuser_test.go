@@ -144,7 +144,7 @@ func testUserRegistry(t *testing.T, ids ...string) *auth.UserRegistry {
 	t.Helper()
 	registry := auth.NewRegistry()
 	for _, id := range ids {
-		if err := registry.Upsert(auth.UserSpec{UserID: id, Enabled: true}); err != nil {
+		if err := registry.Upsert(auth.UserSpec{UserID: id, Enabled: true, EncryptionPassword: id + "-key"}); err != nil {
 			t.Fatalf("upsert %s: %v", id, err)
 		}
 	}
@@ -226,8 +226,8 @@ func TestMultiServerServesTwoUsersOnOneRelay(t *testing.T) {
 		return relay.roomSize("base-bob") >= 1
 	})
 
-	alice := multiuserClient(t, srv.URL, "base", "alice")
-	bob := multiuserClient(t, srv.URL, "base", "bob")
+	alice := encryptedMultiuserClient(t, srv.URL, "base", "alice", "alice-key")
+	bob := encryptedMultiuserClient(t, srv.URL, "base", "bob", "bob-key")
 	if err := alice.Start(ctx); err != nil {
 		t.Fatalf("alice start: %v", err)
 	}
@@ -464,7 +464,7 @@ func TestMultiServerRestartsUserSessionAfterClientDisconnects(t *testing.T) {
 	})
 
 	for cycle := 0; cycle < 3; cycle++ {
-		client := multiuserClient(t, srv.URL, "base", "alice")
+		client := encryptedMultiuserClient(t, srv.URL, "base", "alice", "alice-key")
 		if err := client.Start(ctx); err != nil {
 			t.Fatalf("cycle %d: client start: %v", cycle, err)
 		}

@@ -94,9 +94,6 @@ func EncodeURL(raw json.RawMessage, q url.Values) error {
 	if cfg.UserID != "" {
 		q.Set("user_id", cfg.UserID)
 	}
-	if cfg.ExitNodeID != "" {
-		q.Set("exit_node_id", cfg.ExitNodeID)
-	}
 	if cfg.Token != "" {
 		q.Set("token", cfg.Token)
 	}

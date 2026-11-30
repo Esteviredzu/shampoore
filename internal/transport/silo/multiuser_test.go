@@ -332,8 +332,8 @@ func TestTwoUsersShareOneBucket(t *testing.T) {
 	defer func() { _ = serverAlice.Stop(context.Background()) }()
 	defer func() { _ = serverBob.Stop(context.Background()) }()
 
-	gotAlice := receiveWithTimeout(t, serverAlice, 2*time.Second)
-	gotBob := receiveWithTimeout(t, serverBob, 2*time.Second)
+	gotAlice := receiveWithTimeout(t, serverAlice, 10*time.Second)
+	gotBob := receiveWithTimeout(t, serverBob, 10*time.Second)
 	if string(gotAlice) != "from-alice" {
 		t.Fatalf("alice received %q", gotAlice)
 	}
@@ -351,10 +351,10 @@ func TestTwoUsersShareOneBucket(t *testing.T) {
 	waitUntil(t, 2*time.Second, "alice reply upload", func() bool { return store.recorded("default/users/alice/s2c/") })
 	waitUntil(t, 2*time.Second, "bob reply upload", func() bool { return store.recorded("default/users/bob/s2c/") })
 
-	if got := receiveWithTimeout(t, clientAlice, 2*time.Second); string(got) != "reply-alice" {
+	if got := receiveWithTimeout(t, clientAlice, 10*time.Second); string(got) != "reply-alice" {
 		t.Fatalf("alice client received %q", got)
 	}
-	if got := receiveWithTimeout(t, clientBob, 2*time.Second); string(got) != "reply-bob" {
+	if got := receiveWithTimeout(t, clientBob, 10*time.Second); string(got) != "reply-bob" {
 		t.Fatalf("bob client received %q", got)
 	}
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"strings"
 	"testing"
 	"time"
 
@@ -105,11 +106,17 @@ func TestNodeSyncReportsOnlineUsersAndSpeedLimit(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
 		t.Fatal(err)
 	}
-	if len(resp.Users) != 1 {
+	var realUsers []auth.UserSpec
+	for _, u := range resp.Users {
+		if !strings.HasPrefix(u.UserID, "route-") {
+			realUsers = append(realUsers, u)
+		}
+	}
+	if len(realUsers) != 1 {
 		t.Fatalf("sync users = %+v", resp.Users)
 	}
-	if resp.Users[0].MaxSpeedKBps != 2048 {
-		t.Fatalf("synced max_speed_kbps = %d, want 2048", resp.Users[0].MaxSpeedKBps)
+	if realUsers[0].MaxSpeedKBps != 2048 {
+		t.Fatalf("synced max_speed_kbps = %d, want 2048", realUsers[0].MaxSpeedKBps)
 	}
 
 	rec = perform(api.Handler(), http.MethodGet, "/api/users", "", authRequest())

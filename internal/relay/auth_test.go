@@ -51,7 +51,13 @@ func TestBuildAndVerifyAuthToken(t *testing.T) {
 		"bad format":     func() bool { return VerifyAuthToken("room-1", "secret", "v1.abc", now) },
 		"bad version":    func() bool { return VerifyAuthToken("room-1", "secret", "v2"+token[2:], now) },
 		"bad nonce":      func() bool { return VerifyAuthToken("room-1", "secret", "v1.29333333.zz.aa", now) },
-		"tampered mac":   func() bool { return VerifyAuthToken("room-1", "secret", token[:len(token)-1]+"0", now) },
+		"tampered mac": func() bool {
+			repl := "0"
+			if strings.HasSuffix(token, "0") {
+				repl = "1"
+			}
+			return VerifyAuthToken("room-1", "secret", token[:len(token)-1]+repl, now)
+		},
 	} {
 		if mutate() {
 			t.Fatalf("%s was accepted", name)
@@ -91,7 +97,7 @@ func TestAuthTokenFromRequest(t *testing.T) {
 	}
 }
 
-func TestAuthorizedSupportsLegacyPasswordAndHMAC(t *testing.T) {
+func TestAuthorizedSupportsLegacyHeaderAndHMAC(t *testing.T) {
 	now := fixedNow()
 	s := New("secret")
 	s.now = func() time.Time { return now }
@@ -102,8 +108,8 @@ func TestAuthorizedSupportsLegacyPasswordAndHMAC(t *testing.T) {
 		t.Fatal("legacy password rejected")
 	}
 	query := httptest.NewRequest(http.MethodGet, "/ws/room-1?password=secret", nil)
-	if !s.authorized(query, "room-1") {
-		t.Fatal("legacy query password rejected")
+	if s.authorized(query, "room-1") {
+		t.Fatal("password in the query string must not be accepted")
 	}
 
 	token := httptest.NewRequest(http.MethodGet, "/ws/stream", nil)

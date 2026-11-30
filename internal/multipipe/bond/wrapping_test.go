@@ -48,7 +48,6 @@ func TestBondTubeWrappingIsSymmetric(t *testing.T) {
 		FlushThreshold: 4096,
 		FlushInterval:  2 * time.Millisecond,
 	}, registry)
-	srv.SetEncryptionPassword("bond-secret")
 	srv.SetExitNodeID("42")
 	srv.SetSessionHandler(func(hctx context.Context, mux multiplexing.StreamMultiplexer) error {
 		return socks5.NewRemoteHandler(hctx, mux, log, 32*1024, true).Run()
@@ -69,7 +68,6 @@ func TestBondTubeWrappingIsSymmetric(t *testing.T) {
 		t.Fatalf("client mux: %v", err)
 	}
 	mux.SetIdentity("alice", "42")
-	mux.SetEncryptionPassword("bond-secret")
 	if err := mux.Start(ctx); err != nil {
 		t.Fatalf("bond start: %v", err)
 	}
@@ -85,8 +83,8 @@ func TestBondTubeWrappingIsSymmetric(t *testing.T) {
 	if len(body) != 128<<10 {
 		t.Fatalf("received %d bytes, want %d", len(body), 128<<10)
 	}
-	if msg, ok := log.contains("SPV2 message reached bond without SecurePipe"); ok {
-		t.Fatalf("a tube was encrypted on one side only: %s", msg)
+	if msg, ok := log.contains("SPV2 message reached bond"); ok {
+		t.Fatalf("a tube was encrypted twice: %s", msg)
 	}
 }
 

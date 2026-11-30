@@ -1,6 +1,5 @@
 const state = {
-  templates: [], configs: [], serverRunning: false,
-  search: '', sort: 'name'
+  templates: []
 };
 
 const fleet = {
@@ -8,7 +7,7 @@ const fleet = {
   nodes: [], routes: [], users: [], settings: null, caddy: null,
   domainDraft: null, livePolling: false, livePaused: false,
   version: '', update: null, updateChecking: false, updating: false,
-  loading: { dashboard: false, nodes: false, routes: false, users: false, configs: false }
+  loading: { dashboard: false, nodes: false, routes: false, users: false }
 };
 
 /* Background refresh must never disturb the user: it is skipped while a modal
@@ -98,19 +97,16 @@ function closeSidebar() {
     });
   });
 
-  document.getElementById('btn-add').addEventListener('click', openAddDialog);
-  document.getElementById('btn-refresh').addEventListener('click', () => load());
   document.getElementById('btn-logout').addEventListener('click', logout);
   document.getElementById('btn-live').addEventListener('click', toggleLive);
   const backdrop = document.getElementById('sidebar-backdrop');
   if (backdrop) backdrop.addEventListener('click', closeSidebar);
   restoreLiveState();
-  document.getElementById('search').addEventListener('input', e => { state.search = e.target.value.toLowerCase(); render(); });
   const menu = document.getElementById('btn-menu');
   if (menu) menu.addEventListener('click', toggleSidebar);
   setupFleetTabs();
 
-  await load();
+  await loadTemplates();
   await loadPanelVersion();
   await loadPanel('dashboard');
   checkForUpdates({ silent: true }).catch(() => {});
@@ -416,12 +412,6 @@ window.changeLanguage = async (lang) => {
   rerenderActivePanel();
 };
 
-window.changeSort = (sort) => {
-  state.sort = sort;
-  document.getElementById('current-sort-label').textContent = t('config.sort.' + sort);
-  render();
-};
-
 async function api(path, opts = {}) {
   opts.credentials = 'same-origin';
   // Always revalidate: the panel counters and node telemetry change every
@@ -449,495 +439,15 @@ async function logout() {
   window.location.replace('/login');
 }
 
-async function load() {
+async function loadTemplates() {
   try {
-    if (!state.templates.length) state.templates = (await api('/api/templates')) || [];
+    state.templates = (await api('/api/templates')) || [];
     syncTransportCatalog();
-    const sst = await api('/api/server/status');
-    state.serverRunning = sst.running;
-    state.configs = (await api('/api/configs')) || [];
-    render();
   } catch (e) {
-    state.serverRunning = false;
-    render();
+    state.templates = [];
+    syncTransportCatalog();
+    toast(e.message, 'error');
   }
-}
-
-function render() {
-  const root = document.getElementById('configs');
-  const empty = document.getElementById('empty');
-  
-  const filtered = state.configs.filter(c => !state.search || c.name.toLowerCase().includes(state.search) || (c.kind||'').toLowerCase().includes(state.search));
-  filtered.sort((a, b) => {
-    if (state.sort === 'status') {
-      const order = { running: 0, starting: 1, error: 2, stopped: 3 };
-      return (order[a.status] ?? 9) - (order[b.status] ?? 9);
-    }
-    return a.name.localeCompare(b.name);
-  });
-
-  if (!filtered.length) {
-    root.innerHTML = '';
-    empty.classList.remove('hidden');
-    empty.innerHTML = `<span class="material-symbols-rounded">dns</span><p>${t('config.empty')}</p>`;
-    return;
-  }
-  empty.classList.add('hidden');
-
-  root.innerHTML = filtered.map(c => {
-    const n = escAttr(c.name);
-    const isEnabled = c.enabled;
-    const warn = !state.serverRunning && isEnabled 
-      ? `<div class="card__warn"><span class="material-symbols-rounded">warning</span>${t('config.warningOffline')}</div>` : '';
-
-    return `
-      <div class="card">
-        <div class="card__header">
-          <div>
-            <h3 class="card__title">${esc(c.name)}</h3>
-            <span class="card__subtitle">${esc(c.kind || '—')}</span>
-          </div>
-          <span class="chip chip--${c.status}">${esc(t('status.' + c.status) || c.status)}</span>
-        </div>
-        ${c.error ? `<div class="card__error">${esc(c.error)}</div>` : ''}
-        ${warn}
-        <div class="card__footer">
-          <div class="switch-wrapper">
-            <label class="switch">
-              <input type="checkbox" ${isEnabled ? 'checked' : ''} onchange="toggleCfg('${n}', this.checked)">
-              <span class="slider"></span>
-            </label>
-            <span>${isEnabled ? t('status.enabled') : t('status.disabled')}</span>
-          </div>
-          <div class="spacer"></div>
-          <button class="btn btn--tonal btn--compact" onclick="exportCfg('${n}')" title="${t('actions.export')}" style="height:32px; font-size:12px; padding:0 12px;">
-            <span class="material-symbols-rounded" style="font-size:16px;">ios_share</span> ${t('actions.export')}
-          </button>
-          <button class="icon-btn" onclick="openLogs('${n}')" title="${t('actions.logs')}"><span class="material-symbols-rounded">terminal</span></button>
-          <button class="icon-btn" onclick="openEditDialog('${n}')" title="${t('actions.edit')}"><span class="material-symbols-rounded">edit</span></button>
-          <button class="icon-btn icon-btn--danger" onclick="delCfg('${n}')" title="${t('actions.delete')}"><span class="material-symbols-rounded">delete</span></button>
-        </div>
-      </div>`;
-  }).join('');
-}
-
-async function toggleCfg(name, enabled) {
-  try {
-    await api(`/api/configs/${encodeURIComponent(name)}/${enabled ? 'enable' : 'disable'}`, { method: 'POST' });
-    toast(t(enabled ? 'toast.started' : 'toast.stopped'));
-    await loadActiveView(); render();
-  } catch (e) { toast(e.message, 'error'); await loadActiveView(); render(); }
-}
-
-async function delCfg(name) {
-  if (!confirm(t('confirm.deleteConfig'))) return;
-  try { await api(`/api/configs/${encodeURIComponent(name)}`, { method: 'DELETE' }); toast(t('toast.deleted')); await loadActiveView(); render(); }
-  catch (e) { toast(e.message, 'error'); }
-}
-
-async function exportCfg(name) {
-  const d = await api(`/api/configs/${encodeURIComponent(name)}/export`);
-  await copyToClipboard(d.url);
-  toast(t('toast.copied'));
-
-  let qrHTML = '';
-  if (typeof qrcode !== 'undefined') {
-    try {
-      const qr = qrcode(0, 'L');
-      qr.addData(d.url);
-      qr.make();
-      qrHTML = `
-        <div class="qr-container">
-          <div class="qr-box">${qr.createImgTag(6, 8)}</div>
-        </div>`;
-    } catch (e) { console.error(e); }
-  }
-
-  openModal({
-    title: t('dialog.exportTitle'),
-    body: `
-      ${qrHTML}
-      <p style="color:var(--md-on-surface-variant);margin-bottom:16px;text-align:center;">
-        ${t('dialog.exportHint')}
-      </p>
-      <div class="field">
-        <textarea readonly>${esc(d.url)}</textarea>
-      </div>`
-  });
-}
-
-async function openLogs(name) {
-  const d = await api(`/api/configs/${encodeURIComponent(name)}/logs?limit=500`);
-  openModal({ title: `${t('actions.logs')}: ${name}`, body: `<div class="logs">${esc((d.lines || []).join('\n'))}</div>` });
-}
-
-function openAddDialog() { openConfigDialog(); }
-async function openEditDialog(name) {
-  try {
-    const c = await api(`/api/configs/${encodeURIComponent(name)}`);
-    openConfigDialog(name, c.settings);
-  } catch (e) { toast(e.message, 'error'); }
-}
-
-function openConfigDialog(editName = null, initialData = null) {
-  const configDefaultKind = (state.templates[0] || {}).kind || 'raw_ws';
-  let data = initialData ? JSON.parse(JSON.stringify(initialData)) : {};
-  if (!editName && !initialData) {
-    data = { type: configDefaultKind, transport: {}, advanced: {} };
-  }
-  delete data.name;
-
-  let form = {
-    name: editName || '',
-    type: data.type || configDefaultKind,
-    encryption_password: data.encryption_password || '',
-    transport: data.transport || {},
-    advanced: data.advanced || {}
-  };
-  
-  let activeTab = 'form';
-  let jsonCache = '';
-  let selectedKind = form.type;
-  let fieldValues = { ...form.transport };
-  let multiStrategy = form.transport.strategy || 'flowmux';
-  let multiSubflows = form.transport.transports || [];
-
-  const dialog = openModal({
-    title: t(editName ? 'dialog.editConfig' : 'dialog.newConfig'),
-    tabs: [{ id: 'form', label: t('dialog.tabForm') }, { id: 'json', label: t('dialog.tabJson') }],
-    actions: [
-      { label: t('actions.cancel'), kind: 'text', onClick: closeModal },
-      { label: t(editName ? 'actions.save' : 'actions.create'), kind: 'filled', onClick: () => submit() }
-    ]
-  });
-
-  function getSchema(kind) {
-    return state.templates.find(t => t.kind === kind);
-  }
-
-  function buildObj() {
-    const obj = { type: selectedKind };
-    if (form.name) obj.name = form.name;
-    if (form.encryption_password) obj.encryption_password = form.encryption_password;
-    
-    if (isMultiKind(selectedKind)) {
-      obj.transport = {
-        strategy: multiStrategy,
-        transports: multiSubflows
-      };
-    } else {
-      obj.transport = {};
-      const schema = getSchema(selectedKind);
-      if (schema) {
-        schema.fields.forEach(f => {
-          if (fieldValues[f.key] !== undefined && fieldValues[f.key] !== '') {
-            obj.transport[f.key] = fieldValues[f.key];
-          }
-        });
-      } else {
-         Object.assign(obj.transport, fieldValues);
-      }
-    }
-    
-    if (form.advanced && Object.keys(form.advanced).length) obj.advanced = form.advanced;
-    return obj;
-  }
-
-  function renderBody() {
-    if (activeTab === 'json') {
-      dialog.setBody(`
-        <div class="form-group">
-          <div class="field">
-            <label>${t('dialog.json')}</label>
-            <textarea id="json-editor" spellcheck="false">${esc(jsonCache || JSON.stringify(buildObj(), null, 2))}</textarea>
-          </div>
-        </div>
-      `);
-      document.getElementById('json-editor').addEventListener('input', e => { jsonCache = e.target.value; });
-      return;
-    }
-
-    const schema = getSchema(selectedKind);
-
-    let html = `
-      <div class="form-group">
-        <div class="field">
-          <label>${t('dialog.name')}</label>
-          <input type="text" id="f-name" value="${escAttr(form.name)}" placeholder="${t('dialog.namePlaceholder')}">
-        </div>
-        <div class="field">
-          <label>${t('dialog.type')}</label>
-          <select id="f-type" onchange="window.selectTransport(this.value)">
-            ${state.templates.map(item => `<option value="${escAttr(item.kind)}" ${item.kind === selectedKind ? 'selected' : ''}>${esc(item.display_name)}</option>`).join('')}
-          </select>
-        </div>
-        <div class="field">
-          <label>${t('dialog.encryption')}</label>
-          <input type="password" id="f-pw" value="${escAttr(form.encryption_password)}">
-        </div>
-        <hr style="border:none;border-top:1px solid var(--md-outline-variant);margin:8px 0;">
-    `;
-
-    if (isMultiKind(selectedKind)) {
-      const strategyOptions = multiStrategies(selectedKind).map(s => `
-            <option value="${escAttr(s.id)}" ${multiStrategy === s.id ? 'selected' : ''}>${esc(s.label || s.id)}</option>`).join('');
-      html += `
-        <div class="field">
-          <label>${t('dialog.strategy')}</label>
-          <select id="f-strategy" class="input" style="height:56px;">
-            ${strategyOptions}
-          </select>
-        </div>
-        <div class="field">
-          <label>${t('dialog.subflows')}</label>
-          <div id="multi-transports">
-            ${multiSubflows.map((t, i) => `
-              <div style="background:var(--md-surface-container-highest); padding:16px; border-radius:16px; margin-bottom:16px;">
-                <div style="display:flex; gap:8px; align-items:center; margin-bottom:12px;">
-                  <select class="input" style="flex:1; height:40px;" onchange="window.updateSubflowType(${i}, this.value)">
-                    ${state.templates.filter(k => !isMultiKind(k.kind)).map(k => `<option value="${escAttr(k.kind)}" ${k.kind === t.type ? 'selected' : ''}>${esc(k.display_name)}</option>`).join('')}
-                  </select>
-                  <button type="button" class="icon-btn icon-btn--danger" onclick="window.rmSubflow(${i})"><span class="material-symbols-rounded">delete</span></button>
-                </div>
-                <div class="field" style="margin-bottom:12px;">
-                  <label>${t('dialog.rateLimit')}</label>
-                  <input type="number" class="input" style="height:40px;" value="${t.rate_limit_kb || 0}" oninput="window.updateSubflowRate(${i}, this.value)">
-                </div>
-                <div class="field">
-                  <label>${t('dialog.transportParams')}</label>
-                  <div id="kv-transports-${i}" class="kv-container">
-                    ${renderSubflowFields(i, t)}
-                  </div>
-                </div>
-              </div>
-            `).join('')}
-          </div>
-          <button type="button" class="btn btn--tonal" style="align-self:flex-start; margin-top:8px;" onclick="window.addSubflow()">
-            <span class="material-symbols-rounded">add</span> ${t('dialog.addTransport')}
-          </button>
-        </div>
-      `;
-    } else if (schema && schema.fields) {
-      const basicFields = schema.fields.filter(f => !f.advanced);
-      const advancedFields = schema.fields.filter(f => f.advanced);
-      html += `
-        <div class="field">
-          <label>${t('dialog.transportParams')}</label>
-          ${basicFields.map(renderField).join('')}
-          ${advancedFields.length ? `
-            <details style="margin-top:8px;">
-              <summary style="cursor:pointer; font-weight:500;">${t('dialog.advancedOptions')}</summary>
-              <div style="margin-top:8px;">
-                ${advancedFields.map(renderField).join('')}
-              </div>
-            </details>` : ''}
-        </div>
-      `;
-    }
-
-    html += `
-        <hr style="border:none;border-top:1px solid var(--md-outline-variant);margin:8px 0;">
-        <div class="field">
-          <label>${t('dialog.advanced')}</label>
-          <div id="kv-advanced" class="kv-container">
-             ${Object.entries(form.advanced || {}).map(([k, v], i) => renderKV(k, v, i)).join('')}
-          </div>
-          <button type="button" class="btn btn--tonal" style="align-self:flex-start; margin-top:8px;" onclick="window.addKV()">
-            <span class="material-symbols-rounded">add</span> ${t('dialog.addParameter')}
-          </button>
-        </div>
-      </div>
-    `;
-
-    dialog.setBody(html);
-
-    document.getElementById('f-name').addEventListener('input', e => form.name = e.target.value);
-    document.getElementById('f-pw').addEventListener('input', e => form.encryption_password = e.target.value);
-    
-    if (isMultiKind(selectedKind)) {
-      document.getElementById('f-strategy').addEventListener('change', e => { multiStrategy = e.target.value; });
-    }
-  }
-
-  function renderField(f) {
-    const value = String(fieldValues[f.key] ?? '');
-    const hasOptions = Array.isArray(f.options) && f.options.length > 0;
-    const control = hasOptions
-      ? `<select class="input" style="height:40px;" onchange="window.updateField('${escAttr(f.key)}', this.value)">
-           <option value="">${escAttr(f.placeholder || 'default')}</option>
-           ${f.options.map(opt => `<option value="${escAttr(opt)}" ${value === opt ? 'selected' : ''}>${esc(opt)}</option>`).join('')}
-         </select>`
-      : `<input type="${f.type === 'password' ? 'password' : f.type === 'number' ? 'number' : 'text'}"
-                class="input"
-                style="height:40px;"
-                value="${escAttr(value)}"
-                placeholder="${escAttr(f.placeholder || '')}"
-                oninput="window.updateField('${escAttr(f.key)}', this.value)">`;
-    return `
-      <div class="field" style="margin-bottom:8px;">
-        <label>${esc(f.label)} ${f.required ? '*' : ''}</label>
-        ${control}
-        ${f.hint ? `<span class="hint" style="font-size:11px; margin-top:4px;">${esc(f.hint)}</span>` : ''}
-      </div>
-    `;
-  }
-
-  function renderSubflowFields(idx, subflow) {
-    const subSchema = getSchema(subflow.type);
-    if (!subSchema) return '';
-    const fields = subSchema.fields || [];
-    const transport = subflow.transport || {};
-    const render = (f) => {
-      const value = String(transport[f.key] ?? '');
-      const hasOptions = Array.isArray(f.options) && f.options.length > 0;
-      const control = hasOptions
-        ? `<select class="input" style="height:40px;" onchange="window.updateSubflowField(${idx}, '${escAttr(f.key)}', this.value)">
-             <option value="">${escAttr(f.placeholder || 'default')}</option>
-             ${f.options.map(opt => `<option value="${escAttr(opt)}" ${value === opt ? 'selected' : ''}>${esc(opt)}</option>`).join('')}
-           </select>`
-        : `<input type="text" class="input" style="height:40px;"
-                  value="${escAttr(value)}"
-                  placeholder="${escAttr(f.placeholder || '')}"
-                  oninput="window.updateSubflowField(${idx}, '${escAttr(f.key)}', this.value)">`;
-      return `
-        <div class="field" style="margin-bottom:8px;">
-          <label>${esc(f.label)} ${f.required ? '*' : ''}</label>
-          ${control}
-          ${f.hint ? `<span class="hint" style="font-size:11px; margin-top:4px;">${esc(f.hint)}</span>` : ''}
-        </div>
-      `;
-    };
-    const basicFields = fields.filter(f => !f.advanced);
-    const advancedFields = fields.filter(f => f.advanced);
-    return basicFields.map(render).join('') + (advancedFields.length ? `
-      <details style="margin-top:8px;">
-        <summary style="cursor:pointer; font-weight:500;">${t('dialog.advancedOptions')}</summary>
-        <div style="margin-top:8px;">${advancedFields.map(render).join('')}</div>
-      </details>` : '');
-  }
-
-  function renderKV(k, v, i) {
-    return `
-      <div class="kv-row">
-        <input type="text" value="${escAttr(k)}" onchange="window.updateKVKey(${i}, this.value)" placeholder="${escAttr(t('dialog.keyPlaceholder'))}">
-        <input type="text" value="${escAttr(String(v))}" onchange="window.updateKVVal(${i}, this.value)" placeholder="${escAttr(t('dialog.valuePlaceholder'))}">
-        <button type="button" class="icon-btn icon-btn--danger" onclick="window.rmKV(${i})"><span class="material-symbols-rounded">delete</span></button>
-      </div>
-    `;
-  }
-
-  window.selectTransport = (kind) => {
-    selectedKind = kind;
-    fieldValues = {}; // Reset fields
-    renderBody();
-  };
-
-  window.updateField = (key, val) => {
-    fieldValues[key] = val;
-  };
-
-  window.addSubflow = () => {
-    const defaultType = (TRANSPORT_KINDS[0] || {}).value || 'raw_ws';
-    multiSubflows.push({ type: defaultType, transport: {}, rate_limit_kb: 0 });
-    renderBody();
-  };
-
-  window.rmSubflow = (i) => {
-    multiSubflows.splice(i, 1);
-    renderBody();
-  };
-
-  window.updateSubflowType = (i, val) => {
-    multiSubflows[i].type = val;
-    multiSubflows[i].transport = {};
-    renderBody();
-  };
-
-  window.updateSubflowRate = (i, val) => {
-    multiSubflows[i].rate_limit_kb = Number(val) || 0;
-  };
-
-  window.updateSubflowField = (i, key, val) => {
-    if (!multiSubflows[i].transport) multiSubflows[i].transport = {};
-    multiSubflows[i].transport[key] = val;
-  };
-
-  window.updateKVKey = (idx, newKey) => {
-    const keys = Object.keys(form.advanced);
-    const oldKey = keys[idx];
-    if (oldKey === newKey) return;
-    const val = form.advanced[oldKey];
-    delete form.advanced[oldKey];
-    form.advanced[newKey] = val;
-    renderBody();
-  };
-
-  window.updateKVVal = (idx, newVal) => {
-    const k = Object.keys(form.advanced)[idx];
-    form.advanced[k] = newVal;
-  };
-
-  window.rmKV = (idx) => {
-    delete form.advanced[Object.keys(form.advanced)[idx]];
-    renderBody();
-  };
-
-  window.addKV = () => {
-    form.advanced['key'] = '';
-    renderBody();
-  };
-
-  async function submit() {
-    let payloadObj = form;
-    if (activeTab === 'json') {
-      try { payloadObj = JSON.parse(document.getElementById('json-editor').value); }
-      catch (e) { return toast(e.message, 'error'); }
-    } else {
-      payloadObj = buildObj();
-    }
-
-    const path = editName ? `/api/configs/${encodeURIComponent(editName)}` : '/api/configs';
-    const method = editName ? 'PUT' : 'POST';
-    const body = editName ? JSON.stringify({ settings: payloadObj }) : JSON.stringify({ name: payloadObj.name || '', content: JSON.stringify(payloadObj) });
-
-    try {
-      await api(path, { method, headers: { 'Content-Type': 'application/json' }, body });
-      toast(t('toast.saved'));
-      closeModal();
-      await loadActiveView();
-      render();
-    } catch (e) {
-      toast(e.message, 'error');
-    }
-  }
-
-  dialog.onTabChange = id => {
-    if (activeTab === 'form' && id === 'json') {
-      jsonCache = JSON.stringify(buildObj(), null, 2);
-    } else if (activeTab === 'json' && id === 'form') {
-      try {
-        const parsed = JSON.parse(jsonCache);
-        form = { ...form, ...parsed };
-        if (parsed.transport) {
-            if (isMultiKind(parsed.type)) {
-                multiStrategy = parsed.transport.strategy || defaultMultiStrategy(parsed.type);
-                multiSubflows = parsed.transport.transports || [];
-            } else {
-                fieldValues = parsed.transport;
-            }
-        }
-        selectedKind = parsed.type || (TRANSPORT_KINDS[0] || {}).value || 'raw_ws';
-      } catch (e) {
-        toast(t('dialog.invalidJson'), 'error');
-        return false;
-      }
-    }
-    activeTab = id;
-    renderBody();
-    return true;
-  };
-
-  renderBody();
 }
 
 let activeModalKeyHandler = null;
@@ -1341,18 +851,10 @@ function geoUpdatedLabel(source) {
 /* ------------------------------------------------------------------ */
 
 let TRANSPORT_KINDS = [];
+let ROUTE_TRANSPORT_KINDS = [];
 
 /* Editable transport secrets come from /api/templates capabilities. */
 let NODE_SECRET_FIELDS = {};
-
-const SECRET_LABEL_KEYS = {
-  raw_ws_password: 'nodes.secretRawWSPassword',
-  livekit_api_key: 'nodes.secretLiveKitKey',
-  livekit_api_secret: 'nodes.secretLiveKitSecret',
-  minio_root_user: 'nodes.secretMinioUser',
-  minio_root_password: 'nodes.secretMinioPassword',
-  s3_bucket: 'nodes.secretS3Bucket'
-};
 
 function templateCaps(template) {
   return (template && template.capabilities) || {};
@@ -1366,6 +868,24 @@ function syncTransportCatalog() {
       label: t.display_name,
       default: !!templateCaps(t).default_relay,
       decoy: !!templateCaps(t).decoy,
+      supportsRelay: !!templateCaps(t).supports_relay,
+      multi: !!templateCaps(t).multi,
+      strategies: templateCaps(t).strategies || [],
+      fields: t.fields || [],
+      domainField: t.domain_field || '',
+      defaultScheme: t.default_scheme || '',
+      secrets: templateCaps(t).secrets || []
+    }));
+  ROUTE_TRANSPORT_KINDS = state.templates
+    .filter(t => !!templateCaps(t).client_config && !templateCaps(t).multi)
+    .map(t => ({
+      value: t.kind,
+      label: t.display_name,
+      supportsRelay: !!templateCaps(t).supports_relay,
+      multi: false,
+      fields: t.fields || [],
+      domainField: t.domain_field || '',
+      defaultScheme: t.default_scheme || '',
       secrets: templateCaps(t).secrets || []
     }));
   NODE_SECRET_FIELDS = {};
@@ -1373,14 +893,42 @@ function syncTransportCatalog() {
     const specs = templateCaps(t).secrets || [];
     NODE_SECRET_FIELDS[t.kind] = specs.map(spec => ({
       key: spec.key,
-      label: SECRET_LABEL_KEYS[spec.key] || spec.label || spec.key,
+      label: spec.label || spec.key,
+      aliases: Array.isArray(spec.aliases) ? spec.aliases : [],
       generator: spec.generator || { kind: 'hex', bytes: 24 }
     }));
   }
 }
 
 function transportKindInfo(kind) {
-  return TRANSPORT_KINDS.find(k => k.value === kind);
+  return TRANSPORT_KINDS.find(k => k.value === kind) || ROUTE_TRANSPORT_KINDS.find(k => k.value === kind);
+}
+
+function transportSupportsRelay(kind) {
+  return !!(transportKindInfo(kind) || {}).supportsRelay;
+}
+
+function transportDomainField(kind) {
+  return (transportKindInfo(kind) || {}).domainField || '';
+}
+
+function transportDefaultScheme(kind) {
+  return (transportKindInfo(kind) || {}).defaultScheme || '';
+}
+
+/* Mirror of app.NormalizeSchemeURL: keep explicit schemes, turn a bare host
+   into "<default>://host" and accept a leading "://" host marker. */
+function normalizeDomainValue(kind, value) {
+  let text = String(value == null ? '' : value).trim();
+  if (!text) return '';
+  if (text.startsWith('://')) text = text.slice(3).trim();
+  if (!text || text.includes('://')) return text;
+  const scheme = transportDefaultScheme(kind);
+  return scheme ? `${scheme}://${text}` : text;
+}
+
+function transportFields(kind) {
+  return (transportKindInfo(kind) || {}).fields || [];
 }
 
 function isMultiKind(kind) {
@@ -1432,39 +980,54 @@ function transportSecretSpecs(type) {
   return NODE_SECRET_FIELDS[type] || [];
 }
 
-function secretSpecByKey(key) {
-  if (key === 'encryption_password') {
-    return { key, generator: { kind: 'hex', bytes: 32 } };
-  }
-  for (const specs of Object.values(NODE_SECRET_FIELDS)) {
-    const found = specs.find(spec => spec.key === key);
-    if (found) return found;
-  }
-  return { key, generator: { kind: 'hex', bytes: 24 } };
+function secretSpecForField(type, fieldKey) {
+  return transportSecretSpecs(type).find(spec => spec.key === fieldKey || (spec.aliases || []).includes(fieldKey)) || null;
 }
 
-function fillSecretKeys(draft, specs) {
-  if (!draft.secrets) draft.secrets = {};
-  specs.forEach(spec => {
-    const key = spec.key || spec;
-    if (!draft.secrets[key]) draft.secrets[key] = generateSecretValue(spec);
+/* Fill every Caps.Secrets key (and its transport field aliases) into a copy of
+   the route transport object. Used by the route editor for new routes. */
+function withTransportSecrets(type, values) {
+  const out = Object.assign({}, values || {});
+  transportSecretSpecs(type).forEach(spec => {
+    const keys = [spec.key].concat(spec.aliases || []);
+    const existing = keys.find(key => typeof out[key] === 'string' && out[key].trim());
+    const value = existing ? out[existing] : generateSecretValue(spec);
+    out[spec.key] = value;
+    (spec.aliases || []).forEach(alias => { out[alias] = value; });
   });
+  return out;
 }
 
-function fillDraftSecrets(draft, type) {
-  fillSecretKeys(draft, transportSecretSpecs(type));
-}
-
-function takenRouteTransports(entryID, exitID, excludeID) {
-  const taken = new Set();
-  for (const route of fleet.routes || []) {
-    if (excludeID && route.id === excludeID) continue;
-    if (isMultiKind(route.transport_type)) continue;
-    if (route.entry_node_id === entryID && route.exit_node_id === exitID) {
-      taken.add(route.transport_type);
+/* Pre-fill descriptor-declared defaults (app.Field.Default) for a brand-new
+   transport block. Existing routes keep the values they already store. */
+function withTransportDefaults(type, values) {
+  const out = Object.assign({}, values || {});
+  transportFields(type).forEach(f => {
+    if (!f || f.internal || f.default == null || f.default === '') return;
+    const current = out[f.key];
+    if (current !== undefined && current !== null && String(current).trim() !== '') return;
+    if (f.type === 'bool') {
+      out[f.key] = !(f.default === false || f.default === 'false' || f.default === '0');
+    } else if (f.type === 'number') {
+      const n = Number(f.default);
+      if (Number.isFinite(n)) out[f.key] = n;
+    } else {
+      out[f.key] = String(f.default);
     }
-  }
-  return taken;
+  });
+  return out;
+}
+
+/* Values for a transport block the operator just created: generated secrets
+   plus descriptor defaults (for example raw_ws room = "tunnel-1"). */
+function newTransportValues(type) {
+  return withTransportDefaults(type, withTransportSecrets(type, {}));
+}
+
+function regenerateTransportSecret(type, fieldKey) {
+  const spec = secretSpecForField(type, fieldKey);
+  if (!spec) return '';
+  return generateSecretValue(spec);
 }
 
 const PANEL_META = {
@@ -1472,8 +1035,7 @@ const PANEL_META = {
   nodes: { title: 'nodes.title', subtitle: 'nodes.subtitle' },
   routes: { title: 'routes.title', subtitle: 'routes.subtitle' },
   users: { title: 'users.title', subtitle: 'users.subtitle' },
-  georules: { title: 'rules.title', subtitle: 'rules.subtitle' },
-  configs: { title: 'config.title', subtitle: 'config.subtitle' }
+  georules: { title: 'rules.title', subtitle: 'rules.subtitle' }
 };
 
 function setupFleetTabs() {
@@ -1510,8 +1072,7 @@ function switchPanel(name) {
   if (title) { title.dataset.lang = meta.title; title.textContent = t(meta.title); }
   if (subtitle) { subtitle.dataset.lang = meta.subtitle; subtitle.textContent = t(meta.subtitle); }
   closeSidebar();
-  if (name === 'configs') load();
-  else loadPanel(name);
+  loadPanel(name);
 }
 
 async function loadPanel(name, silent = false, force = false) {
@@ -1569,7 +1130,6 @@ async function loadPanel(name, silent = false, force = false) {
 /* Re-render the current view from already loaded data (used for instant
    language switching). Never triggers network requests. */
 function rerenderActivePanel() {
-  if (fleet.active === 'configs') { render(); return; }
   if (fleet.active === 'dashboard') renderDashboard();
   else if (fleet.active === 'nodes') renderNodes();
   else if (fleet.active === 'routes') renderRoutes();
@@ -1582,11 +1142,6 @@ function rerenderActivePanel() {
    immediately without an extra click. */
 async function loadActiveView() {
   const name = fleet.active || 'dashboard';
-  if (name === 'configs') {
-    await load();
-    render();
-    return;
-  }
   await loadPanel(name, false, true);
 }
 
@@ -1597,7 +1152,7 @@ async function loadActiveView() {
 async function pollFleetLive() {
   if (!canAutoRefresh()) return;
   const active = fleet.active;
-  if (active !== 'nodes' && active !== 'users' && active !== 'dashboard') return;
+  if (active !== 'nodes' && active !== 'users' && active !== 'dashboard' && active !== 'routes') return;
   if (fleet.loading[active] || fleet.livePolling) return;
   fleet.livePolling = true;
   try {
@@ -1607,13 +1162,16 @@ async function pollFleetLive() {
     ]);
     if (fleet.active !== active || !canAutoRefresh()) return;
     const previousIds = (fleet.nodes || []).map(n => String(n.id)).sort().join(',');
+    const previousDeploy = (fleet.nodes || []).map(n => `${n.id}:${n.needs_deploy ? 1 : 0}`).sort().join(',');
     const previousUserIds = (fleet.users || []).map(u => String(u.id)).sort().join(',');
     applyNodeLiveStatus(nodes || []);
     const nextIds = (fleet.nodes || []).map(n => String(n.id)).sort().join(',');
-    // A node added or removed elsewhere must appear without a manual refresh.
-    if (previousIds !== nextIds) {
+    const nextDeploy = (fleet.nodes || []).map(n => `${n.id}:${n.needs_deploy ? 1 : 0}`).sort().join(',');
+    // A node added, removed or flagged for deploy must appear without a manual refresh.
+    if (previousIds !== nextIds || previousDeploy !== nextDeploy) {
       if (active === 'nodes') renderNodes();
       else if (active === 'dashboard') renderDashboard();
+      else if (active === 'routes') renderRoutes();
     }
     applyUserLiveStatus(users || []);
     const nextUserIds = (fleet.users || []).map(u => String(u.id)).sort().join(',');
@@ -1895,7 +1453,7 @@ function nodeRoles(node) {
 
 function transportLabel(kind) {
   if (isMultiKind(kind)) return t('routes.multiBadge');
-  const found = TRANSPORT_KINDS.find(k => k.value === kind);
+  const found = transportKindInfo(kind);
   return found ? found.label : kind;
 }
 
@@ -1990,19 +1548,15 @@ function renderDashboard() {
     } else {
       const rows = nodes.map(node => {
         const host = (node.ssh_host || '—') + (node.ssh_port && node.ssh_port !== 22 ? `:${node.ssh_port}` : '');
-        const transports = (node.transports || [])
-          .filter(tr => tr.enabled && tr.domain)
-          .map(tr => transportLabel(tr.type))
-          .join(', ');
         return `<tr data-node-row="${escAttr(node.id)}">
           <td>
             <strong>${esc(node.name)}</strong>
             <div class="table-sub">${esc(host)}</div>
-            ${transports ? `<div class="table-sub">${esc(transports)}</div>` : ''}
           </td>
           <td><span class="role-chip">${esc(nodeRoles(node))}</span></td>
           <td>
             <span class="status-chip status-chip--${esc(statusClass(node.status))}" data-node-status="${escAttr(node.id)}">${esc(nodeStatusText(node))}</span>
+            ${nodeDeployBadge(node)}
             ${node.last_error ? `<div class="table-sub">${esc(node.last_error)}</div>` : ''}
           </td>
           <td>${nodeMetricsHTML(node)}</td>
@@ -2108,19 +1662,151 @@ function nodeServicesLabel(node) {
   return t('nodes.servicesUnknown');
 }
 
+
+function nodeDeployBadge(node) {
+  if (!node || !node.needs_deploy) {
+    return `<span class="status-chip status-chip--ok">${esc(t('nodes.upToDate'))}</span>`;
+  }
+  return `<span class="status-chip status-chip--warn">${esc(t('nodes.needsDeploy'))}</span>`;
+}
+
+function pendingDeployNodes() {
+  return (fleet.nodes || []).filter(node => node && node.needs_deploy);
+}
+
+function renderDeployBanner(rootID) {
+  const root = document.getElementById(rootID);
+  if (!root) return;
+  const pending = pendingDeployNodes();
+  if (!pending.length) {
+    root.classList.add('hidden');
+    root.innerHTML = '';
+    return;
+  }
+  root.classList.remove('hidden');
+  const names = pending.map(node => node.name).join(', ');
+  root.innerHTML = `<div class="deploy-banner">
+    <span class="material-symbols-rounded">warning</span>
+    <div class="deploy-banner__text">${esc(t('nodes.needsDeployBanner').replace('{names}', names))}</div>
+    <button class="btn btn--filled btn--compact" type="button" onclick="fleetDeployPending()">
+      <span class="material-symbols-rounded">rocket_launch</span>${esc(t('nodes.deployAffected'))}
+    </button>
+  </div>`;
+}
+
+function deployQueueSkippedHTML(skipped) {
+  if (!skipped || !skipped.length) return '';
+  return `<div class="deploy-log" style="margin-top:10px">${skipped.map(item =>
+    `<div class="deploy-step is-error">
+      <div class="deploy-step__name">${esc(item.name || ('#' + item.id))}</div>
+      <pre class="deploy-step__err">${esc(item.reason || '')}</pre>
+    </div>`).join('')}</div>`;
+}
+
+function renderDeployQueue(dialog, queued, skipped) {
+  dialog.setBody(`<div class="deploy-log" id="deploy-queue-log">${queued.map(item =>
+    `<div class="deploy-step" data-queue-step="${escAttr(item.id)}">
+      <div class="deploy-step__name">${esc(item.name || ('#' + item.id))}</div>
+      <div class="deploy-step__cmd">${esc(t('nodes.queued'))}</div>
+    </div>`).join('')}</div>${deployQueueSkippedHTML(skipped)}`);
+}
+
+async function watchDeployQueue(dialog, queued) {
+  const deadline = Date.now() + 15 * 60 * 1000;
+  const names = new Map(queued.map(item => [String(item.id), item.name]));
+  while (Date.now() < deadline) {
+    let nodes = [];
+    try {
+      nodes = (await api('/api/nodes', { cache: 'no-store' })) || [];
+      applyNodeLiveStatus(nodes);
+    } catch (e) {
+      await new Promise(resolve => setTimeout(resolve, 1500));
+      continue;
+    }
+    const byId = new Map(nodes.map(node => [String(node.id), node]));
+    let busy = false;
+    queued.forEach(item => {
+      const node = byId.get(String(item.id));
+      const step = document.querySelector(`[data-queue-step="${escAttr(item.id)}"]`);
+      if (!node) return;
+      if (node.status === 'deploying') busy = true;
+      if (!step) return;
+      const cls = node.status === 'error' ? 'is-error' : (node.status === 'deploying' ? '' : 'is-ok');
+      step.className = `deploy-step ${cls}`;
+      step.innerHTML = `<div class="deploy-step__name">${esc(names.get(String(item.id)) || node.name)}</div>
+        <div class="deploy-step__cmd">${esc(nodeStatusText(node))}</div>
+        ${node.last_error ? `<pre class="deploy-step__err">${esc(node.last_error)}</pre>` : ''}`;
+    });
+    if (!busy) {
+      const failures = [];
+      queued.forEach(item => {
+        const node = byId.get(String(item.id));
+        if (!node) {
+          failures.push(`${names.get(String(item.id)) || item.id}: ${t('nodes.deployNodeMissing')}`);
+          return;
+        }
+        if (node.status === 'error' || node.needs_deploy) {
+          failures.push(`${node.name}: ${node.last_error || nodeStatusText(node)}`);
+        }
+      });
+      if (failures.length) {
+        dialog.setBody(`<div class="deploy-summary is-error">
+            <span class="material-symbols-rounded">error</span>${esc(t('nodes.deployAffectedFailed'))}
+          </div>
+          <div class="deploy-log">${failures.map(text =>
+            `<div class="deploy-step is-error"><pre class="deploy-step__err">${esc(text)}</pre></div>`).join('')}</div>`);
+        toast(failures[0], 'error');
+      } else {
+        toast(t('nodes.deployAffectedDone'), 'success');
+      }
+      break;
+    }
+    await new Promise(resolve => setTimeout(resolve, 1000));
+  }
+  await loadActiveView();
+}
+
+async function queueDeploy(title, request) {
+  const dialog = openModal({
+    title,
+    body: `<div class="deploy-log"><div class="deploy-step">${esc(t('nodes.queued'))}</div></div>`
+  });
+  try {
+    const res = await request();
+    const queued = (res && res.queued) || [];
+    const skipped = (res && res.skipped) || [];
+    if (!queued.length) {
+      dialog.setBody(`<div class="deploy-summary is-ok">${esc(t('nodes.deployAffectedEmpty'))}</div>${deployQueueSkippedHTML(skipped)}`);
+      if (skipped.length) toast(skipped[0].reason || skipped[0].name, 'error');
+      return;
+    }
+    renderDeployQueue(dialog, queued, skipped);
+    toast(t('nodes.deployAffectedQueued').replace('{count}', queued.length), 'success');
+    await watchDeployQueue(dialog, queued);
+  } catch (e) {
+    dialog.setBody(`<div class="deploy-log"><div class="deploy-step is-error">${esc(e.message)}</div></div>`);
+    toast(e.message, 'error');
+  }
+}
+
+async function fleetDeployPending() {
+  await queueDeploy(t('nodes.deployAffected'), () => api('/api/nodes/deploy-pending', { method: 'POST' }));
+}
+
+async function fleetDeployRoute(id) {
+  await queueDeploy(t('nodes.deployAffected'), () => api(`/api/routes/${encodeURIComponent(id)}/deploy`, { method: 'POST' }));
+}
+
+
 function renderNodes() {
   const root = document.getElementById('nodes-list');
   if (!root) return;
   if (!fleet.nodes.length) {
     root.innerHTML = emptyState('dns', t('nodes.empty'), t('nodes.add'), "openNodeModal(null,'relay')");
+    renderDeployBanner('deploy-banner-nodes');
     return;
   }
   root.innerHTML = fleet.nodes.map(node => {
-    const exitOnly = node.is_exit && !node.is_relay;
-    const transportChips = (node.transports || []).map(tr =>
-      `<span class="transport-chip ${tr.enabled ? '' : 'muted'}">${esc(transportLabel(tr.type))}${tr.domain ? ' · ' + esc(tr.domain) : ''}</span>`
-    ).join('');
-    const transports = exitOnly ? '' : (transportChips || `<span class="transport-chip muted">${esc(t('nodes.noTransports'))}</span>`);
     const deployed = node.status === 'deployed' || node.status === 'online';
     const servicesRunning = nodeServicesRunning(node);
     const canToggleServices = node.status !== 'new' && node.status !== 'deploying';
@@ -2135,10 +1821,10 @@ function renderNodes() {
         </div>
         <div class="node-card__meta">
           <span class="role-chip">${esc(nodeRoles(node))}</span>
+          ${nodeDeployBadge(node)}
           <span class="meta-chip"><span class="material-symbols-rounded">sensors</span><span data-node-last-seen="${escAttr(node.id)}">${esc(nodeLastSeenText(node))}</span></span>
           <span class="meta-chip" title="${escAttr(t('nodes.updatedAt'))}"><span class="material-symbols-rounded">rocket_launch</span><span data-node-updated="${escAttr(node.id)}" data-time-iso="${escAttr(node.updated_at || '')}">${esc(nodeDeployedText(node))}</span></span>
         </div>
-        ${exitOnly ? '' : `<div class="transport-list">${transports}</div>`}
         ${nodeMetricsHTML(node)}
         ${node.last_error ? `<div class="card__error">${esc(node.last_error)}</div>` : ''}
         <div class="node-card__footer">
@@ -2162,6 +1848,7 @@ function renderNodes() {
         </div>
       </article>`;
   }).join('');
+  renderDeployBanner('deploy-banner-nodes');
 }
 
 async function fleetToggleNodeServices(id, running) {
@@ -2228,56 +1915,7 @@ async function removeNode(dialog, id, force) {
 }
 
 async function fleetRedeployAll() {
-  try {
-    const res = await api('/api/nodes/redeploy-all', { method: 'POST' });
-    const queued = res.queued || [];
-    if (!queued.length) {
-      toast(t('nodes.redeployAllEmpty'));
-      return;
-    }
-    toast(t('nodes.redeployAllQueued').replace('{count}', queued.length), 'success');
-    const ids = new Set(queued.map(item => String(item.id)));
-    const names = new Map(queued.map(item => [String(item.id), item.name]));
-    const previous = new Map();
-    const dialog = openModal({
-      title: t('nodes.redeployAll'),
-      body: `<div class="deploy-log" id="redeploy-all-log">${queued.map(item =>
-        `<div class="deploy-step" data-redeploy-step="${escAttr(item.id)}"><div class="deploy-step__name">${esc(item.name)}</div><div class="deploy-step__cmd">${esc(t('nodes.queued'))}</div></div>`
-      ).join('')}</div>`
-    });
-    const started = Date.now();
-    const poll = async () => {
-      if (!document.getElementById('redeploy-all-log')) return;
-      try {
-        const nodes = (await api('/api/nodes')) || [];
-        const targets = nodes.filter(node => ids.has(String(node.id)));
-        targets.forEach(node => {
-          const id = String(node.id);
-          const was = previous.get(id);
-          if (was && was !== node.status && (node.status === 'deployed' || node.status === 'error')) {
-            toast(`${names.get(id) || id}: ${nodeStatusText(node)}`, node.status === 'error' ? 'error' : 'success');
-          }
-          previous.set(id, node.status);
-          const step = document.querySelector(`[data-redeploy-step="${escAttr(id)}"]`);
-          if (!step) return;
-          step.className = `deploy-step ${node.status === 'error' ? 'is-error' : node.status === 'deployed' ? 'is-ok' : ''}`;
-          step.innerHTML = `<div class="deploy-step__name">${esc(names.get(id) || node.name)}</div>
-            <div class="deploy-step__cmd">${esc(nodeStatusText(node))}</div>`;
-        });
-        const busy = targets.some(node => node.status === 'deploying');
-        if (!busy && Date.now() - started > 1500) {
-          await loadActiveView();
-          toast(t('nodes.redeployAllDone'), 'success');
-          return;
-        }
-      } catch (e) {
-        // keep polling; the panel may be briefly unavailable
-      }
-      setTimeout(poll, 2000);
-    };
-    setTimeout(poll, 800);
-    return dialog;
-  } catch (e) { toast(e.message, 'error'); }
+  await queueDeploy(t('nodes.redeployAll'), () => api('/api/nodes/redeploy-all', { method: 'POST' }));
 }
 
 async function fleetDeployNode(id) {
@@ -2323,17 +1961,11 @@ function renderDeployResult(dialog, result) {
 function emptyNodeDraft(role) {
   const relay = role === 'relay' || role === 'both';
   const exit = role === 'exit' || role === 'both';
-  const defaultKind = (TRANSPORT_KINDS.find(k => k.default) || TRANSPORT_KINDS[0] || {}).value || '';
-  const draft = {
+  return {
     name: '', ssh_host: '', ssh_port: 22, ssh_user: 'root',
     ssh_private_key: '', ssh_password: '', authMode: 'key',
-    is_relay: relay, is_exit: exit,
-    secrets: {},
-    transports: relay && defaultKind ? [{ type: defaultKind, domain: '', decoy_repo_url: '', enabled: true }] : []
+    is_relay: relay, is_exit: exit
   };
-  if (relay) fillSecretKeys(draft, [{ key: 'encryption_password', generator: { kind: 'hex', bytes: 32 } }]);
-  draft.transports.forEach(tr => fillDraftSecrets(draft, tr.type));
-  return draft;
 }
 
 function nodeDraftFrom(node) {
@@ -2344,16 +1976,13 @@ function nodeDraftFrom(node) {
     ssh_host: node.ssh_host || '',
     ssh_port: node.ssh_port || 22,
     ssh_user: node.ssh_user || 'root',
-    ssh_private_key: node.ssh_private_key || '',
-    ssh_password: node.ssh_password || '',
+    // Credentials are write-only: the API never returns them.
+    ssh_private_key: '',
+    ssh_password: '',
     is_relay: !!node.is_relay,
-    is_exit: !!node.is_exit,
-    secrets: Object.assign({}, node.secrets || node.generated_secrets || {}),
-    transports: (node.transports || []).map(tr => ({ type: tr.type, domain: tr.domain || '', decoy_repo_url: tr.decoy_repo_url || '', enabled: !!tr.enabled }))
+    is_exit: !!node.is_exit
   });
-  draft.authMode = draft.ssh_private_key ? 'key' : (draft.ssh_password ? 'password' : 'key');
-  if (draft.is_relay) fillSecretKeys(draft, [{ key: 'encryption_password', generator: { kind: 'hex', bytes: 32 } }]);
-  draft.transports.forEach(tr => fillDraftSecrets(draft, tr.type));
+  draft.authMode = node.ssh_auth_mode === 'password' ? 'password' : 'key';
   return draft;
 }
 
@@ -2376,90 +2005,10 @@ function openNodeModal(node, role) {
     ]
   });
 
-  function secretInput(field, value) {
-    return `<label class="secret-field">
-      <span>${esc(t(field.label))}</span>
-      <span class="secret-field__control">
-        <input type="text" class="input" autocomplete="off" spellcheck="false" value="${escAttr(value || '')}"
-          oninput="fleetNodeSetSecret('${field.key}', this.value)">
-        <button type="button" class="icon-btn secret-gen" title="${escAttr(t('nodes.regenerate'))}"
-          onclick="fleetNodeRandomSecret('${field.key}')">🎲</button>
-      </span>
-    </label>`;
-  }
-
-  function transportRow(tr, i) {
-    const usedByOthers = new Set(draft.transports.filter((_, idx) => idx !== i).map(item => item.type));
-    const options = TRANSPORT_KINDS.map(k => {
-      const used = usedByOthers.has(k.value);
-      const label = used ? `${k.label} (${t('nodes.transportAlreadyAdded')})` : k.label;
-      return `<option value="${escAttr(k.value)}" ${k.value === tr.type ? 'selected' : ''} ${used ? 'disabled' : ''}>${esc(label)}</option>`;
-    }).join('');
-    const fields = NODE_SECRET_FIELDS[tr.type] || [];
-    const secrets = fields.length
-      ? `<div class="transport-secrets">${fields.map(field => secretInput(field, (draft.secrets || {})[field.key])).join('')}</div>`
-      : '';
-    const decoy = (transportKindInfo(tr.type) || {}).decoy
-      ? `<div class="transport-decoy">
-          <label class="secret-field">
-            <span>${esc(t('nodes.decoyRepoLabel'))}</span>
-            <input type="text" class="input" autocomplete="off" spellcheck="false"
-              value="${escAttr(tr.decoy_repo_url || '')}"
-              placeholder="${escAttr(t('nodes.decoyRepoPlaceholder'))}"
-              oninput="fleetNodeSetTransport(${i}, 'decoy_repo_url', this.value)">
-          </label>
-          <div class="hint">${esc(t('nodes.decoyRepoHint'))}</div>
-        </div>`
-      : '';
-    return `<div class="transport-card">
-      <div class="transport-row">
-        <select class="input" onchange="fleetNodeChangeTransportType(${i}, this.value)">${options}</select>
-        <input type="text" class="input" value="${escAttr(tr.domain)}" placeholder="domain.example.com"
-               oninput="fleetNodeSetTransport(${i}, 'domain', this.value)">
-        <label class="check-row"><input type="checkbox" ${tr.enabled ? 'checked' : ''}
-          onchange="fleetNodeSetTransport(${i}, 'enabled', this.checked)"> ${esc(t('nodes.enabled'))}</label>
-        <button type="button" class="icon-btn icon-btn--danger" title="${esc(t('actions.remove'))}"
-          onclick="fleetNodeRemoveTransport(${i})"><span class="material-symbols-rounded">delete</span></button>
-      </div>
-      ${secrets}
-      ${decoy}
-    </div>`;
-  }
-
   function renderNodeBody() {
-    const transports = draft.transports.map(transportRow).join('') ||
-      `<div class="hint">${esc(t('nodes.noTransports'))}</div>`;
     const authField = draft.authMode === 'password'
       ? `<input type="password" id="n-pass" value="${escAttr(draft.ssh_password)}" placeholder="${escAttr(t('nodes.passwordPlaceholder'))}" autocomplete="new-password">`
       : `<textarea id="n-key" placeholder="-----BEGIN OPENSSH PRIVATE KEY-----">${esc(draft.ssh_private_key)}</textarea>`;
-    const usedTransportTypes = new Set(draft.transports.map(tr => tr.type));
-    const canAddTransport = usedTransportTypes.size < TRANSPORT_KINDS.length;
-    const addTransportButton = canAddTransport
-      ? `<button type="button" class="btn btn--tonal btn--compact" style="align-self:flex-start;margin-top:8px"
-            onclick="fleetNodeAddTransport()"><span class="material-symbols-rounded">add</span>${esc(t('nodes.addTransport'))}</button>`
-      : '';
-    const encryptionSection = draft.is_relay
-      ? `<div class="field">
-          <label>${esc(t('nodes.encryptionTitle'))}</label>
-          <div class="encryption-badge">
-            <span class="material-symbols-rounded">lock</span>
-            <div><strong>${esc(t('nodes.encryptionCipher'))}</strong><span class="cipher">XChaCha20-Poly1305</span></div>
-          </div>
-          <div class="transport-secrets" style="margin-top:8px">
-            ${secretInput({ key: 'encryption_password', label: 'nodes.encryptionPassword' }, draft.secrets.encryption_password)}
-          </div>
-          <div class="hint">${esc(t('nodes.encryptionHint'))}</div>
-        </div>`
-      : '';
-    const transportSection = draft.is_relay
-      ? `${encryptionSection}
-        <div class="field">
-          <label>${esc(t('nodes.transports'))}</label>
-          <div class="transport-rows">${transports}</div>
-          ${addTransportButton}
-          <div class="hint">${esc(t('nodes.secretsHint'))}</div>
-        </div>`
-      : '';
     dialog.setBody(`
       <div class="form-group">
         <div class="field">
@@ -2492,9 +2041,10 @@ function openNodeModal(node, role) {
             <button type="button" class="segmented__btn ${draft.authMode === 'password' ? 'active' : ''}" onclick="fleetNodeSetAuth('password')">${esc(t('nodes.authPassword'))}</button>
           </div>
           <div class="hint">${esc(t('nodes.authHint'))}</div>
+          ${editID ? `<div class="hint">${esc(t('nodes.secretKeepHint'))}</div>` : ''}
           ${authField}
         </div>
-        ${transportSection}
+        <div class="hint">${esc(t('nodes.transportsMovedHint'))}</div>
       </div>`);
     bindNodeForm();
   }
@@ -2513,18 +2063,7 @@ function openNodeModal(node, role) {
     bindInput('n-key', 'ssh_private_key');
     bindInput('n-pass', 'ssh_password');
     const relay = document.getElementById('n-relay');
-    if (relay) relay.addEventListener('change', e => {
-      draft.is_relay = e.target.checked;
-      if (draft.is_relay && !draft.transports.length) {
-        const defaultKind = (TRANSPORT_KINDS.find(k => k.default) || TRANSPORT_KINDS[0] || {}).value;
-        if (defaultKind) draft.transports.push({ type: defaultKind, domain: '', decoy_repo_url: '', enabled: true });
-      }
-      if (draft.is_relay) {
-        fillSecretKeys(draft, [{ key: 'encryption_password', generator: { kind: 'hex', bytes: 32 } }]);
-        draft.transports.forEach(tr => fillDraftSecrets(draft, tr.type));
-      }
-      renderNodeBody();
-    });
+    if (relay) relay.addEventListener('change', e => { draft.is_relay = e.target.checked; });
     const exit = document.getElementById('n-exit');
     if (exit) exit.addEventListener('change', e => { draft.is_exit = e.target.checked; });
   }
@@ -2535,13 +2074,6 @@ function openNodeModal(node, role) {
     if (!name) return toast(t('nodes.nameRequired'), 'error');
     if (!host) return toast(t('nodes.hostRequired'), 'error');
     if (!draft.is_relay && !draft.is_exit) return toast(t('nodes.roleRequired'), 'error');
-    if (draft.is_relay) {
-      const types = draft.transports.map(tr => tr.type);
-      if (new Set(types).size !== types.length) return toast(t('nodes.duplicateTransport'), 'error');
-      const enabled = draft.transports.filter(tr => tr.enabled);
-      if (!enabled.length) return toast(t('nodes.transportRequired'), 'error');
-      if (enabled.some(tr => !tr.domain.trim())) return toast(t('nodes.domainRequired'), 'error');
-    }
     const payload = {
       name,
       ssh_host: host,
@@ -2550,21 +2082,8 @@ function openNodeModal(node, role) {
       ssh_private_key: draft.ssh_private_key,
       ssh_password: draft.ssh_password,
       is_relay: draft.is_relay,
-      is_exit: draft.is_exit,
-      transports: draft.is_relay ? draft.transports.map(tr => {
-        const item = { type: tr.type, domain: tr.domain, enabled: tr.enabled };
-        const decoyURL = String(tr.decoy_repo_url || '').trim();
-        if ((transportKindInfo(tr.type) || {}).decoy && decoyURL) item.decoy_repo_url = decoyURL;
-        return item;
-      }) : []
+      is_exit: draft.is_exit
     };
-    if (draft.is_relay) {
-      const secrets = {};
-      Object.entries(draft.secrets || {}).forEach(([key, value]) => {
-        if (String(value || '').trim()) secrets[key] = value;
-      });
-      payload.secrets = secrets;
-    }
     const path = editID ? `/api/nodes/${encodeURIComponent(editID)}` : '/api/nodes';
     try {
       await api(path, {
@@ -2584,64 +2103,10 @@ function openNodeModal(node, role) {
   renderNodeBody();
 }
 
-function fleetNodeSetTransport(index, key, value) {
-  const draft = fleet.nodeDraft;
-  if (!draft || !draft.transports[index]) return;
-  draft.transports[index][key] = value;
-}
-
-function fleetNodeSetSecret(key, value) {
-  const draft = fleet.nodeDraft;
-  if (!draft) return;
-  if (!draft.secrets) draft.secrets = {};
-  draft.secrets[key] = value;
-}
-
-function fleetNodeRandomSecret(key) {
-  const draft = fleet.nodeDraft;
-  if (!draft) return;
-  if (!draft.secrets) draft.secrets = {};
-  draft.secrets[key] = generateSecretValue(secretSpecByKey(key));
-  if (fleet.renderNodeBody) fleet.renderNodeBody();
-}
-
-function fleetNodeChangeTransportType(index, value) {
-  const draft = fleet.nodeDraft;
-  if (!draft || !draft.transports[index]) return;
-  if (draft.transports.some((tr, idx) => idx !== index && tr.type === value)) {
-    toast(t('nodes.duplicateTransport'), 'error');
-    if (fleet.renderNodeBody) fleet.renderNodeBody();
-    return;
-  }
-  draft.transports[index].type = value;
-  fillDraftSecrets(draft, value);
-  if (fleet.renderNodeBody) fleet.renderNodeBody();
-}
-
 function fleetNodeSetAuth(mode) {
   const draft = fleet.nodeDraft;
   if (!draft) return;
   draft.authMode = mode === 'password' ? 'password' : 'key';
-  if (fleet.renderNodeBody) fleet.renderNodeBody();
-}
-
-function fleetNodeAddTransport() {
-  const draft = fleet.nodeDraft;
-  if (!draft) return;
-  const next = TRANSPORT_KINDS.find(kind => !draft.transports.some(tr => tr.type === kind.value));
-  if (!next) {
-    toast(t('nodes.allTransportsAdded'), 'info');
-    return;
-  }
-  draft.transports.push({ type: next.value, domain: '', decoy_repo_url: '', enabled: true });
-  fillDraftSecrets(draft, next.value);
-  if (fleet.renderNodeBody) fleet.renderNodeBody();
-}
-
-function fleetNodeRemoveTransport(index) {
-  const draft = fleet.nodeDraft;
-  if (!draft) return;
-  draft.transports.splice(index, 1);
   if (fleet.renderNodeBody) fleet.renderNodeBody();
 }
 
@@ -2655,6 +2120,7 @@ function renderRoutes() {
   if (!root) return;
   if (!fleet.routes.length) {
     root.innerHTML = emptyState('alt_route', t('routes.empty'), t('routes.add'), 'fleetAddRoute()');
+    renderDeployBanner('deploy-banner-routes');
     return;
   }
   const rows = fleet.routes.map(route => {
@@ -2666,7 +2132,8 @@ function renderRoutes() {
     return `
     <tr>
       <td><strong>${esc(route.name)}</strong><div class="table-sub">#${esc(route.id)}</div></td>
-      <td>${esc(nodeName(route.entry_node_id))} <span class="arrow">→</span> ${esc(nodeName(route.exit_node_id))}</td>
+      <td>${esc(route.topology || `${nodeName(route.relay_node_id)} → ${nodeName(route.exit_node_id)}`)}
+        ${(route.deploy_nodes || []).length ? `<div class="table-sub">${route.deploy_nodes.map(n => `${esc(n.name)}: ${esc(n.needs_deploy ? t('nodes.needsDeploy') : (n.last_error || n.status || ''))}`).join(' · ')}</div>` : ''}</td>
       <td>${transportCell}</td>
       <td>
         <label class="switch">
@@ -2676,6 +2143,7 @@ function renderRoutes() {
       </td>
       <td>
         <div class="table-actions">
+          <button class="icon-btn" type="button" title="${esc(t('nodes.deployAffected'))}" onclick="fleetDeployRoute(${route.id})"><span class="material-symbols-rounded">rocket_launch</span></button>
           <button class="icon-btn" type="button" title="${esc(t('actions.edit'))}" onclick="fleetEditRoute(${route.id})"><span class="material-symbols-rounded">edit</span></button>
           <button class="icon-btn icon-btn--danger" type="button" title="${esc(t('actions.delete'))}" onclick="fleetDeleteRoute(${route.id})"><span class="material-symbols-rounded">delete</span></button>
         </div>
@@ -2686,30 +2154,40 @@ function renderRoutes() {
     <thead><tr><th>${esc(t('routes.name'))}</th><th>${esc(t('routes.path'))}</th><th>${esc(t('routes.transport'))}</th><th>${esc(t('routes.enabled'))}</th><th></th></tr></thead>
     <tbody>${rows}</tbody>
   </table></div>`;
+  renderDeployBanner('deploy-banner-routes');
 }
 
 async function fleetToggleRoute(id, enabled) {
   const route = fleet.routes.find(r => r.id === id);
   if (!route) return;
+  const multi = isMultiKind(route.transport_type);
+  const payload = multi
+    ? {
+        name: route.name,
+        transport_type: route.transport_type,
+        multi_strategy: route.multi_strategy || defaultMultiStrategy(route.transport_type),
+        exit_node_id: route.exit_node_id,
+        enabled: enabled
+      }
+    : {
+        name: route.name,
+        relay_node_id: route.relay_node_id || 0,
+        exit_node_id: route.exit_node_id,
+        transport_type: route.transport_type,
+        transport: route.transport || {},
+        enabled: enabled
+      };
+  if (multi) {
+    // Multi routes built from existing single routes keep sub_route_ids as the
+    // source of truth; legacy manual transports[] stay supported.
+    if ((route.sub_route_ids || []).length) payload.sub_route_ids = route.sub_route_ids;
+    else payload.transports = route.transports || [];
+  }
   try {
     await api(`/api/routes/${encodeURIComponent(id)}`, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(isMultiKind(route.transport_type)
-        ? {
-            name: route.name,
-            transport_type: route.transport_type,
-            multi_strategy: route.multi_strategy || defaultMultiStrategy(route.transport_type),
-            sub_route_ids: route.sub_route_ids || [],
-            enabled: enabled
-          }
-        : {
-            name: route.name,
-            entry_node_id: route.entry_node_id,
-            exit_node_id: route.exit_node_id,
-            transport_type: route.transport_type,
-            enabled: enabled
-          })
+      body: JSON.stringify(payload)
     });
     route.enabled = enabled;
     toast(enabled ? t('routes.enabledToast') : t('routes.disabledToast'), 'success');
@@ -2734,215 +2212,12 @@ async function fleetEditRoute(id) {
   const route = fleet.routes.find(r => r.id === id) || null;
   if (!route) return;
   if (!fleet.nodes.length) await loadPanel('routes', true);
-  openRouteModal(route);
+  openRouteModalStandalone(route);
 }
 
 async function fleetAddRoute() {
   if (!fleet.nodes.length) await loadPanel('routes', true);
-  openRouteModal();
-}
-
-function openRouteModal(route) {
-  const editID = route ? route.id : null;
-  const relays = fleet.nodes.filter(n => n.is_relay);
-  const exits = fleet.nodes.filter(n => n.is_exit);
-  const isMulti = !!route && isMultiKind(route.transport_type);
-  const draft = {
-    mode: isMulti ? 'multi' : 'single',
-    name: route ? route.name : '',
-    entry_node_id: route ? route.entry_node_id : (relays[0] ? relays[0].id : 0),
-    exit_node_id: route ? route.exit_node_id : (exits[0] ? exits[0].id : 0),
-    transport_type: route && !isMultiKind(route.transport_type) ? route.transport_type : (TRANSPORT_KINDS[0] || {}).value,
-    multi_strategy: route && route.multi_strategy ? route.multi_strategy : defaultMultiStrategy(primaryMultiKind()),
-    sub_route_ids: route && Array.isArray(route.sub_route_ids) ? route.sub_route_ids.slice() : [],
-    enabled: route ? !!route.enabled : true
-  };
-  fleet.routeDraft = draft;
-  fleet.routeEditID = editID;
-
-  function selectOptions(nodes, selected, emptyLabel) {
-    if (!nodes.length) return `<option value="0">${esc(emptyLabel)}</option>`;
-    return nodes.map(n => `<option value="${n.id}" ${n.id === selected ? 'selected' : ''}>${esc(n.name)}</option>`).join('');
-  }
-
-  function transportOptions() {
-    const taken = takenRouteTransports(draft.entry_node_id, draft.exit_node_id, editID);
-    return TRANSPORT_KINDS.map(k => {
-      const disabled = taken.has(k.value);
-      const label = disabled ? `${k.label} (${t('routes.transportTaken')})` : k.label;
-      return `<option value="${escAttr(k.value)}" ${k.value === draft.transport_type ? 'selected' : ''} ${disabled ? 'disabled' : ''}>${esc(label)}</option>`;
-    }).join('');
-  }
-
-  function strategyOptions() {
-    return multiStrategies(primaryMultiKind()).map(option => {
-      const label = option.id === 'bond' ? t('routes.strategyBond')
-        : option.id === 'flowmux' ? t('routes.strategyFlowmux')
-        : (option.label || option.id);
-      return `<option value="${escAttr(option.id)}" ${option.id === draft.multi_strategy ? 'selected' : ''}>${esc(label)}</option>`;
-    }).join('');
-  }
-
-  function childRoutes() {
-    return (fleet.routes || []).filter(r => !isMultiKind(r.transport_type) && (!editID || r.id !== editID));
-  }
-
-  function childCheckboxes() {
-    const options = childRoutes();
-    if (!options.length) return `<div class="hint">${esc(t('routes.noSubRoutes'))}</div>`;
-    return options.map(r => {
-      const checked = (draft.sub_route_ids || []).includes(r.id);
-      const disabled = r.enabled ? '' : ` · ${t('routes.childDisabled')}`;
-      return `<label class="check-row"><input type="checkbox" ${checked ? 'checked' : ''}
-        onchange="fleetRouteToggleChild(${r.id}, this.checked)">
-        <span>${esc(r.name)} · ${esc(transportLabel(r.transport_type))}${esc(disabled)}</span></label>`;
-    }).join('');
-  }
-
-  const dialog = openModal({
-    title: editID ? `${t('actions.edit')}: ${route.name}` : t('routes.add'),
-    actions: [
-      { label: t('actions.cancel'), kind: 'text', onClick: closeModal },
-      { label: editID ? t('actions.save') : t('actions.create'), kind: 'filled', onClick: submitRoute }
-    ]
-  });
-
-  function renderRouteBody() {
-    const multi = draft.mode === 'multi';
-    dialog.setBody(`
-      <div class="form-group">
-        <div class="field"><label>${esc(t('routes.name'))}</label><input type="text" id="r-name" value="${escAttr(draft.name)}" placeholder="helsinki-frankfurt"></div>
-        <div class="field">
-          <label>${esc(t('routes.mode'))}</label>
-          <div class="segmented" role="group">
-            <button type="button" class="segmented__btn ${multi ? '' : 'active'}" onclick="fleetRouteSetMode('single')">${esc(t('routes.modeSingle'))}</button>
-            <button type="button" class="segmented__btn ${multi ? 'active' : ''}" onclick="fleetRouteSetMode('multi')">${esc(t('routes.modeMulti'))}</button>
-          </div>
-        </div>
-        ${multi ? `
-        <div class="field"><label>${esc(t('routes.multiStrategy'))}</label>
-          <select id="r-strategy" onchange="fleetRouteSetStrategy(this.value)">${strategyOptions()}</select>
-        </div>
-        <div class="field"><label>${esc(t('routes.subRoutes'))}</label>
-          <div class="check-list">${childCheckboxes()}</div>
-          <div class="hint">${esc(t('routes.multiHint'))}</div>
-        </div>` : `
-        <div class="form-row">
-          <div class="field"><label>${esc(t('routes.from'))}</label><select id="r-entry" onchange="fleetRouteSetNode('entry_node_id', this.value)">${selectOptions(relays, draft.entry_node_id, t('routes.noRelays'))}</select></div>
-          <div class="field"><label>${esc(t('routes.to'))}</label><select id="r-exit" onchange="fleetRouteSetNode('exit_node_id', this.value)">${selectOptions(exits, draft.exit_node_id, t('routes.noExits'))}</select></div>
-        </div>
-        <div class="field"><label>${esc(t('routes.transport'))}</label><select id="r-transport" onchange="fleetRouteSetTransport(this.value)">
-          ${transportOptions()}
-        </select></div>`}
-        <label class="check-row"><input type="checkbox" id="r-enabled" ${draft.enabled ? 'checked' : ''}> ${esc(t('routes.enabled'))}</label>
-        <div class="hint">${esc(t('routes.hint'))}</div>
-      </div>`);
-    const nameEl = document.getElementById('r-name');
-    if (nameEl) nameEl.addEventListener('input', e => { draft.name = e.target.value; });
-    const enabledEl = document.getElementById('r-enabled');
-    if (enabledEl) enabledEl.addEventListener('change', e => { draft.enabled = e.target.checked; });
-  }
-
-  fleet.renderRouteBody = renderRouteBody;
-  renderRouteBody();
-
-  async function submitRoute() {
-    if (draft.mode === 'multi') {
-      if (!draft.sub_route_ids || draft.sub_route_ids.length < 2) {
-        return toast(t('routes.subRoutesRequired'), 'error');
-      }
-    } else {
-      if (!draft.entry_node_id || !draft.exit_node_id) return toast(t('routes.nodesRequired'), 'error');
-      if (takenRouteTransports(draft.entry_node_id, draft.exit_node_id, editID).has(draft.transport_type)) {
-        return toast(t('routes.transportTaken'), 'error');
-      }
-    }
-    if (!draft.name.trim()) {
-      if (draft.mode === 'multi') {
-        const names = (draft.sub_route_ids || []).map(id => {
-          const child = fleet.routes.find(r => r.id === id);
-          return child ? child.name : String(id);
-        });
-        draft.name = (names.slice(0, 2).join('-') || 'multi') + '-multi';
-      } else {
-        draft.name = `${nodeName(draft.entry_node_id)}-${nodeName(draft.exit_node_id)}`;
-      }
-      draft.name = draft.name.toLowerCase().replace(/[^a-z0-9_-]+/g, '-');
-    }
-    const payload = draft.mode === 'multi'
-      ? {
-          name: draft.name,
-          transport_type: primaryMultiKind(),
-          multi_strategy: draft.multi_strategy || defaultMultiStrategy(primaryMultiKind()),
-          sub_route_ids: (draft.sub_route_ids || []).slice(),
-          enabled: draft.enabled
-        }
-      : {
-          name: draft.name,
-          entry_node_id: draft.entry_node_id,
-          exit_node_id: draft.exit_node_id,
-          transport_type: draft.transport_type,
-          enabled: draft.enabled
-        };
-    const path = editID ? `/api/routes/${encodeURIComponent(editID)}` : '/api/routes';
-    try {
-      await api(path, {
-        method: editID ? 'PUT' : 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload)
-      });
-      toast(editID ? t('toast.saved') : t('toast.created'), 'success');
-      closeModal();
-      await loadActiveView();
-    } catch (e) {
-      toast(e.status === 409 && draft.mode !== 'multi' ? t('routes.transportTaken') : e.message, 'error');
-    }
-  }
-  dialog.setFocus?.('r-name');
-}
-
-function fleetRouteSetMode(mode) {
-  const draft = fleet.routeDraft;
-  if (!draft) return;
-  draft.mode = mode === 'multi' ? 'multi' : 'single';
-  if (draft.mode === 'single' && isMultiKind(draft.transport_type)) {
-    const taken = takenRouteTransports(draft.entry_node_id, draft.exit_node_id, fleet.routeEditID);
-    const next = TRANSPORT_KINDS.find(k => !taken.has(k.value));
-    draft.transport_type = next ? next.value : TRANSPORT_KINDS[0].value;
-  }
-  if (fleet.renderRouteBody) fleet.renderRouteBody();
-}
-
-function fleetRouteSetStrategy(strategy) {
-  const draft = fleet.routeDraft;
-  if (!draft) return;
-  draft.multi_strategy = strategy === 'flowmux' ? 'flowmux' : 'bond';
-}
-
-function fleetRouteToggleChild(id, checked) {
-  const draft = fleet.routeDraft;
-  if (!draft) return;
-  const selected = new Set(draft.sub_route_ids || []);
-  if (checked) selected.add(Number(id)); else selected.delete(Number(id));
-  draft.sub_route_ids = Array.from(selected);
-}
-
-function fleetRouteSetNode(key, value) {
-  const draft = fleet.routeDraft;
-  if (!draft) return;
-  draft[key] = Number(value) || 0;
-  const taken = takenRouteTransports(draft.entry_node_id, draft.exit_node_id, fleet.routeEditID);
-  if (taken.has(draft.transport_type)) {
-    const next = TRANSPORT_KINDS.find(k => !taken.has(k.value));
-    if (next) draft.transport_type = next.value;
-  }
-  if (fleet.renderRouteBody) fleet.renderRouteBody();
-}
-
-function fleetRouteSetTransport(value) {
-  const draft = fleet.routeDraft;
-  if (!draft) return;
-  draft.transport_type = value;
+  openRouteModalStandalone();
 }
 
 function userUsedBytes(user) {
@@ -3226,6 +2501,18 @@ async function fleetResetUserTraffic(id) {
   } catch (e) { toast(e.message, 'error'); }
 }
 
+async function fleetRotateUserKey(id) {
+  if (!confirm(t('users.rotateKeyConfirm'))) return;
+  try {
+    const updated = await api(`/api/users/${encodeURIComponent(id)}/rotate-key`, { method: 'POST' });
+    const user = (fleet.users || []).find(u => String(u.id) === String(id));
+    if (user) user.encryption_password = updated.encryption_password || '';
+    const field = document.getElementById('u-key');
+    if (field) field.value = updated.encryption_password || '';
+    toast(t('users.keyRotated'), 'success');
+  } catch (e) { toast(e.message, 'error'); }
+}
+
 async function fleetToggleUser(id, enabled) {
   const user = fleet.users.find(u => u.id === id);
   if (!user) return;
@@ -3327,6 +2614,15 @@ function openUserModal(userId = null) {
           <div id="u-routes"></div>
           <span class="hint">${esc(t('users.orderHint'))}</span>
         </div>
+        ${editing ? `<div class="field">
+          <label>${esc(t('users.encryptionKey'))}</label>
+          <span class="secret-field__control">
+            <input type="text" id="u-key" class="input" readonly value="${escAttr(editing.encryption_password || '')}">
+            <button type="button" class="icon-btn secret-gen" title="${escAttr(t('users.rotateKey'))}"
+              onclick="fleetRotateUserKey('${escAttr(editing.id)}')">🎲</button>
+          </span>
+          <span class="hint">${esc(t('users.encryptionKeyHint'))}</span>
+        </div>` : ''}
         ${editing && networkSubscriptionsEnabled() ? `<div class="sub-section">
           <div class="sub-section__title"><span class="material-symbols-rounded">qr_code_2</span>${esc(t('users.subscription'))}</div>
           <div class="qr-card"><div class="qr-box" id="user-edit-qr"></div>

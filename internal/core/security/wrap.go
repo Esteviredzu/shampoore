@@ -5,13 +5,10 @@ import (
 	"github.com/Esteviredzu/shampoore/internal/transport"
 )
 
-func WrapPipe(inner transport.Pipe, password string, logger logging.ContextLogger) (transport.Pipe, error) {
-	return WrapPipeWithRole(inner, password, "", logger)
-}
-
-func WrapPipeWithRole(inner transport.Pipe, password, role string, logger logging.ContextLogger) (transport.Pipe, error) {
+func WrapPipeWithIdentity(inner transport.Pipe, password, role string, logger logging.ContextLogger, identity PipeIdentity) (transport.Pipe, error) {
 	if password == "" {
+		warnUnencrypted(logger, "pipe")
 		return inner, nil
 	}
-	return NewSecurePipeWithRole(inner, password, role, logger)
+	return NewSecurePipeWithIdentity(inner, password, role, logger, identity)
 }

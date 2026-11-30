@@ -50,6 +50,13 @@ func validSubToken(token string) bool {
 	return true
 }
 
+func (a *API) writePublicServerError(w http.ResponseWriter, err error) {
+	if a.logger != nil {
+		a.logger.Warn("panel: public API: ", err)
+	}
+	writeErr(w, http.StatusInternalServerError, fmt.Errorf("internal error"))
+}
+
 func (a *API) nodeSync(w http.ResponseWriter, r *http.Request) {
 	if a.store == nil {
 		writeErr(w, http.StatusServiceUnavailable, fmt.Errorf("multiuser storage is not configured"))
@@ -66,7 +73,7 @@ func (a *API) nodeSync(w http.ResponseWriter, r *http.Request) {
 		if errors.Is(err, panelstore.ErrNotFound) {
 			writeErr(w, http.StatusUnauthorized, fmt.Errorf("invalid node secret"))
 		} else {
-			writeErr(w, http.StatusInternalServerError, err)
+			a.writePublicServerError(w, err)
 		}
 		return
 	}
@@ -99,7 +106,7 @@ func (a *API) nodeSync(w http.ResponseWriter, r *http.Request) {
 		case errors.Is(err, panelstore.ErrInvalid), errors.Is(err, panelstore.ErrNotFound):
 			writeErr(w, http.StatusBadRequest, err)
 		default:
-			writeErr(w, http.StatusInternalServerError, err)
+			a.writePublicServerError(w, err)
 		}
 		return
 	}
@@ -111,7 +118,7 @@ func (a *API) nodeSync(w http.ResponseWriter, r *http.Request) {
 			if errors.Is(err, panelstore.ErrInvalid) {
 				writeErr(w, http.StatusBadRequest, err)
 			} else {
-				writeErr(w, http.StatusInternalServerError, err)
+				a.writePublicServerError(w, err)
 			}
 			return
 		}
@@ -120,24 +127,26 @@ func (a *API) nodeSync(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err := a.store.MarkUsersSeen(r.Context(), node.ID, req.ActiveUserIDs, now); err != nil {
-		writeErr(w, http.StatusInternalServerError, err)
+		a.writePublicServerError(w, err)
 		return
 	}
-	users, err := a.store.ActiveUsersForExit(r.Context(), node.ID, now)
+
+	users, err := a.store.ActiveUsers(r.Context(), now)
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err)
+		a.writePublicServerError(w, err)
 		return
 	}
 	exitID := strconv.FormatInt(node.ID, 10)
 	specs := make([]auth.UserSpec, 0, len(users))
 	for _, u := range users {
 		specs = append(specs, auth.UserSpec{
-			UserID:            u.ID,
-			Enabled:           true,
-			ExpiresAt:         u.ExpiresAt,
-			TrafficLimitBytes: u.TrafficLimitBytes,
-			MaxSpeedKBps:      u.MaxSpeedKBps,
-			AllowedExits:      []string{exitID},
+			UserID:             u.ID,
+			Enabled:            true,
+			ExpiresAt:          u.ExpiresAt,
+			TrafficLimitBytes:  u.TrafficLimitBytes,
+			MaxSpeedKBps:       u.MaxSpeedKBps,
+			AllowedExits:       []string{exitID},
+			EncryptionPassword: u.EncryptionPassword,
 		})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -154,7 +163,7 @@ func (a *API) subscription(w http.ResponseWriter, r *http.Request) {
 	}
 	settings, err := a.store.GetSettings(r.Context())
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err)
+		a.writePublicServerError(w, err)
 		return
 	}
 	if !settings.SubscriptionsEnabled || strings.TrimSpace(settings.PublicDomain) == "" {
@@ -171,7 +180,7 @@ func (a *API) subscription(w http.ResponseWriter, r *http.Request) {
 		if errors.Is(err, panelstore.ErrNotFound) {
 			writeErr(w, http.StatusNotFound, fmt.Errorf("subscription not found"))
 		} else {
-			writeErr(w, http.StatusInternalServerError, err)
+			a.writePublicServerError(w, err)
 		}
 		return
 	}
@@ -181,7 +190,7 @@ func (a *API) subscription(w http.ResponseWriter, r *http.Request) {
 	}
 	settingsList, err := a.subscriptionSettings(r, user)
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err)
+		a.writePublicServerError(w, err)
 		return
 	}
 	w.Header().Set("Profile-Title", "base64:"+base64.StdEncoding.EncodeToString([]byte(user.Name)))

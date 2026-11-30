@@ -19,7 +19,6 @@ import (
 	"github.com/Esteviredzu/shampoore/internal/multiplexing/tunnel"
 	"github.com/Esteviredzu/shampoore/internal/net/utlsdial"
 	"github.com/Esteviredzu/shampoore/internal/netdial"
-	"github.com/Esteviredzu/shampoore/internal/transport"
 )
 
 const (
@@ -150,7 +149,7 @@ func init() {
 		Fields: []app.Field{
 			{
 				Key:         "url",
-				Label:       "Public URL",
+				Label:       "Домен / URL",
 				Type:        app.FieldTypeText,
 				Required:    true,
 				Placeholder: "https://media.example.com",
@@ -167,6 +166,8 @@ func init() {
 				Label:       "Real Jellyfin URL",
 				Type:        app.FieldTypeText,
 				Required:    false,
+				Advanced:    true,
+				ServerOnly:  true,
 				Placeholder: defaultUpstreamURL,
 				Hint:        "Direct mode only: proxy requests without a valid token here (empty = built-in stub)",
 			},
@@ -175,6 +176,8 @@ func init() {
 				Label:       "Listen Address",
 				Type:        app.FieldTypeText,
 				Required:    false,
+				Advanced:    true,
+				ServerOnly:  true,
 				Placeholder: defaultListen,
 				Hint:        "Direct mode only: plain HTTP listener behind Caddy; pair mode uses the relay broker",
 			},
@@ -193,6 +196,7 @@ func init() {
 				Label:    "User ID",
 				Type:     app.FieldTypeText,
 				Required: false,
+				Internal: true,
 				Hint:     "Multiuser mode: personal tunnel identity",
 			},
 			{
@@ -200,6 +204,7 @@ func init() {
 				Label:    "Multiuser server",
 				Type:     app.FieldTypeBool,
 				Required: false,
+				Internal: true,
 				Hint:     "Server only: authorize every request through the user registry",
 			},
 		},
@@ -207,6 +212,8 @@ func init() {
 			"mux_flush_ms":        20,
 			"mux_flush_threshold": 12000,
 		},
+		DomainField:   "url",
+		DefaultScheme: "https",
 		Caps: app.Capabilities{
 			Relay:     relayProvider{},
 			Multiuser: app.MultiuserConfig{},
@@ -215,6 +222,7 @@ func init() {
 					Key:       "jellyfin_secret",
 					Label:     "Jellyfin Session Secret",
 					Generator: capability.SecretGenerator{Kind: "hex", Bytes: 32},
+					Aliases:   []string{"secret"},
 					Editable:  true,
 				}}
 			}),
@@ -361,14 +369,12 @@ func build(
 	if err != nil {
 		return nil, err
 	}
-	var tr transport.Transport = client
+	secured, err := security.WrapClientTransport(client, s.EncryptionPassword, cfg.UserID, logger)
+	if err != nil {
+		return nil, fmt.Errorf("jellyfin: wrap encryption: %w", err)
+	}
+	tr := &notifyTransport{Transport: secured, notify: client.NotifyNetworkChanged}
 	if strings.TrimSpace(s.EncryptionPassword) != "" {
-		secured, err := security.WrapTransport(client, s.EncryptionPassword, security.RoleClient, logger)
-		if err != nil {
-			return nil, fmt.Errorf("jellyfin: wrap encryption: %w", err)
-		}
-
-		tr = &notifyTransport{Transport: secured, notify: client.NotifyNetworkChanged}
 		logger.Info("jellyfin: XChaCha20-Poly1305 encryption enabled")
 	}
 	logger.Info("jellyfin: client ready (url=", cfg.URL, " user=", cfg.UserID,

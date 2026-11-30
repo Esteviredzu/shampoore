@@ -31,9 +31,9 @@ var _ logging.ContextLogger = noopLogger{}
 
 func mustSecurePipe(t *testing.T, inner *testPipe, password, role string) *SecurePipe {
 	t.Helper()
-	p, err := NewSecurePipeWithRole(inner, password, role, noopLogger{})
+	p, err := NewSecurePipeWithIdentity(inner, password, role, noopLogger{}, PipeIdentity{})
 	if err != nil {
-		t.Fatalf("NewSecurePipeWithRole(%s): %v", role, err)
+		t.Fatalf("NewSecurePipeWithIdentity(%s): %v", role, err)
 	}
 	return p
 }
@@ -184,13 +184,13 @@ func TestSecurePipeLegacyRoleAutoDetection(t *testing.T) {
 	ctx := context.Background()
 	aInner := newTestPipe()
 	bInner := newTestPipe()
-	a, err := NewSecurePipe(aInner, "secret", noopLogger{})
+	a, err := NewSecurePipeWithIdentity(aInner, "secret", "", noopLogger{}, PipeIdentity{})
 	if err != nil {
-		t.Fatalf("NewSecurePipe(a): %v", err)
+		t.Fatalf("NewSecurePipeWithIdentity(a): %v", err)
 	}
-	b, err := NewSecurePipe(bInner, "secret", noopLogger{})
+	b, err := NewSecurePipeWithIdentity(bInner, "secret", "", noopLogger{}, PipeIdentity{})
 	if err != nil {
-		t.Fatalf("NewSecurePipe(b): %v", err)
+		t.Fatalf("NewSecurePipeWithIdentity(b): %v", err)
 	}
 
 	if err := a.SendMessage(ctx, []byte("legacy"), ""); err != nil {

@@ -307,9 +307,6 @@ func geoTestRelay(t *testing.T, store *panelstore.Store, name, host string) pane
 	t.Helper()
 	node, err := store.CreateNode(context.Background(), panelstore.Node{
 		Name: name, SSHHost: host, IsRelay: true,
-		Transports: []panelstore.Transport{
-			{Type: panelstore.TransportRawWS, Domain: "ws.example.com", Enabled: true},
-		},
 	})
 	if err != nil {
 		t.Fatal(err)

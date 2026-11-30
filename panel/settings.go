@@ -4,11 +4,12 @@ import (
 	"context"
 	"net"
 	"net/http"
+	"strconv"
 	"strings"
 
-	"github.com/Esteviredzu/shampoore/internal/app"
 	"github.com/Esteviredzu/shampoore/internal/panelstore"
 	"github.com/Esteviredzu/shampoore/internal/provisioner"
+	"github.com/Esteviredzu/shampoore/internal/routeplan"
 )
 
 type settingsView struct {
@@ -198,24 +199,27 @@ func (a *API) localCaddySites(ctx context.Context) ([]CaddySite, error) {
 	if err != nil {
 		return nil, err
 	}
+	routes, err := a.store.ListRoutes(ctx)
+	if err != nil {
+		return nil, err
+	}
 	localIPs := a.localHosts
 	for _, node := range nodes {
 		if !node.IsRelay || !provisioner.IsLocalHost(node.SSHHost, localIPs) {
 			continue
 		}
-		for _, tr := range node.Transports {
-			if !tr.Enabled || strings.TrimSpace(tr.Domain) == "" {
+		instances, err := routeplan.RelayInstances(node, routes, nodes, true)
+		if err != nil {
+			a.logger.Warn("panel: relay instances for caddy: ", err)
+			continue
+		}
+		for _, instance := range instances {
+			port := instance.SignalHostPort()
+			if port <= 0 {
 				continue
 			}
-			descriptor, ok := app.DescriptorFor(tr.Type)
-			if !ok {
-				continue
-			}
-			upstream := loopbackUpstream(descriptor.RelayUpstreamAddr())
-			if upstream == "" {
-				continue
-			}
-			sites = append(sites, CaddySite{Domain: app.HostOnly(tr.Domain), Upstream: upstream})
+			upstream := net.JoinHostPort("127.0.0.1", strconv.Itoa(port))
+			sites = append(sites, CaddySite{Domain: instance.Domain, Upstream: upstream})
 		}
 	}
 	return sites, nil

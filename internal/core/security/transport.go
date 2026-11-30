@@ -64,10 +64,18 @@ func (t *secureTransport) WalkLayers() []transport.Layer {
 }
 
 func WrapTransport(inner transport.Transport, password, role string, logger logging.ContextLogger) (transport.Transport, error) {
+	return WrapTransportWithIdentity(inner, password, role, logger, PipeIdentity{})
+}
+
+func WrapTransportWithIdentity(inner transport.Transport, password, role string, logger logging.ContextLogger, identity PipeIdentity) (transport.Transport, error) {
 	if inner == nil {
 		return nil, errors.New("secure-pipe: inner transport is nil")
 	}
-	pipe, err := NewSecurePipeWithRole(&transportPipe{t: inner}, password, role, logger)
+	if password == "" {
+		warnUnencrypted(logger, "transport")
+		return inner, nil
+	}
+	pipe, err := NewSecurePipeWithIdentity(&transportPipe{t: inner}, password, role, logger, identity)
 	if err != nil {
 		return nil, err
 	}
@@ -80,7 +88,11 @@ func IsAuthenticated(tr transport.Transport) bool {
 }
 
 func EnsureSecureTransport(inner transport.Transport, password, role string, logger logging.ContextLogger) (transport.Transport, error) {
-	if inner == nil || password == "" || IsAuthenticated(inner) {
+	if inner == nil || IsAuthenticated(inner) {
+		return inner, nil
+	}
+	if password == "" {
+		warnUnencrypted(logger, "transport")
 		return inner, nil
 	}
 	return WrapTransport(inner, password, role, logger)

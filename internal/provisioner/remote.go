@@ -5,17 +5,22 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
 	"net"
+	"os"
 	"path"
 	"strconv"
 	"strings"
 	"time"
 
 	"golang.org/x/crypto/ssh"
+	"golang.org/x/crypto/ssh/knownhosts"
 
+	"github.com/Esteviredzu/shampoore/internal/capability"
 	"github.com/Esteviredzu/shampoore/internal/panelstore"
 )
 
@@ -33,6 +38,28 @@ type Remote interface {
 
 type sshRemote struct {
 	client *ssh.Client
+}
+
+func KnownHostsCallback(paths []string) (ssh.HostKeyCallback, error) {
+	files := make([]string, 0, len(paths))
+	for _, path := range paths {
+		path = strings.TrimSpace(path)
+		if path == "" {
+			continue
+		}
+		if _, err := os.Stat(path); err != nil {
+			return nil, fmt.Errorf("provisioner: known_hosts %s: %w", path, err)
+		}
+		files = append(files, path)
+	}
+	if len(files) == 0 {
+		return nil, errors.New("provisioner: no known_hosts files configured")
+	}
+	callback, err := knownhosts.New(files...)
+	if err != nil {
+		return nil, fmt.Errorf("provisioner: load known_hosts: %w", err)
+	}
+	return callback, nil
 }
 
 func dialSSH(ctx context.Context, node panelstore.Node, hostKey ssh.HostKeyCallback) (Remote, error) {
@@ -141,7 +168,7 @@ func (r *sshRemote) Upload(ctx context.Context, dir string, files []File, sudo b
 	if sudo {
 		prefix = "sudo -n "
 	}
-	cmd := prefix + "mkdir -p " + shellQuote(dir) + " && " + prefix + "tar -xzf - -C " + shellQuote(dir)
+	cmd := prefix + "mkdir -p " + capability.ShellQuote(dir) + " && " + prefix + "tar -xzf - -C " + capability.ShellQuote(dir)
 	err = session.Run(cmd)
 	close(done)
 	if ctx.Err() != nil {
@@ -200,9 +227,52 @@ func validateArchiveName(name string) error {
 	return nil
 }
 
-func shellQuote(s string) string {
-	if s == "" {
-		return "''"
+func verifyUploadedBinaries(ctx context.Context, remote Remote, files []File, sudo string) (string, error) {
+	expected := make(map[string]string)
+	var paths []string
+	for _, file := range files {
+		if !strings.HasPrefix(file.Name, "bin/") || len(file.Data) == 0 {
+			continue
+		}
+		path := path.Join("/opt/shampoore", file.Name)
+		expected[path] = fileSHA256(file.Data)
+		paths = append(paths, capability.ShellQuote(path))
 	}
-	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+	if len(paths) == 0 {
+		return "", nil
+	}
+	cmd := sudo + "sha256sum " + strings.Join(paths, " ")
+	out, err := remote.Run(ctx, cmd)
+	if err != nil {
+		return out, fmt.Errorf("verify uploaded binaries: %w", err)
+	}
+	for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 2 {
+			continue
+		}
+		got := strings.ToLower(fields[0])
+		file := fields[len(fields)-1]
+		want, ok := expected[file]
+		if !ok {
+			continue
+		}
+		if got != want {
+			return out, fmt.Errorf("binary %s sha256 %s, want %s", file, got, want)
+		}
+		delete(expected, file)
+	}
+	if len(expected) > 0 {
+		missing := make([]string, 0, len(expected))
+		for file := range expected {
+			missing = append(missing, file)
+		}
+		return out, fmt.Errorf("node did not report sha256 for %s", strings.Join(missing, ", "))
+	}
+	return out, nil
+}
+
+func fileSHA256(data []byte) string {
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])
 }

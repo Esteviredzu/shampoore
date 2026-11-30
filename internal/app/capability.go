@@ -32,6 +32,8 @@ type RelayProvider interface {
 	RelayUpstream() string
 	RelaySecrets() []string
 	RelayAsset(capability.RelayContext) (capability.RelayAsset, error)
+	RelayPortSpan() int
+	RelaySignalPortIndex() int
 	SupportsDecoy() bool
 }
 
@@ -150,7 +152,9 @@ func (l legacyRelayProvider) RelaySecrets() []string {
 func (l legacyRelayProvider) RelayAsset(capability.RelayContext) (capability.RelayAsset, error) {
 	return capability.RelayAsset{}, fmt.Errorf("app: transport %q has no relay asset; implement app.RelayProvider", l.kind)
 }
-func (l legacyRelayProvider) SupportsDecoy() bool { return false }
+func (l legacyRelayProvider) RelayPortSpan() int        { return 1 }
+func (l legacyRelayProvider) RelaySignalPortIndex() int { return 0 }
+func (l legacyRelayProvider) SupportsDecoy() bool       { return false }
 
 func (d Descriptor) adaptLegacyCapabilities() Descriptor {
 	if d.Caps.Client == nil && d.BuildSubscriptionConfig != nil {
@@ -224,11 +228,39 @@ func (d Descriptor) EncodeLink(raw json.RawMessage, q url.Values) error {
 	return fmt.Errorf("app: transport %q does not support URL encoding", d.Kind)
 }
 
+func (d Descriptor) FinalizeRouteTransport(ctx RouteContext, raw json.RawMessage) (json.RawMessage, error) {
+	if d.FinalizeRoute == nil || len(raw) == 0 {
+		return raw, nil
+	}
+	return d.FinalizeRoute(ctx, raw)
+}
+
 func (d Descriptor) RelayUpstreamAddr() string {
 	if d.Caps.Relay != nil {
 		return d.Caps.Relay.RelayUpstream()
 	}
 	return d.RelayUpstream
+}
+
+func (d Descriptor) RelayPortSpan() int {
+	if d.Caps.Relay == nil {
+		return 1
+	}
+	if span := d.Caps.Relay.RelayPortSpan(); span > 0 {
+		return span
+	}
+	return 1
+}
+
+func (d Descriptor) RelaySignalPortIndex() int {
+	if d.Caps.Relay == nil {
+		return 0
+	}
+	idx := d.Caps.Relay.RelaySignalPortIndex()
+	if idx < 0 {
+		return 0
+	}
+	return idx
 }
 
 func (d Descriptor) SupportsDecoy() bool {

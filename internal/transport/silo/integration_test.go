@@ -32,11 +32,11 @@ func roundTripSilo(t *testing.T, password string) {
 	var client transport.Pipe = clientPipe
 	var server transport.Pipe = serverPipe
 	if password != "" {
-		client, err = wrapEncryption(clientPipe, password, "client", testLogger{})
+		client, err = wrapEncryptionForUser(clientPipe, password, "client", "", testLogger{})
 		if err != nil {
 			t.Fatalf("client encryption: %v", err)
 		}
-		server, err = wrapEncryption(serverPipe, password, "server", testLogger{})
+		server, err = wrapEncryptionForUser(serverPipe, password, "server", "", testLogger{})
 		if err != nil {
 			t.Fatalf("server encryption: %v", err)
 		}

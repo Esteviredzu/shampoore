@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"flag"
+	"fmt"
 	"os"
 	"os/signal"
 	"strconv"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/Esteviredzu/shampoore/internal/logging"
 	"github.com/Esteviredzu/shampoore/internal/nodeagent"
+	"github.com/Esteviredzu/shampoore/internal/version"
 )
 
 func main() {
@@ -21,7 +23,13 @@ func main() {
 	configsDir := flag.String("configs-dir", envDefault("CONFIGS_DIR", "/opt/shampoore/configs"), "server configs directory")
 	stateFile := flag.String("state", envDefault("STATE_FILE", "/opt/shampoore/agent-state.json"), "agent state file")
 	interval := flag.Duration("interval", envDuration("INTERVAL", 2*time.Second), "sync interval (also the host metrics heartbeat)")
+	showVersion := flag.Bool("version", false, "print version and exit")
 	flag.Parse()
+
+	if *showVersion {
+		fmt.Println("shampoore-node-agent", version.Full())
+		return
+	}
 
 	logger := logging.New("node-agent", true)
 	nodeID, err := strconv.ParseInt(*nodeIDRaw, 10, 64)

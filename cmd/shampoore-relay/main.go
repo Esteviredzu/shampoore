@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"flag"
+	"fmt"
 	"os"
 	"os/signal"
 	"strconv"
@@ -11,6 +12,7 @@ import (
 	"github.com/Esteviredzu/shampoore/internal/logging"
 	"github.com/Esteviredzu/shampoore/internal/relay"
 	"github.com/Esteviredzu/shampoore/internal/transport/jellyfin"
+	"github.com/Esteviredzu/shampoore/internal/version"
 )
 
 func main() {
@@ -21,7 +23,13 @@ func main() {
 	jellyfinSecret := flag.String("jellyfin-secret", os.Getenv("SHAMPOORE_RELAY_JELLYFIN_SECRET"), "shared Jellyfin session secret (HMAC for X-Emby-Token)")
 	jellyfinUpstream := flag.String("jellyfin-upstream", envDefault("SHAMPOORE_RELAY_JELLYFIN_UPSTREAM", "http://jellyfin:8096"), "real Jellyfin upstream used for requests without a valid session token")
 	maxSize := flag.Int64("max-message-size", envInt64("SHAMPOORE_RELAY_MAX_MESSAGE", relay.DefaultMaxMessageSize), "maximum websocket message size")
+	showVersion := flag.Bool("version", false, "print version and exit")
 	flag.Parse()
+
+	if *showVersion {
+		fmt.Println("shampoore-relay", version.Full())
+		return
+	}
 
 	logger := logging.New("relay", true)
 	srv := relay.New(*password)

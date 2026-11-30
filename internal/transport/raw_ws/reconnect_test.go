@@ -52,6 +52,10 @@ func TestStalledSessionReconnectsQuickly(t *testing.T) {
 	if elapsed := time.Since(start); elapsed > 3*time.Second {
 		t.Fatalf("stalled session detection took too long: %s", elapsed)
 	}
+	deadline := time.Now().Add(2 * time.Second)
+	for accepted.Load() < 2 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
 	if got := accepted.Load(); got < 2 {
 		t.Fatalf("transport did not reconnect, accepted connections: %d", got)
 	}

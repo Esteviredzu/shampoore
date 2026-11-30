@@ -54,6 +54,7 @@ type Config struct {
 
 const (
 	defaultPingInterval = 5 * time.Second
+	helloRetryInterval  = 500 * time.Millisecond
 
 	defaultPingTimeout = 45 * time.Second
 	maxOpenRetries     = 2
@@ -130,6 +131,7 @@ type TunnelMultiplexer struct {
 	helloEpoch   uint32
 	helloErr     error
 	helloSettled bool
+	helloAcked   atomic.Bool
 
 	incoming chan multiplexing.Stream
 
@@ -531,10 +533,20 @@ func (m *TunnelMultiplexer) heartbeatLoop(ctx context.Context) {
 
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
+	helloTicker := time.NewTicker(helloRetryInterval)
+	defer helloTicker.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
+		case <-helloTicker.C:
+
+			if m.hasClientIdentity() && !m.helloAcked.Load() {
+				helloCtx, helloCancel := context.WithTimeout(ctx, helloRetryInterval*4)
+				m.sendHello(helloCtx)
+				helloCancel()
+			}
+			continue
 		case <-ticker.C:
 		}
 		m.sendPing(ctx)
@@ -866,13 +878,6 @@ func (m *TunnelMultiplexer) AcceptStream(
 		}
 		return nil, io.EOF
 	}
-}
-
-func (m *TunnelMultiplexer) writeData(id StreamID, data []byte) error {
-	m.mu.Lock()
-	ctx := m.ctx
-	m.mu.Unlock()
-	return m.writeDataCtx(ctx, id, data)
 }
 
 func (m *TunnelMultiplexer) writeDataCtx(ctx context.Context, id StreamID, data []byte) error {
@@ -1370,6 +1375,9 @@ func (m *TunnelMultiplexer) retireEpochLocked(epoch uint32) {
 }
 
 func (m *TunnelMultiplexer) handleFrame(f *TunnelFrame) {
+	if f != nil {
+		m.helloAcked.Store(true)
+	}
 	switch f.Type {
 	case FrameHello:
 		m.handleHello(f)
@@ -1569,6 +1577,8 @@ func (m *TunnelMultiplexer) handleHello(f *TunnelFrame) {
 	m.mu.Unlock()
 
 	m.logger.Info("tunnel: authorized user ", userID)
+
+	m.sendControl(m.ctx, &TunnelFrame{Type: FrameHello, Hello: &hello})
 }
 
 func (m *TunnelMultiplexer) storeHelloIdentity(hello Hello) bool {

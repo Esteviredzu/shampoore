@@ -4,12 +4,15 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/Esteviredzu/shampoore/internal/auth"
 	"github.com/Esteviredzu/shampoore/internal/names"
 )
 
 type Config struct {
 	ConferenceID   string `json:"conference_id,omitempty"`
 	ConferenceLink string `json:"conference_link,omitempty"`
+
+	Namespace string `json:"namespace,omitempty"`
 
 	AppVersion string `json:"app_version,omitempty"`
 	SDKVersion string `json:"sdk_version,omitempty"`
@@ -21,6 +24,9 @@ type Config struct {
 	UTLSProfile string `json:"utls_profile,omitempty"`
 
 	LocalSignalingURL string `json:"local_signaling_url,omitempty"`
+
+	Multiuser bool            `json:"multiuser,omitempty"`
+	Users     []auth.UserSpec `json:"users,omitempty"`
 
 	displayName string
 }

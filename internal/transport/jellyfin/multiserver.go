@@ -38,13 +38,23 @@ func (s *Server) handleSession(ctx context.Context, sess *httpstream.Session) er
 		" user=", info.UserID, " sid=", shortSession(info.SessionID), ")")
 
 	var tr transport.Transport = jellyfinTransport{Transport: sess}
-	if s.password != "" {
-		secured, err := security.WrapTransport(tr, s.password, security.RoleServer, s.logger)
-		if err != nil {
-			return fmt.Errorf("jellyfin: wrap session: %w", err)
-		}
-		tr = secured
+	registry := s.effectiveRegistry()
+	var resolver func(string) (string, error)
+	requireHandshake := false
+	if registry != nil {
+		resolver = auth.NewRegistryPasswordResolver(registry, s.password)
+		requireHandshake = true
 	}
+	secured, err := security.WrapServerTransport(tr, security.ServerWrapOptions{
+		Password:         s.password,
+		UserID:           info.UserID,
+		ResolvePassword:  resolver,
+		RequireHandshake: requireHandshake,
+	}, s.logger)
+	if err != nil {
+		return fmt.Errorf("jellyfin: wrap session: %w", err)
+	}
+	tr = secured
 
 	if sink := s.transportSink(); sink != nil {
 		release, done := sink(info.UserID, tr)

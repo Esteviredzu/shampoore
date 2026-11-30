@@ -476,6 +476,10 @@ func (p *Pipe) SessionID() string { return p.cfg.TunnelID }
 
 func (p *Pipe) MaxMessageSize() int { return p.cfg.MaxFileSizeKB * 1024 }
 
+func (p *Pipe) maxObjectReadBytes() int64 {
+	return int64(2*p.cfg.MaxFileSizeKB*1024 + 64)
+}
+
 func (p *Pipe) WalkLayers() []transport.Layer {
 	return []transport.Layer{{Kind: "pipe", Type: "silo", Snapshot: p.ctr.Snapshot()}}
 }
@@ -1021,17 +1025,31 @@ func (p *Pipe) retryPendingDeletes(ctx context.Context) {
 func (p *Pipe) processFile(ctx context.Context, obj listedObject) bool {
 	key := obj.key
 
+	limit := p.maxObjectReadBytes()
+	if obj.size > limit {
+		if p.deferOrDrop(obj, "object too large") {
+			return p.removeObject(ctx, key)
+		}
+		return false
+	}
+
 	readCtx, cancelRead := context.WithTimeout(ctx, s3RequestTimeout)
 	objReader, err := p.store.GetObject(readCtx, p.cfg.Bucket, key, minio.GetObjectOptions{})
 	if err != nil {
 		cancelRead()
 		return isMissingObject(err)
 	}
-	data, err := io.ReadAll(objReader)
+	data, err := io.ReadAll(io.LimitReader(objReader, limit+1))
 	_ = objReader.Close()
 	cancelRead()
 	if err != nil {
 		return isMissingObject(err)
+	}
+	if int64(len(data)) > limit {
+		if p.deferOrDrop(obj, "object too large") {
+			return p.removeObject(ctx, key)
+		}
+		return false
 	}
 
 	if obj.size > 0 && int64(len(data)) != obj.size {

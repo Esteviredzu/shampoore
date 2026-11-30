@@ -4,6 +4,7 @@ import (
 	"archive/zip"
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -16,6 +17,7 @@ import (
 
 	"github.com/Esteviredzu/shampoore/internal/app"
 	"github.com/Esteviredzu/shampoore/internal/panelstore"
+	"github.com/Esteviredzu/shampoore/internal/routeplan"
 )
 
 const (
@@ -28,20 +30,71 @@ const (
 	decoyExtractPrefix = "decoy/"
 )
 
-func decoyRepoURL(node panelstore.Node) string {
-	for _, tr := range node.Transports {
-		if !tr.Enabled {
-			continue
-		}
-		descriptor, ok := app.DescriptorFor(tr.Type)
+func decoyRepoURL(raw json.RawMessage) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	var obj map[string]any
+	if err := json.Unmarshal(raw, &obj); err != nil {
+		return ""
+	}
+	value, _ := obj["decoy_repo_url"].(string)
+	return strings.TrimSpace(value)
+}
+
+func (p *Provisioner) decoyFiles(ctx context.Context, node panelstore.Node, routes []panelstore.Route, nodes []panelstore.Node) ([]File, error) {
+	if !node.IsRelay {
+		return nil, nil
+	}
+	instances, err := routeplan.RelayInstances(node, routes, nodes, false)
+	if err != nil {
+		return nil, err
+	}
+	routesByID := make(map[int64]panelstore.Route, len(routes))
+	for _, route := range routes {
+		routesByID[route.ID] = route
+	}
+	files := make([]File, 0, len(instances))
+	for _, instance := range instances {
+		descriptor, ok := app.DescriptorFor(instance.Kind)
 		if !ok || !descriptor.SupportsDecoy() {
 			continue
 		}
-		if raw := strings.TrimSpace(tr.DecoyRepoURL); raw != "" {
-			return raw
+		repoURL := decoyRepoURL(instanceTransport(instance, routesByID))
+		prefix := decoyExtractPrefix + instance.ServiceName + "/"
+		if repoURL == "" {
+			files = append(files, File{Name: prefix + ".keep", Mode: 0o644})
+			continue
+		}
+		data, err := downloadDecoySite(ctx, p.opts.HTTPClient, repoURL)
+		if err != nil {
+			return nil, err
+		}
+		extracted, err := extractDecoySite(data)
+		if err != nil {
+			return nil, err
+		}
+		for _, file := range extracted {
+			file.Name = prefix + strings.TrimPrefix(file.Name, decoyExtractPrefix)
+			files = append(files, file)
 		}
 	}
-	return ""
+	return files, nil
+}
+
+func instanceTransport(instance routeplan.RelayInstance, routesByID map[int64]panelstore.Route) json.RawMessage {
+	route, ok := routesByID[instance.RouteID]
+	if !ok {
+		return nil
+	}
+	if len(route.SubRouteIDs) == 0 && len(route.Transports) == 0 {
+		return route.Transport
+	}
+	subflows := routeplan.Subflows(route, routesByID)
+	if instance.SubflowIndex >= 0 && instance.SubflowIndex < len(subflows) {
+		return subflows[instance.SubflowIndex].Transport
+	}
+	return nil
 }
 
 func decoyArchiveURLs(repoURL string) ([]string, error) {
@@ -172,24 +225,5 @@ func extractDecoySite(data []byte) ([]File, error) {
 		return nil, errors.New("provisioner: decoy archive has no index.html in its root folder")
 	}
 	sort.Slice(files, func(i, j int) bool { return files[i].Name < files[j].Name })
-	return files, nil
-}
-
-func (p *Provisioner) decoyFiles(ctx context.Context, node panelstore.Node) ([]File, error) {
-	if !node.IsRelay {
-		return nil, nil
-	}
-	repoURL := decoyRepoURL(node)
-	if repoURL == "" {
-		return []File{{Name: decoyPlaceholder, Mode: 0o644}}, nil
-	}
-	data, err := downloadDecoySite(ctx, p.opts.HTTPClient, repoURL)
-	if err != nil {
-		return nil, err
-	}
-	files, err := extractDecoySite(data)
-	if err != nil {
-		return nil, err
-	}
 	return files, nil
 }

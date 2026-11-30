@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -30,6 +31,21 @@ func secretsFor(name string) map[string]string {
 		"s3_bucket":           "bucket-" + name,
 		"jellyfin_secret":     "jellyfin-" + name,
 		"tunnel_id":           "shampoore",
+	}
+}
+
+func testTransport(kind, domain string) []byte {
+	switch kind {
+	case TransportRawWS:
+		return []byte(`{"server_url":"wss://` + domain + `","password":"ws-test","raw_ws_password":"ws-test"}`)
+	case TransportSilo:
+		return []byte(`{"endpoint":"` + domain + `","access_key":"minio-test","secret_key":"minio-pass-test","bucket":"bucket-test","s3_bucket":"bucket-test"}`)
+	case TransportLiveKit:
+		return []byte(`{"signal_url":"wss://` + domain + `","api_key":"key-test","api_secret":"secret-test","livekit_api_key":"key-test","livekit_api_secret":"secret-test"}`)
+	case "jellyfin":
+		return []byte(`{"url":"https://` + domain + `","secret":"jellyfin-test","jellyfin_secret":"jellyfin-test"}`)
+	default:
+		return nil
 	}
 }
 
@@ -81,18 +97,19 @@ func TestRenderRelay(t *testing.T) {
 		IsRelay:          true,
 		NodeSecret:       "node-secret",
 		GeneratedSecrets: secretsFor("relay"),
-		Transports: []panelstore.Transport{
-			{Type: panelstore.TransportRawWS, Domain: "ws.example.com", Enabled: true},
-			{Type: panelstore.TransportSilo, Domain: "s3.example.com", Enabled: true},
-			{Type: panelstore.TransportLiveKit, Domain: "lk.example.com", Enabled: true},
-		},
 	}
-	files, err := RenderRelay(node, RenderOptions{})
+	exit := panelstore.Node{ID: 2, Name: "exit", IsExit: true, NodeSecret: "exit-secret"}
+	routes := []panelstore.Route{
+		{ID: 10, Name: "raw", RelayNodeID: node.ID, ExitNodeID: exit.ID, TransportType: TransportRawWS, Transport: testTransport(TransportRawWS, "ws.example.com"), Enabled: true},
+		{ID: 11, Name: "silo", RelayNodeID: node.ID, ExitNodeID: exit.ID, TransportType: TransportSilo, Transport: testTransport(TransportSilo, "s3.example.com"), Enabled: true},
+		{ID: 12, Name: "livekit", RelayNodeID: node.ID, ExitNodeID: exit.ID, TransportType: TransportLiveKit, Transport: testTransport(TransportLiveKit, "lk.example.com"), Enabled: true},
+	}
+	files, err := RenderRelay(node, RenderOptions{Routes: routes, Nodes: []panelstore.Node{node, exit}})
 	if err != nil {
 		t.Fatal(err)
 	}
 	m := fileMap(files)
-	for _, name := range []string{"docker-compose.yml", "Caddyfile", "livekit.yaml"} {
+	for _, name := range []string{"docker-compose.yml", "Caddyfile", "livekit-relay-route-12.yaml"} {
 		if _, ok := m[name]; !ok {
 			t.Fatalf("missing %s in %v", name, m)
 		}
@@ -103,7 +120,7 @@ func TestRenderRelay(t *testing.T) {
 			t.Fatalf("Caddyfile missing %s:\n%s", domain, caddy)
 		}
 	}
-	for _, proxy := range []string{"reverse_proxy relay:8787", "reverse_proxy silo:9000", "reverse_proxy livekit:7880"} {
+	for _, proxy := range []string{"reverse_proxy relay-route-10:8787", "reverse_proxy relay-route-11:9000", "reverse_proxy relay-route-12:7880"} {
 		if !strings.Contains(caddy, proxy) {
 			t.Fatalf("Caddyfile missing %q:\n%s", proxy, caddy)
 		}
@@ -114,21 +131,21 @@ func TestRenderRelay(t *testing.T) {
 		t.Fatalf("compose yaml: %v", err)
 	}
 	services, _ := compose["services"].(map[string]any)
-	for _, name := range []string{"caddy", "relay", "livekit", "silo"} {
+	for _, name := range []string{"caddy", "relay-route-10", "relay-route-11", "relay-route-12"} {
 		if services[name] == nil {
 			t.Fatalf("compose missing service %q", name)
 		}
 	}
-	for _, name := range []string{"minio", "minio-init"} {
+	for _, name := range []string{"minio", "minio-init", "relay", "silo", "livekit"} {
 		if services[name] != nil {
 			t.Fatalf("compose still contains legacy service %q", name)
 		}
 	}
-	relayService, _ := services["relay"].(map[string]any)
+	relayService, _ := services["relay-route-10"].(map[string]any)
 	if relayService["image"] != "debian:bookworm-slim" {
 		t.Fatalf("relay image = %v, want debian:bookworm-slim", relayService["image"])
 	}
-	siloService, _ := services["silo"].(map[string]any)
+	siloService, _ := services["relay-route-11"].(map[string]any)
 	if siloService["image"] != "docker.io/pgsty/silo:RELEASE.2026-10-26T00-00-00Z" {
 		t.Fatalf("silo image = %v", siloService["image"])
 	}
@@ -136,23 +153,22 @@ func TestRenderRelay(t *testing.T) {
 	if siloEnv["MINIO_SERVER_URL"] != "https://s3.example.com" {
 		t.Fatalf("MINIO_SERVER_URL = %v", siloEnv["MINIO_SERVER_URL"])
 	}
-	if !hasComposeVolume(siloService, "./silo-data:/data") {
+	if !hasComposeVolume(siloService, "./relay-route-11-data:/data") {
 		t.Fatalf("silo volumes = %v", siloService["volumes"])
 	}
 	if strings.Contains(string(m["docker-compose.yml"].Data), "{{") {
 		t.Fatal("unrendered template markers in compose")
 	}
-	if !strings.Contains(string(m["docker-compose.yml"].Data), "ws-relay") &&
-		!strings.Contains(string(m["docker-compose.yml"].Data), "shampoore-relay") {
+	if !strings.Contains(string(m["docker-compose.yml"].Data), "shampoore-relay") {
 		t.Fatal("relay service binary is missing from compose")
 	}
 
 	var livekit map[string]any
-	if err := yaml.Unmarshal(m["livekit.yaml"].Data, &livekit); err != nil {
+	if err := yaml.Unmarshal(m["livekit-relay-route-12.yaml"].Data, &livekit); err != nil {
 		t.Fatalf("livekit yaml: %v", err)
 	}
 	keys, _ := livekit["keys"].(map[string]any)
-	if keys["key-relay"] != "secret-relay" {
+	if keys["key-test"] != "secret-test" {
 		t.Fatalf("livekit keys = %+v", keys)
 	}
 }
@@ -173,11 +189,13 @@ func TestRenderRelayLiveKitOnly(t *testing.T) {
 		Name:             "relay-livekit",
 		IsRelay:          true,
 		GeneratedSecrets: secretsFor("livekit"),
-		Transports: []panelstore.Transport{
-			{Type: panelstore.TransportLiveKit, Domain: "lk.example.com", Enabled: true},
-		},
 	}
-	files, err := RenderRelay(node, RenderOptions{})
+	exit := panelstore.Node{ID: 20, Name: "exit", IsExit: true}
+	route := panelstore.Route{
+		ID: 22, Name: "livekit", RelayNodeID: node.ID, ExitNodeID: exit.ID,
+		TransportType: TransportLiveKit, Transport: testTransport(TransportLiveKit, "lk.example.com"), Enabled: true,
+	}
+	files, err := RenderRelay(node, RenderOptions{Routes: []panelstore.Route{route}, Nodes: []panelstore.Node{node, exit}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -190,26 +208,26 @@ func TestRenderRelayLiveKitOnly(t *testing.T) {
 	if len(services) != 2 {
 		t.Fatalf("services = %v, want only caddy and livekit", services)
 	}
-	for _, name := range []string{"caddy", "livekit"} {
+	for _, name := range []string{"caddy", "relay-route-22"} {
 		if services[name] == nil {
 			t.Fatalf("compose missing service %q", name)
 		}
 	}
-	for _, name := range []string{"relay", "silo", "minio", "minio-init"} {
+	for _, name := range []string{"relay", "silo", "minio", "minio-init", "livekit"} {
 		if services[name] != nil {
 			t.Fatalf("livekit-only compose contains unexpected service %q", name)
 		}
 	}
 	caddyService, _ := services["caddy"].(map[string]any)
 	deps, _ := caddyService["depends_on"].([]any)
-	if len(deps) != 1 || deps[0] != "livekit" {
-		t.Fatalf("caddy depends_on = %v, want [livekit]", deps)
+	if len(deps) != 1 || deps[0] != "relay-route-22" {
+		t.Fatalf("caddy depends_on = %v, want [relay-route-22]", deps)
 	}
 	caddy := string(m["Caddyfile"].Data)
-	if !strings.Contains(caddy, "reverse_proxy livekit:7880") {
+	if !strings.Contains(caddy, "reverse_proxy relay-route-22:7880") {
 		t.Fatalf("Caddyfile missing livekit upstream:\n%s", caddy)
 	}
-	if strings.Contains(caddy, "relay:8787") || strings.Contains(caddy, "silo:9000") {
+	if strings.Contains(caddy, "relay-route-10:8787") || strings.Contains(caddy, "relay-route-11:9000") {
 		t.Fatalf("Caddyfile contains disabled upstreams:\n%s", caddy)
 	}
 }
@@ -220,11 +238,13 @@ func TestRenderRelaySiloOnly(t *testing.T) {
 		Name:             "relay-silo",
 		IsRelay:          true,
 		GeneratedSecrets: secretsFor("silo"),
-		Transports: []panelstore.Transport{
-			{Type: panelstore.TransportSilo, Domain: "s3.example.com", Enabled: true},
-		},
 	}
-	files, err := RenderRelay(node, RenderOptions{})
+	exit := panelstore.Node{ID: 30, Name: "exit", IsExit: true}
+	route := panelstore.Route{
+		ID: 23, Name: "silo", RelayNodeID: node.ID, ExitNodeID: exit.ID,
+		TransportType: TransportSilo, Transport: testTransport(TransportSilo, "s3.example.com"), Enabled: true,
+	}
+	files, err := RenderRelay(node, RenderOptions{Routes: []panelstore.Route{route}, Nodes: []panelstore.Node{node, exit}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -237,25 +257,25 @@ func TestRenderRelaySiloOnly(t *testing.T) {
 	if len(services) != 2 {
 		t.Fatalf("services = %v, want only caddy and silo", services)
 	}
-	for _, name := range []string{"caddy", "silo"} {
+	for _, name := range []string{"caddy", "relay-route-23"} {
 		if services[name] == nil {
 			t.Fatalf("compose missing service %q", name)
 		}
 	}
-	for _, name := range []string{"relay", "livekit", "minio", "minio-init"} {
+	for _, name := range []string{"relay", "livekit", "minio", "minio-init", "silo"} {
 		if services[name] != nil {
 			t.Fatalf("silo-only compose contains unexpected service %q", name)
 		}
 	}
-	siloService, _ := services["silo"].(map[string]any)
+	siloService, _ := services["relay-route-23"].(map[string]any)
 	if siloService["image"] != "docker.io/pgsty/silo:RELEASE.2026-10-26T00-00-00Z" {
 		t.Fatalf("silo image = %v", siloService["image"])
 	}
 	caddy := string(m["Caddyfile"].Data)
-	if !strings.Contains(caddy, "reverse_proxy silo:9000") {
+	if !strings.Contains(caddy, "reverse_proxy relay-route-23:9000") {
 		t.Fatalf("Caddyfile missing silo upstream:\n%s", caddy)
 	}
-	if strings.Contains(caddy, "minio:9000") || strings.Contains(caddy, "relay:8787") {
+	if strings.Contains(caddy, "minio:9000") || strings.Contains(caddy, "relay-route-10:8787") {
 		t.Fatalf("Caddyfile contains unexpected upstreams:\n%s", caddy)
 	}
 }
@@ -268,19 +288,17 @@ func TestMergeRoleFilesForDirectNode(t *testing.T) {
 		IsExit:           true,
 		NodeSecret:       "direct-secret",
 		GeneratedSecrets: secretsFor("direct"),
-		Transports: []panelstore.Transport{
-			{Type: panelstore.TransportRawWS, Domain: "ws.example.com", Enabled: true},
-		},
 	}
 	route := panelstore.Route{
 		ID:            9,
 		Name:          "direct-route",
-		EntryNodeID:   node.ID,
+		RelayNodeID:   node.ID,
 		ExitNodeID:    node.ID,
-		TransportType: panelstore.TransportRawWS,
+		TransportType: TransportRawWS,
+		Transport:     testTransport(TransportRawWS, "ws.example.com"),
 		Enabled:       true,
 	}
-	relayFiles, err := RenderRelay(node, RenderOptions{})
+	relayFiles, err := RenderRelay(node, RenderOptions{Routes: []panelstore.Route{route}, Nodes: []panelstore.Node{node}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -299,7 +317,7 @@ func TestMergeRoleFilesForDirectNode(t *testing.T) {
 		t.Fatal(err)
 	}
 	services, _ := compose["services"].(map[string]any)
-	for _, name := range []string{"caddy", "relay", "shampoore-server", "node-agent"} {
+	for _, name := range []string{"caddy", "relay-route-9", "shampoore-server", "node-agent"} {
 		if services[name] == nil {
 			t.Fatalf("combined compose missing %q", name)
 		}
@@ -320,9 +338,6 @@ func TestRenderExit(t *testing.T) {
 		Name:             "relay",
 		IsRelay:          true,
 		GeneratedSecrets: secretsFor("relay"),
-		Transports: []panelstore.Transport{
-			{Type: panelstore.TransportRawWS, Domain: "ws.example.com", Enabled: true},
-		},
 	}
 	exit := panelstore.Node{
 		ID:               2,
@@ -335,9 +350,10 @@ func TestRenderExit(t *testing.T) {
 	routes := []panelstore.Route{{
 		ID:            7,
 		Name:          "route-7",
-		EntryNodeID:   relay.ID,
+		RelayNodeID:   relay.ID,
 		ExitNodeID:    exit.ID,
-		TransportType: panelstore.TransportRawWS,
+		TransportType: TransportRawWS,
+		Transport:     testTransport(TransportRawWS, "ws.example.com"),
 		Enabled:       true,
 	}}
 	files, err := RenderExit(exit, routes, []panelstore.Node{relay, exit, otherExit}, RenderOptions{PanelURL: "https://panel.example.com"})
@@ -346,7 +362,7 @@ func TestRenderExit(t *testing.T) {
 	}
 	m := fileMap(files)
 	compose := string(m["docker-compose.yml"].Data)
-	for _, want := range []string{"shampoore-server", "node-agent", "-c", "/opt/shampoore/configs/route-7.json", "./rules:/opt/shampoore/rules:ro", "--rules-dir=/opt/shampoore/rules"} {
+	for _, want := range []string{"shampoore-server", "node-agent", "--configs-dir=/var/lib/shampoore/configs", "/var/lib/shampoore/configs:/var/lib/shampoore/configs", "./rules:/opt/shampoore/rules:ro", "--rules-dir=/opt/shampoore/rules"} {
 		if !strings.Contains(compose, want) {
 			t.Fatalf("compose missing %q:\n%s", want, compose)
 		}
@@ -391,7 +407,7 @@ func TestRenderExit(t *testing.T) {
 		t.Fatalf("server_url = %v", tr["server_url"])
 	}
 	if users, ok := tr["users"].([]any); !ok || len(users) != 0 {
-		t.Fatalf("users = %#v, want empty array", tr["users"])
+		t.Fatalf("users = %#v, want no users when the panel has none", tr["users"])
 	}
 	if _, err := RenderExit(exit, routes, []panelstore.Node{relay, exit}, RenderOptions{}); err == nil {
 		t.Fatal("RenderExit accepted an empty panel URL")
@@ -404,9 +420,6 @@ func TestExitComposeDoesNotExposeSOCKS5(t *testing.T) {
 		Name:             "relay",
 		IsRelay:          true,
 		GeneratedSecrets: secretsFor("relay"),
-		Transports: []panelstore.Transport{
-			{Type: panelstore.TransportRawWS, Domain: "ws.example.com", Enabled: true},
-		},
 	}
 	exit := panelstore.Node{
 		ID:               2,
@@ -418,9 +431,10 @@ func TestExitComposeDoesNotExposeSOCKS5(t *testing.T) {
 	route := panelstore.Route{
 		ID:            7,
 		Name:          "route-7",
-		EntryNodeID:   relay.ID,
+		RelayNodeID:   relay.ID,
 		ExitNodeID:    exit.ID,
-		TransportType: panelstore.TransportRawWS,
+		TransportType: TransportRawWS,
+		Transport:     testTransport(TransportRawWS, "ws.example.com"),
 		Enabled:       true,
 	}
 
@@ -438,7 +452,7 @@ func TestExitComposeDoesNotExposeSOCKS5(t *testing.T) {
 		combined.IsExit = true
 		combined.NodeSecret = "combined-secret"
 		combinedRoute := route
-		combinedRoute.EntryNodeID = combined.ID
+		combinedRoute.RelayNodeID = combined.ID
 		combinedRoute.ExitNodeID = combined.ID
 
 		relayFiles, err := RenderRelay(combined, RenderOptions{})
@@ -464,10 +478,6 @@ func TestRenderExitMultiBondAggregatesSubflows(t *testing.T) {
 		Name:             "relay",
 		IsRelay:          true,
 		GeneratedSecrets: secretsFor("relay"),
-		Transports: []panelstore.Transport{
-			{Type: panelstore.TransportRawWS, Domain: "ws.example.com", Enabled: true},
-			{Type: panelstore.TransportSilo, Domain: "s3.example.com", Enabled: true},
-		},
 	}
 	exit := panelstore.Node{
 		ID:               2,
@@ -477,16 +487,16 @@ func TestRenderExitMultiBondAggregatesSubflows(t *testing.T) {
 		GeneratedSecrets: secretsFor("exit"),
 	}
 	childWS := panelstore.Route{
-		ID: 7, Name: "route-raw", EntryNodeID: relay.ID, ExitNodeID: exit.ID,
-		TransportType: panelstore.TransportRawWS, Enabled: true,
+		ID: 7, Name: "route-raw", RelayNodeID: relay.ID, ExitNodeID: exit.ID,
+		TransportType: TransportRawWS, Transport: testTransport(TransportRawWS, "ws.example.com"), Enabled: true,
 	}
 	childSilo := panelstore.Route{
-		ID: 8, Name: "route-silo", EntryNodeID: relay.ID, ExitNodeID: exit.ID,
-		TransportType: panelstore.TransportSilo, Enabled: true,
+		ID: 8, Name: "route-silo", RelayNodeID: relay.ID, ExitNodeID: exit.ID,
+		TransportType: TransportSilo, Transport: testTransport(TransportSilo, "s3.example.com"), Enabled: true,
 	}
 	multi := panelstore.Route{
-		ID: 9, Name: "bond-route", EntryNodeID: relay.ID, ExitNodeID: exit.ID,
-		TransportType: panelstore.TransportMulti, MultiStrategy: panelstore.MultiStrategyBond,
+		ID: 9, Name: "bond-route", RelayNodeID: relay.ID, ExitNodeID: exit.ID,
+		TransportType: TransportMulti, MultiStrategy: MultiStrategyBond,
 		SubRouteIDs: []int64{childWS.ID, childSilo.ID}, Enabled: true,
 	}
 
@@ -505,10 +515,10 @@ func TestRenderExitMultiBondAggregatesSubflows(t *testing.T) {
 	if err := json.Unmarshal(file.Data, &settings); err != nil {
 		t.Fatalf("decode multi settings: %v", err)
 	}
-	if settings.Type != panelstore.TransportMulti {
+	if settings.Type != TransportMulti {
 		t.Fatalf("multi type = %q", settings.Type)
 	}
-	if settings.EncryptionPassword != secretsFor("relay")["encryption_password"] {
+	if settings.EncryptionPassword != secretsFor("exit")["encryption_password"] {
 		t.Fatalf("multi password = %q", settings.EncryptionPassword)
 	}
 
@@ -522,14 +532,14 @@ func TestRenderExitMultiBondAggregatesSubflows(t *testing.T) {
 	if err := json.Unmarshal(settings.Transport, &payload); err != nil {
 		t.Fatalf("decode multi transport: %v", err)
 	}
-	if payload.Strategy != panelstore.MultiStrategyBond {
+	if payload.Strategy != MultiStrategyBond {
 		t.Fatalf("strategy = %q", payload.Strategy)
 	}
 	if len(payload.Transports) != 2 {
 		t.Fatalf("subflows = %d, want 2", len(payload.Transports))
 	}
 	types := []string{payload.Transports[0].Type, payload.Transports[1].Type}
-	if types[0] != panelstore.TransportRawWS || types[1] != panelstore.TransportSilo {
+	if types[0] != TransportRawWS || types[1] != TransportSilo {
 		t.Fatalf("subflow types = %v", types)
 	}
 
@@ -537,8 +547,8 @@ func TestRenderExitMultiBondAggregatesSubflows(t *testing.T) {
 	if err := json.Unmarshal(payload.Transports[0].Transport, &rawCfg); err != nil {
 		t.Fatalf("decode raw_ws options: %v", err)
 	}
-	if rawCfg["room"] != "route-9" {
-		t.Fatalf("raw_ws room = %v, want route-9", rawCfg["room"])
+	if want := "route-9-" + strconv.FormatInt(childWS.ID, 10); rawCfg["room"] != want {
+		t.Fatalf("raw_ws room = %v, want %s", rawCfg["room"], want)
 	}
 	if rawCfg["multiuser"] != true {
 		t.Fatalf("raw_ws server config is not multiuser: %v", rawCfg["multiuser"])
@@ -548,8 +558,8 @@ func TestRenderExitMultiBondAggregatesSubflows(t *testing.T) {
 	if err := json.Unmarshal(payload.Transports[1].Transport, &siloCfg); err != nil {
 		t.Fatalf("decode silo options: %v", err)
 	}
-	if siloCfg["tunnel_id"] != "route-9" {
-		t.Fatalf("silo tunnel_id = %v, want route-9", siloCfg["tunnel_id"])
+	if want := "route-9-" + strconv.FormatInt(childSilo.ID, 10); siloCfg["tunnel_id"] != want {
+		t.Fatalf("silo tunnel_id = %v, want %s", siloCfg["tunnel_id"], want)
 	}
 }
 
@@ -567,9 +577,6 @@ func TestRenderExitLiveKitSubscriptionServerConfig(t *testing.T) {
 		Name:             "relay",
 		IsRelay:          true,
 		GeneratedSecrets: secretsFor("relay"),
-		Transports: []panelstore.Transport{
-			{Type: panelstore.TransportLiveKit, Domain: "lk.example.com", Enabled: true},
-		},
 	}
 	exit := panelstore.Node{
 		ID:               2,
@@ -581,9 +588,10 @@ func TestRenderExitLiveKitSubscriptionServerConfig(t *testing.T) {
 	routes := []panelstore.Route{{
 		ID:            9,
 		Name:          "route-9",
-		EntryNodeID:   relay.ID,
+		RelayNodeID:   relay.ID,
 		ExitNodeID:    exit.ID,
-		TransportType: panelstore.TransportLiveKit,
+		TransportType: TransportLiveKit,
+		Transport:     testTransport(TransportLiveKit, "lk.example.com"),
 		Enabled:       true,
 	}}
 	files, err := RenderExit(exit, routes, []panelstore.Node{relay, exit}, RenderOptions{PanelURL: "https://panel.example.com"})
@@ -622,13 +630,14 @@ func TestRenderRelayLocalOmitsCaddyAndUsesLoopbackPorts(t *testing.T) {
 		Name:             "panel-host",
 		IsRelay:          true,
 		GeneratedSecrets: secretsFor("local"),
-		Transports: []panelstore.Transport{
-			{Type: panelstore.TransportRawWS, Domain: "ws.example.com", Enabled: true},
-			{Type: panelstore.TransportSilo, Domain: "s3.example.com", Enabled: true},
-			{Type: panelstore.TransportLiveKit, Domain: "lk.example.com", Enabled: true},
-		},
 	}
-	files, err := RenderRelay(node, RenderOptions{LocalRelay: true})
+	exit := panelstore.Node{ID: 31, Name: "exit", IsExit: true}
+	routes := []panelstore.Route{
+		{ID: 32, Name: "raw", RelayNodeID: node.ID, ExitNodeID: exit.ID, TransportType: TransportRawWS, Transport: testTransport(TransportRawWS, "ws.example.com"), Enabled: true},
+		{ID: 33, Name: "silo", RelayNodeID: node.ID, ExitNodeID: exit.ID, TransportType: TransportSilo, Transport: testTransport(TransportSilo, "s3.example.com"), Enabled: true},
+		{ID: 34, Name: "livekit", RelayNodeID: node.ID, ExitNodeID: exit.ID, TransportType: TransportLiveKit, Transport: testTransport(TransportLiveKit, "lk.example.com"), Enabled: true},
+	}
+	files, err := RenderRelay(node, RenderOptions{LocalRelay: true, Routes: routes, Nodes: []panelstore.Node{node, exit}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -641,7 +650,7 @@ func TestRenderRelayLocalOmitsCaddyAndUsesLoopbackPorts(t *testing.T) {
 	if services["caddy"] != nil {
 		t.Fatal("local relay must not start a containerized Caddy")
 	}
-	for _, name := range []string{"relay", "livekit", "silo"} {
+	for _, name := range []string{"relay-route-32", "relay-route-33", "relay-route-34"} {
 		if services[name] == nil {
 			t.Fatalf("compose missing service %q", name)
 		}
@@ -728,10 +737,6 @@ func TestRenderExitSiloNamespacesStayIsolated(t *testing.T) {
 		Name:             "relay",
 		IsRelay:          true,
 		GeneratedSecrets: secretsFor("relay"),
-		Transports: []panelstore.Transport{
-			{Type: panelstore.TransportRawWS, Domain: "ws.example.com", Enabled: true},
-			{Type: panelstore.TransportSilo, Domain: "s3.example.com", Enabled: true},
-		},
 	}
 	exit := panelstore.Node{
 		ID:               2,
@@ -741,16 +746,16 @@ func TestRenderExitSiloNamespacesStayIsolated(t *testing.T) {
 		GeneratedSecrets: secretsFor("exit"),
 	}
 	childWS := panelstore.Route{
-		ID: 7, Name: "route-raw", EntryNodeID: relay.ID, ExitNodeID: exit.ID,
-		TransportType: panelstore.TransportRawWS, Enabled: true,
+		ID: 7, Name: "route-raw", RelayNodeID: relay.ID, ExitNodeID: exit.ID,
+		TransportType: TransportRawWS, Transport: testTransport(TransportRawWS, "ws.example.com"), Enabled: true,
 	}
 	singleSilo := panelstore.Route{
-		ID: 8, Name: "s3", EntryNodeID: relay.ID, ExitNodeID: exit.ID,
-		TransportType: panelstore.TransportSilo, Enabled: true,
+		ID: 8, Name: "s3", RelayNodeID: relay.ID, ExitNodeID: exit.ID,
+		TransportType: TransportSilo, Transport: testTransport(TransportSilo, "s3.example.com"), Enabled: true,
 	}
 	multi := panelstore.Route{
-		ID: 9, Name: "bond", EntryNodeID: relay.ID, ExitNodeID: exit.ID,
-		TransportType: panelstore.TransportMulti, MultiStrategy: panelstore.MultiStrategyBond,
+		ID: 9, Name: "bond", RelayNodeID: relay.ID, ExitNodeID: exit.ID,
+		TransportType: TransportMulti, MultiStrategy: MultiStrategyBond,
 		SubRouteIDs: []int64{childWS.ID, singleSilo.ID}, Enabled: true,
 	}
 
@@ -775,18 +780,15 @@ func TestRenderExitSiloNamespacesStayIsolated(t *testing.T) {
 	}
 
 	singleCfg := decode("configs/route-8.json")
-	if singleCfg.Type != panelstore.TransportSilo {
-		t.Fatalf("route-8 type = %q", singleCfg.Type)
-	}
 	var singleRaw map[string]any
 	if err := json.Unmarshal(singleCfg.Transport, &singleRaw); err != nil {
-		t.Fatalf("decode route-8 silo options: %v", err)
+		t.Fatalf("decode route-8 transport: %v", err)
 	}
 	if singleRaw["tunnel_id"] != "route-8" {
-		t.Fatalf("route-8 tunnel_id = %v, want route-8", singleRaw["tunnel_id"])
+		t.Fatalf("standalone silo tunnel_id = %v, want route-8", singleRaw["tunnel_id"])
 	}
 	if singleRaw["multiuser"] != true {
-		t.Fatalf("route-8 multiuser = %v", singleRaw["multiuser"])
+		t.Fatalf("standalone silo multiuser = %v", singleRaw["multiuser"])
 	}
 
 	multiCfg := decode("configs/route-9.json")
@@ -796,7 +798,7 @@ func TestRenderExitSiloNamespacesStayIsolated(t *testing.T) {
 	}
 	childTunnelID := ""
 	for _, child := range payload.Transports {
-		if child.Type != panelstore.TransportSilo {
+		if child.Type != TransportSilo {
 			continue
 		}
 		var raw map[string]any
@@ -808,20 +810,11 @@ func TestRenderExitSiloNamespacesStayIsolated(t *testing.T) {
 			t.Fatalf("bond silo multiuser = %v", raw["multiuser"])
 		}
 	}
-	if childTunnelID != "route-9" {
-		t.Fatalf("bond silo tunnel_id = %q, want route-9", childTunnelID)
+	if want := "route-9-" + strconv.FormatInt(singleSilo.ID, 10); childTunnelID != want {
+		t.Fatalf("bond silo tunnel_id = %q, want %q", childTunnelID, want)
 	}
-
-	singlePrefix := silo.C2SPrefix(singleRaw["tunnel_id"].(string), "alice")
-	childPrefix := silo.C2SPrefix(childTunnelID, "alice")
-	if singlePrefix != "route-8/users/alice/c2s/" {
-		t.Fatalf("single silo prefix = %q", singlePrefix)
-	}
-	if childPrefix != "route-9/users/alice/c2s/" {
+	if childPrefix := silo.C2SPrefix(childTunnelID, "alice"); childPrefix != "route-9-8/users/alice/c2s/" {
 		t.Fatalf("bond silo prefix = %q", childPrefix)
-	}
-	if singlePrefix == childPrefix {
-		t.Fatalf("silo prefixes collide: %q", singlePrefix)
 	}
 }
 
@@ -839,11 +832,14 @@ func TestRenderRelayJellyfinOnly(t *testing.T) {
 		Name:             "media",
 		IsRelay:          true,
 		GeneratedSecrets: secretsFor("media"),
-		Transports: []panelstore.Transport{
-			{Type: "jellyfin", Domain: "media.example.com", Enabled: true},
-		},
 	}
-	files, err := RenderRelay(node, RenderOptions{})
+	exit := panelstore.Node{ID: 44, Name: "exit", IsExit: true}
+	route := panelstore.Route{
+		ID: 45, Name: "jellyfin", RelayNodeID: node.ID, ExitNodeID: exit.ID,
+		TransportType: "jellyfin", Transport: testTransport("jellyfin", "media.example.com"), Enabled: true,
+	}
+	opts := RenderOptions{Routes: []panelstore.Route{route}, Nodes: []panelstore.Node{node, exit}}
+	files, err := RenderRelay(node, opts)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -851,12 +847,12 @@ func TestRenderRelayJellyfinOnly(t *testing.T) {
 	compose := string(m["docker-compose.yml"].Data)
 	for _, want := range []string{
 		"jellyfin/jellyfin:latest",
-		"jellyfin-broker:",
+		"relay-route-45-broker:",
 		"shampoore-relay",
 		"-jellyfin-listen",
 		"-jellyfin-secret",
-		"jellyfin-media",
-		"http://jellyfin:8096",
+		"jellyfin-test",
+		"http://relay-route-45:8096",
 	} {
 		if !strings.Contains(compose, want) {
 			t.Fatalf("relay compose missing %q:\n%s", want, compose)
@@ -867,22 +863,23 @@ func TestRenderRelayJellyfinOnly(t *testing.T) {
 		t.Fatalf("relay compose yaml: %v", err)
 	}
 	services, _ := parsed["services"].(map[string]any)
-	if services["jellyfin"] == nil || services["jellyfin-broker"] == nil {
+	if services["relay-route-45"] == nil || services["relay-route-45-broker"] == nil {
 		t.Fatalf("relay compose services = %+v", services)
 	}
 	caddy := string(m["Caddyfile"].Data)
 	if !strings.Contains(caddy, "media.example.com") ||
-		!strings.Contains(caddy, "reverse_proxy jellyfin-broker:8097") {
+		!strings.Contains(caddy, "reverse_proxy relay-route-45-broker:8097") {
 		t.Fatalf("Caddyfile missing jellyfin broker upstream:\n%s", caddy)
 	}
 
-	localFiles, err := RenderRelay(node, RenderOptions{LocalRelay: true})
+	opts.LocalRelay = true
+	localFiles, err := RenderRelay(node, opts)
 	if err != nil {
 		t.Fatal(err)
 	}
 	local := fileMap(localFiles)
 	localRaw := string(local["docker-compose.yml"].Data)
-	for _, want := range []string{"127.0.0.1:8097:8097", "127.0.0.1:8096:8096"} {
+	for _, want := range []string{"127.0.0.1:8096:8096", "127.0.0.1:8097:8097"} {
 		if !strings.Contains(localRaw, want) {
 			t.Fatalf("local relay compose missing %q:\n%s", want, localRaw)
 		}
@@ -898,9 +895,6 @@ func TestRenderExitJellyfinPairConfig(t *testing.T) {
 		Name:             "relay",
 		IsRelay:          true,
 		GeneratedSecrets: secretsFor("relay"),
-		Transports: []panelstore.Transport{
-			{Type: "jellyfin", Domain: "media.example.com", Enabled: true},
-		},
 	}
 	exit := panelstore.Node{
 		ID:               5,
@@ -912,9 +906,10 @@ func TestRenderExitJellyfinPairConfig(t *testing.T) {
 	routes := []panelstore.Route{{
 		ID:            9,
 		Name:          "route-9",
-		EntryNodeID:   relay.ID,
+		RelayNodeID:   relay.ID,
 		ExitNodeID:    exit.ID,
 		TransportType: "jellyfin",
+		Transport:     testTransport("jellyfin", "media.example.com"),
 		Enabled:       true,
 	}}
 	files, err := RenderExit(exit, routes, []panelstore.Node{relay, exit}, RenderOptions{PanelURL: "https://panel.example.com"})
@@ -953,7 +948,7 @@ func TestRenderExitJellyfinPairConfig(t *testing.T) {
 		t.Fatalf("pair exit must not proxy upstream: %+v", tr)
 	}
 	if users, ok := tr["users"].([]any); !ok || len(users) != 0 {
-		t.Fatalf("users = %#v, want empty array", tr["users"])
+		t.Fatalf("users = %#v, want no users when the panel has none", tr["users"])
 	}
 }
 func TestRenderRelayIncludesNodeAgentHeartbeat(t *testing.T) {
@@ -963,11 +958,14 @@ func TestRenderRelayIncludesNodeAgentHeartbeat(t *testing.T) {
 		IsRelay:          true,
 		NodeSecret:       "relay-secret",
 		GeneratedSecrets: secretsFor("relay"),
-		Transports: []panelstore.Transport{
-			{Type: panelstore.TransportRawWS, Domain: "ws.example.com", Enabled: true},
-		},
 	}
-	files, err := RenderRelay(node, RenderOptions{PanelURL: "https://panel.example.com"})
+	exit := panelstore.Node{ID: 12, Name: "exit", IsExit: true, NodeSecret: "exit-secret"}
+	route := panelstore.Route{
+		ID: 13, Name: "agent-route", RelayNodeID: node.ID, ExitNodeID: exit.ID,
+		TransportType: TransportRawWS, Transport: testTransport(TransportRawWS, "ws.example.com"), Enabled: true,
+	}
+	opts := RenderOptions{PanelURL: "https://panel.example.com", Routes: []panelstore.Route{route}, Nodes: []panelstore.Node{node, exit}}
+	files, err := RenderRelay(node, opts)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1004,7 +1002,8 @@ func TestRenderRelayIncludesNodeAgentHeartbeat(t *testing.T) {
 		}
 	}
 
-	plain, err := RenderRelay(node, RenderOptions{})
+	opts.PanelURL = ""
+	plain, err := RenderRelay(node, opts)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1019,5 +1018,65 @@ func TestRenderRelayIncludesNodeAgentHeartbeat(t *testing.T) {
 	}
 	if _, ok := plainMap["agent.env"]; ok {
 		t.Fatal("agent.env must be omitted without a panel URL")
+	}
+}
+func TestRenderExitMultiWithRelayAndSaaSChildren(t *testing.T) {
+	relay := panelstore.Node{
+		ID:               1,
+		Name:             "relay",
+		IsRelay:          true,
+		GeneratedSecrets: secretsFor("relay"),
+	}
+	exit := panelstore.Node{
+		ID:               2,
+		Name:             "exit",
+		IsExit:           true,
+		NodeSecret:       "exit-secret",
+		GeneratedSecrets: secretsFor("exit"),
+	}
+	childWS := panelstore.Route{
+		ID: 7, Name: "route-raw", RelayNodeID: relay.ID, ExitNodeID: exit.ID,
+		TransportType: TransportRawWS, Transport: testTransport(TransportRawWS, "ws.example.com"), Enabled: true,
+	}
+	childYandex := panelstore.Route{
+		ID: 8, Name: "route-yandex", ExitNodeID: exit.ID,
+		TransportType: "yandex",
+		Transport:     []byte(`{"hash":"0123456789abcdef0123456789abcdef"}`),
+		Enabled:       true,
+	}
+	multi := panelstore.Route{
+		ID: 9, Name: "mixed-bond", ExitNodeID: exit.ID,
+		TransportType: TransportMulti, MultiStrategy: MultiStrategyBond,
+		SubRouteIDs: []int64{childWS.ID, childYandex.ID}, Enabled: true,
+	}
+
+	files, err := RenderExit(exit, []panelstore.Route{childWS, childYandex, multi},
+		[]panelstore.Node{relay, exit}, RenderOptions{PanelURL: "https://panel.example.com"})
+	if err != nil {
+		t.Fatalf("render exit: %v", err)
+	}
+	file, ok := fileMap(files)["configs/route-9.json"]
+	if !ok {
+		t.Fatalf("multi config was not rendered")
+	}
+	var settings app.Settings
+	if err := json.Unmarshal(file.Data, &settings); err != nil {
+		t.Fatalf("decode multi settings: %v", err)
+	}
+	var payload struct {
+		Strategy   string `json:"strategy"`
+		Transports []struct {
+			Type      string          `json:"type"`
+			Transport json.RawMessage `json:"transport"`
+		} `json:"transports"`
+	}
+	if err := json.Unmarshal(settings.Transport, &payload); err != nil {
+		t.Fatalf("decode multi transport: %v", err)
+	}
+	if payload.Strategy != MultiStrategyBond || len(payload.Transports) != 2 {
+		t.Fatalf("multi payload = %+v", payload)
+	}
+	if payload.Transports[0].Type != TransportRawWS || payload.Transports[1].Type != "yandex" {
+		t.Fatalf("subflow types = %q/%q, want raw_ws/yandex", payload.Transports[0].Type, payload.Transports[1].Type)
 	}
 }

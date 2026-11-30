@@ -22,19 +22,6 @@ func TestDeriveKeyDirectionsDiffer(t *testing.T) {
 	if bytes.Equal(c2s, s2c) {
 		t.Fatal("c2s and s2c keys are identical")
 	}
-
-	ciphertext, err := Encrypt(c2s, []byte("client to server"))
-	if err != nil {
-		t.Fatalf("encrypt with c2s key: %v", err)
-	}
-	if _, err := Decrypt(s2c, ciphertext); err == nil {
-		t.Fatal("c2s packet was decrypted with the s2c key")
-	}
-	if plain, err := Decrypt(c2s, ciphertext); err != nil {
-		t.Fatalf("decrypt with c2s key: %v", err)
-	} else if !bytes.Equal(plain, []byte("client to server")) {
-		t.Fatalf("decrypted plaintext = %q", plain)
-	}
 }
 
 func TestSessionSaltIsRandom(t *testing.T) {

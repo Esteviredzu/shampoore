@@ -3,17 +3,17 @@ package main
 import (
 	"context"
 	"flag"
+	"fmt"
 	"log"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
 	"github.com/Esteviredzu/shampoore/internal/app"
 	"github.com/Esteviredzu/shampoore/internal/geofilter"
 	"github.com/Esteviredzu/shampoore/internal/logging"
-	"github.com/Esteviredzu/shampoore/internal/multiplexing"
-	"github.com/Esteviredzu/shampoore/internal/multiplexing/tunnel"
 	"github.com/Esteviredzu/shampoore/internal/runtime"
 	"github.com/Esteviredzu/shampoore/internal/socks5"
 
@@ -26,6 +26,7 @@ func main() {
 		"mode: socks5 (local SOCKS5 proxy only) | tun (full VPN)")
 	rulesDir := flag.String("rules-dir", "./rules",
 		"directory with geoip rule files (.txt or .json); matching IPs bypass VPN")
+	configIndex := flag.Int("index", 0, "config index when -c points at a /sub payload")
 	flag.Parse()
 
 	mode := app.Mode(*modeFlag)
@@ -37,7 +38,14 @@ func main() {
 
 	s, err := app.ParseSource(*configPath)
 	if err != nil {
-		log.Fatalf("config: %v", err)
+		subscription, subErr := loadSubscription(*configPath)
+		if subErr != nil {
+			log.Fatalf("config: %v", err)
+		}
+		if *configIndex < 0 || *configIndex >= len(subscription) {
+			log.Fatalf("config: index %d is out of range (%d configs)", *configIndex, len(subscription))
+		}
+		s = subscription[*configIndex]
 	}
 
 	debug := app.LogLevel == "debug" || app.LogLevel == "trace"
@@ -68,23 +76,9 @@ func main() {
 	)
 	defer cancel()
 
-	rt, err := app.BuildRuntime(ctx, s, "client", lg)
+	rt, mux, err := app.BuildClient(ctx, s, lg)
 	if err != nil {
 		log.Fatalf("build runtime: %v", err)
-	}
-
-	var mux multiplexing.StreamMultiplexer
-	if rt.StreamMux != nil {
-		mux = rt.StreamMux
-		lg.Info("client: using stream mux (mpquic or flowmux)")
-	} else {
-		muxCfg := tunnel.Config{
-			FlushThreshold: rt.MuxConfig.FlushThreshold,
-			FlushInterval:  time.Duration(rt.MuxConfig.FlushMs) * time.Millisecond,
-			UserID:         rt.MuxConfig.UserID,
-			ExitNodeID:     rt.MuxConfig.ExitNodeID,
-		}
-		mux = tunnel.New(rt.Transport, lg, muxCfg)
 	}
 
 	if err := mux.Start(ctx); err != nil {
@@ -127,4 +121,20 @@ func main() {
 	_ = mux.Stop(stopCtx)
 
 	println("client: stopped")
+}
+
+func loadSubscription(source string) ([]*app.Settings, error) {
+	source = strings.TrimSpace(source)
+	if source == "" {
+		return nil, fmt.Errorf("config: empty source")
+	}
+	if strings.HasPrefix(source, app.URLScheme+"://") ||
+		strings.HasPrefix(source, "[") || strings.HasPrefix(source, "{") {
+		return app.ParseSubscriptionSource(source)
+	}
+	data, err := os.ReadFile(source)
+	if err != nil {
+		return nil, err
+	}
+	return app.ParseSubscription(data)
 }

@@ -106,15 +106,6 @@ func DecodeFrameYUVInto(
 	return payload
 }
 
-func DecodeFrameYUV(
-	yuv []byte,
-	width, cols, rows, cellSize, payloadBytes int,
-	p *Palette,
-) []byte {
-	payload := make([]byte, payloadBytes)
-	return DecodeFrameYUVInto(payload, yuv, width, cols, rows, cellSize, payloadBytes, p)
-}
-
 func fillRow(dst []byte, val byte) {
 	for i := range dst {
 		dst[i] = val

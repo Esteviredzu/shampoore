@@ -4,12 +4,21 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
+	"strings"
+
+	"github.com/Esteviredzu/shampoore/internal/auth"
 )
 
 type Config struct {
 	Hash string `json:"hash"`
 
+	Namespace string `json:"namespace,omitempty"`
+
 	UTLSProfile string `json:"utls_profile,omitempty"`
+
+	Multiuser bool            `json:"multiuser,omitempty"`
+	Users     []auth.UserSpec `json:"users,omitempty"`
 
 	PipeQueue         int   `json:"pipe_queue,omitempty"`
 	BoardQueue        int   `json:"board_queue,omitempty"`
@@ -54,13 +63,50 @@ func (c *Config) UnmarshalJSON(data []byte) error {
 }
 
 func (c *Config) Validate() error {
+	c.Hash = NormalizeBoardHash(c.Hash)
 	if c.Hash == "" {
-		return errors.New("yandex: hash is required")
+		return errors.New("yandex: board link or 32-hex board hash is required")
 	}
 	if !isValidHash(c.Hash) {
 		return fmt.Errorf("yandex: hash must be 32 hex chars, got %q", c.Hash)
 	}
 	return nil
+}
+
+func NormalizeBoardHash(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	if isValidHash(raw) {
+		return raw
+	}
+	if idx := strings.Index(raw, "hash="); idx >= 0 {
+		candidate := raw[idx+len("hash="):]
+		if cut := strings.IndexAny(candidate, "&#?/"); cut >= 0 {
+			candidate = candidate[:cut]
+		}
+		if isValidHash(candidate) {
+			return candidate
+		}
+	}
+	if parsed, err := url.Parse(raw); err == nil && parsed.Host != "" {
+		if value := parsed.Query().Get("hash"); isValidHash(value) {
+			return value
+		}
+		for _, part := range strings.Split(strings.Trim(parsed.Path, "/"), "/") {
+			if isValidHash(part) {
+				return part
+			}
+		}
+		for _, part := range strings.Split(parsed.Fragment, "&") {
+			part = strings.TrimPrefix(part, "hash=")
+			if isValidHash(part) {
+				return part
+			}
+		}
+	}
+	return ""
 }
 
 func (c *Config) EffectiveDeleteEnabled() bool {

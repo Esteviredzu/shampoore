@@ -3,8 +3,16 @@ package architecture
 import (
 	"os"
 	"os/exec"
+	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
+
+	"github.com/Esteviredzu/shampoore/internal/app"
+	"github.com/Esteviredzu/shampoore/internal/panelstore"
+	"github.com/Esteviredzu/shampoore/internal/panelstore/apppolicy"
+
+	_ "github.com/Esteviredzu/shampoore/internal/transport/all"
 )
 
 const modulePath = "github.com/Esteviredzu/shampoore"
@@ -12,6 +20,9 @@ const modulePath = "github.com/Esteviredzu/shampoore"
 func TestCorePackagesDoNotImportConcreteTransports(t *testing.T) {
 	packages := []string{
 		modulePath + "/panel",
+		modulePath + "/internal/panelstore",
+		modulePath + "/internal/panelstore/apppolicy",
+		modulePath + "/internal/routeplan",
 		modulePath + "/internal/provisioner",
 		modulePath + "/internal/multipipe",
 		modulePath + "/internal/server/manager",
@@ -35,6 +46,156 @@ func TestCorePackagesDoNotImportConcreteTransports(t *testing.T) {
 			t.Errorf("%s must not import concrete transport %s", pkg, dep)
 		}
 	}
+}
+
+func TestNoConcreteTransportLiteralsOutsideTransportPackages(t *testing.T) {
+	kinds := make([]string, 0, len(app.AllDescriptors()))
+	seenKinds := map[string]struct{}{}
+	for _, d := range app.AllDescriptors() {
+		for _, kind := range append([]string{d.Kind}, d.Aliases...) {
+			if kind == "" || kind == "multi" {
+				continue
+			}
+			if _, ok := seenKinds[kind]; ok {
+				continue
+			}
+			seenKinds[kind] = struct{}{}
+			kinds = append(kinds, kind)
+		}
+	}
+	if len(kinds) == 0 {
+		t.Fatal("no transport descriptors registered")
+	}
+	root, err := filepath.Abs("../..")
+	if err != nil {
+		t.Fatal(err)
+	}
+	skipNames := map[string]struct{}{
+		".git": {}, "bin": {}, "dist": {}, "vendor": {}, "docs": {},
+		"configs": {}, "examples": {}, "pic": {}, "transport": {},
+		"provider": {}, "architecture": {},
+	}
+	ext := map[string]struct{}{
+		".go": {}, ".js": {}, ".html": {}, ".tmpl": {},
+		".json": {}, ".yaml": {}, ".yml": {},
+	}
+	forbidden := make([]*regexp.Regexp, 0, len(kinds))
+	for _, kind := range kinds {
+		forbidden = append(forbidden, regexp.MustCompile(`["'`+"`"+`]`+regexp.QuoteMeta(kind)+`["'`+"`"+`]`))
+	}
+	walkErr := filepath.Walk(root, func(path string, info os.FileInfo, err error) error {
+		if err != nil {
+			return err
+		}
+		if info.IsDir() {
+			if _, skip := skipNames[info.Name()]; skip {
+				return filepath.SkipDir
+			}
+			if strings.HasPrefix(info.Name(), ".") && path != root {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if _, ok := ext[strings.ToLower(filepath.Ext(path))]; !ok {
+			return nil
+		}
+		if strings.HasSuffix(path, "_test.go") {
+			return nil
+		}
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		text := string(data)
+		for i, re := range forbidden {
+			if re.MatchString(text) {
+				rel, _ := filepath.Rel(root, path)
+				t.Errorf("%s hardcodes transport %q; use app.Descriptor/Capabilities metadata", rel, kinds[i])
+			}
+		}
+		return nil
+	})
+	if walkErr != nil {
+		t.Fatal(walkErr)
+	}
+}
+
+func TestRegisteredDescriptorsHaveConsistentCapabilities(t *testing.T) {
+	policy := apppolicy.Policy{}
+	for _, d := range app.AllDescriptors() {
+		if strings.TrimSpace(d.Kind) == "" || strings.TrimSpace(d.DisplayName) == "" {
+			t.Errorf("descriptor %q has empty kind/display name", d.Kind)
+		}
+		if d.Build == nil || d.Defaults == nil {
+			t.Errorf("%s: Build and Defaults are required", d.Kind)
+		}
+		if !policy.Known(d.Kind) {
+			t.Errorf("%s: panelstore policy does not know the descriptor", d.Kind)
+		}
+		seenFields := map[string]struct{}{}
+		for _, field := range d.Fields {
+			if field.Key == "" {
+				t.Errorf("%s: empty field key", d.Kind)
+			}
+			if _, dup := seenFields[field.Key]; dup {
+				t.Errorf("%s: duplicate field %q", d.Kind, field.Key)
+			}
+			seenFields[field.Key] = struct{}{}
+			switch field.Type {
+			case app.FieldTypeText, app.FieldTypePassword, app.FieldTypeNumber, app.FieldTypeBool:
+			default:
+				t.Errorf("%s: field %q has unknown type %q", d.Kind, field.Key, field.Type)
+			}
+		}
+		if d.Caps.Client == nil && d.Caps.Server == nil && d.Caps.Relay == nil && d.Caps.Multi == nil {
+			t.Errorf("%s: descriptor exposes no usable capability", d.Kind)
+		}
+		if d.Caps.Client != nil && d.Caps.Link == nil && d.EncodeURL == nil {
+			t.Errorf("%s: client config without LinkCodec cannot be rendered as shampoore://", d.Kind)
+		}
+		if got, want := policy.SupportsRelay(d.Kind), d.Caps.Relay != nil; got != want {
+			t.Errorf("%s: SupportsRelay=%v, Caps.Relay=%v", d.Kind, got, want)
+		}
+		if d.Caps.Relay != nil {
+			if strings.TrimSpace(d.RelayUpstreamAddr()) == "" {
+				t.Errorf("%s: relay upstream is empty", d.Kind)
+			}
+			if d.Caps.Relay.RelaySecrets() == nil {
+				t.Errorf("%s: relay secrets must be an explicit slice", d.Kind)
+			}
+		}
+		if d.Caps.Multi != nil {
+			strategies := d.Caps.Multi.Strategies()
+			if len(strategies) == 0 {
+				t.Errorf("%s: multi composer exposes no strategies", d.Kind)
+			}
+			for _, strategy := range strategies {
+				if strategy.ID == "" {
+					t.Errorf("%s: empty multi strategy id", d.Kind)
+				}
+			}
+		}
+		if d.Caps.Secrets != nil {
+			for _, spec := range d.Caps.Secrets.SecretSpecs() {
+				if spec.Key == "" {
+					t.Errorf("%s: empty secret key", d.Kind)
+				}
+				if spec.Generator.Kind == "" {
+					t.Errorf("%s: secret %q has no generator", d.Kind, spec.Key)
+				}
+			}
+		}
+	}
+	for _, kind := range policy.MultiKinds() {
+		d, ok := app.DescriptorFor(kind)
+		if !ok || d.Caps.Multi == nil {
+			t.Errorf("policy reports multi kind %q without Caps.Multi", kind)
+		}
+		if len(policy.MultiStrategies(kind)) == 0 {
+			t.Errorf("policy reports no strategies for multi kind %q", kind)
+		}
+	}
+	_ = panelstore.DescriptorPolicy{}
 }
 
 func TestCompositionRootCoversEveryTransport(t *testing.T) {

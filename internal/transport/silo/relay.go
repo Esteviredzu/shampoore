@@ -21,6 +21,9 @@ func (relayProvider) RelaySecrets() []string {
 	return []string{"minio_root_user", "minio_root_password", "s3_bucket"}
 }
 
+func (relayProvider) RelayPortSpan() int        { return 1 }
+func (relayProvider) RelaySignalPortIndex() int { return 0 }
+
 func (relayProvider) SupportsDecoy() bool { return false }
 
 func (relayProvider) RelayAsset(ctx capability.RelayContext) (capability.RelayAsset, error) {
@@ -28,31 +31,47 @@ func (relayProvider) RelayAsset(ctx capability.RelayContext) (capability.RelayAs
 	if bucket == "" {
 		return capability.RelayAsset{}, fmt.Errorf("silo transport is enabled but s3_bucket is empty")
 	}
+	name := strings.TrimSpace(ctx.ServiceName)
+	if name == "" {
+		name = "silo"
+	}
+	port := 0
+	if len(ctx.Ports) > 0 {
+		port = ctx.Ports[0]
+	}
+	if port <= 0 {
+		port = 9000
+	}
 	tmpl, err := template.New("silo-relay").Parse(relayComposeTemplate)
 	if err != nil {
 		return capability.RelayAsset{}, err
 	}
 	var buf bytes.Buffer
 	if err := tmpl.Execute(&buf, struct {
+		Name         string
 		RootUser     string
 		RootPassword string
 		Domain       string
 		LocalRelay   bool
+		Port         int
 	}{
+		Name:         name,
 		RootUser:     ctx.Secrets["minio_root_user"],
 		RootPassword: ctx.Secrets["minio_root_password"],
 		Domain:       ctx.Domain,
 		LocalRelay:   ctx.LocalRelay,
+		Port:         port,
 	}); err != nil {
 		return capability.RelayAsset{}, err
 	}
 	return capability.RelayAsset{
-		Name:     "silo",
-		Upstream: "silo:9000",
-		Compose:  buf.Bytes(),
+		Name:          name,
+		Upstream:      name + ":9000",
+		LocalUpstream: fmt.Sprintf("127.0.0.1:%d", port),
+		Compose:       buf.Bytes(),
 		Steps: []capability.NodeStep{{
 			Name:    "create silo bucket",
-			Command: "docker exec shampoore-silo mkdir -p " + capability.ShellQuote("/data/"+bucket),
+			Command: "docker exec shampoore-" + name + " mkdir -p " + capability.ShellQuote("/data/"+bucket),
 		}},
 	}, nil
 }

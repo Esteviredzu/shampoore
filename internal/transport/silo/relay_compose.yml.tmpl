@@ -1,6 +1,6 @@
-  silo:
+  {{ .Name }}:
     image: docker.io/pgsty/silo:RELEASE.2026-10-26T00-00-00Z
-    container_name: shampoore-silo
+    container_name: shampoore-{{ .Name }}
     restart: unless-stopped
     command: server /data --console-address ":9001"
     environment:
@@ -9,7 +9,7 @@
       MINIO_SERVER_URL: "https://{{ .Domain }}"
       MINIO_BROWSER_REDIRECT_URL: "https://{{ .Domain }}/minio/ui/"
     volumes:
-      - ./silo-data:/data
+      - ./{{ .Name }}-data:/data
 {{ if .LocalRelay }}    ports:
-      - "127.0.0.1:9000:9000"
+      - "127.0.0.1:{{ .Port }}:9000"
 {{ end }}

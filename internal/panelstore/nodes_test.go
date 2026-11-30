@@ -79,7 +79,7 @@ func TestRecordNodeMetricsUpdatesLastSeenButNotUpdatedAt(t *testing.T) {
 	}
 
 	time.Sleep(2 * time.Millisecond)
-	if err := store.RecordNodeDeploy(ctx, node.ID, NodeStatusDeployed, ""); err != nil {
+	if err := store.RecordNodeDeploy(ctx, node.ID, NodeStatusDeployed, "", afterUpdate.ConfigRevision); err != nil {
 		t.Fatalf("record deploy: %v", err)
 	}
 	afterDeploy, err := store.GetNode(ctx, node.ID)

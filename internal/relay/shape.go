@@ -18,14 +18,6 @@ type shapeState struct {
 	err    error
 }
 
-func (s *Server) SetShape(cfg wsshape.Config) {
-	s.shape.mu.Lock()
-	s.shape.config = wsshape.Normalize(cfg)
-	s.shape.source = "explicit"
-	s.shape.err = nil
-	s.shape.mu.Unlock()
-}
-
 func (s *Server) Shape() wsshape.Config {
 	if s == nil {
 		return wsshape.Default()

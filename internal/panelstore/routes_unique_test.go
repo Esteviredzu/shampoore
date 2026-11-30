@@ -15,9 +15,10 @@ func TestCreateRouteRejectsDuplicateEndpointsAndTransport(t *testing.T) {
 
 	route := Route{
 		Name:          "dup-raw-ws",
-		EntryNodeID:   relay.ID,
+		RelayNodeID:   relay.ID,
 		ExitNodeID:    exit.ID,
 		TransportType: TransportRawWS,
+		Transport:     rawWSTransport("ws.dup.example.com"),
 		Enabled:       true,
 	}
 	if _, err := store.CreateRoute(ctx, route); err != nil {
@@ -26,6 +27,7 @@ func TestCreateRouteRejectsDuplicateEndpointsAndTransport(t *testing.T) {
 
 	duplicate := route
 	duplicate.Name = "dup-raw-ws-2"
+	duplicate.Transport = rawWSTransport("ws.dup2.example.com")
 	if _, err := store.CreateRoute(ctx, duplicate); !errors.Is(err, ErrConflict) {
 		t.Fatalf("duplicate route error = %v, want conflict", err)
 	}
@@ -33,6 +35,7 @@ func TestCreateRouteRejectsDuplicateEndpointsAndTransport(t *testing.T) {
 	otherTransport := route
 	otherTransport.Name = "dup-silo"
 	otherTransport.TransportType = TransportSilo
+	otherTransport.Transport = siloTransport("s3.dup.example.com")
 	if _, err := store.CreateRoute(ctx, otherTransport); err != nil {
 		t.Fatalf("same endpoints with another transport must be allowed: %v", err)
 	}
@@ -46,9 +49,10 @@ func TestUpdateRouteRejectsDuplicateEndpointsAndTransport(t *testing.T) {
 
 	rawWS, err := store.CreateRoute(ctx, Route{
 		Name:          "raw-ws",
-		EntryNodeID:   relay.ID,
+		RelayNodeID:   relay.ID,
 		ExitNodeID:    exit.ID,
 		TransportType: TransportRawWS,
+		Transport:     rawWSTransport("ws.upd.example.com"),
 		Enabled:       true,
 	})
 	if err != nil {
@@ -56,9 +60,10 @@ func TestUpdateRouteRejectsDuplicateEndpointsAndTransport(t *testing.T) {
 	}
 	silo, err := store.CreateRoute(ctx, Route{
 		Name:          "silo",
-		EntryNodeID:   relay.ID,
+		RelayNodeID:   relay.ID,
 		ExitNodeID:    exit.ID,
 		TransportType: TransportSilo,
+		Transport:     siloTransport("s3.upd.example.com"),
 		Enabled:       true,
 	})
 	if err != nil {
@@ -66,6 +71,7 @@ func TestUpdateRouteRejectsDuplicateEndpointsAndTransport(t *testing.T) {
 	}
 
 	rawWS.TransportType = TransportSilo
+	rawWS.Transport = siloTransport("s3.upd.example.com")
 	if _, err := store.UpdateRoute(ctx, rawWS); !errors.Is(err, ErrConflict) {
 		t.Fatalf("conflicting update error = %v, want conflict", err)
 	}
@@ -91,9 +97,10 @@ func TestConcurrentRouteCreationAllowsOnlyOneDuplicate(t *testing.T) {
 			defer wg.Done()
 			_, err := store.CreateRoute(ctx, Route{
 				Name:          "race-" + string(rune('a'+i)),
-				EntryNodeID:   relay.ID,
+				RelayNodeID:   relay.ID,
 				ExitNodeID:    exit.ID,
 				TransportType: TransportLiveKit,
+				Transport:     livekitTransport("lk.race.example.com"),
 				Enabled:       true,
 			})
 			errs <- err

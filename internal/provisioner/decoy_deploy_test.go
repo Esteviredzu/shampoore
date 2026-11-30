@@ -2,6 +2,7 @@ package provisioner
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -10,7 +11,7 @@ import (
 	"github.com/Esteviredzu/shampoore/internal/panelstore"
 )
 
-func decoyRelayNode(repoURL string) panelstore.Node {
+func decoyRelayNode() panelstore.Node {
 	return panelstore.Node{
 		ID:               1,
 		Name:             "relay-decoy",
@@ -19,35 +20,48 @@ func decoyRelayNode(repoURL string) panelstore.Node {
 		SSHPort:          22,
 		IsRelay:          true,
 		GeneratedSecrets: secretsFor("relay"),
-		Transports: []panelstore.Transport{
-			{Type: panelstore.TransportRawWS, Domain: "ws.example.com", DecoyRepoURL: repoURL, Enabled: true},
-		},
 	}
+}
+
+func decoyRoute(repoURL string) panelstore.Route {
+	transport := `{"server_url":"wss://ws.example.com","room":"room-1","password":"ws-test","raw_ws_password":"ws-test"`
+	if repoURL != "" {
+		transport += fmt.Sprintf(`,"decoy_repo_url":%q`, repoURL)
+	}
+	transport += `}`
+	return panelstore.Route{
+		ID: 1, Name: "decoy-route", RelayNodeID: 1, ExitNodeID: 0,
+		TransportType: TransportRawWS, Transport: []byte(transport), Enabled: true,
+	}
+}
+
+func decoyFilesFor(t *testing.T, p *Provisioner, node panelstore.Node, route panelstore.Route) []File {
+	t.Helper()
+	files, err := p.decoyFiles(context.Background(), node, []panelstore.Route{route}, []panelstore.Node{node})
+	if err != nil {
+		t.Fatalf("decoy files: %v", err)
+	}
+	return files
 }
 
 func TestDecoyFilesPlaceholderWithoutLink(t *testing.T) {
 	p := New(&fakeStore{}, Options{})
-	files, err := p.decoyFiles(context.Background(), decoyRelayNode(""))
-	if err != nil {
-		t.Fatalf("decoy files: %v", err)
-	}
-	if len(files) != 1 || files[0].Name != decoyPlaceholder || len(files[0].Data) != 0 {
+	node := decoyRelayNode()
+	files := decoyFilesFor(t, p, node, decoyRoute(""))
+	if len(files) != 1 || files[0].Name != "decoy/relay-route-1/.keep" {
 		t.Fatalf("placeholder files = %+v", files)
 	}
 
-	files, err = p.decoyFiles(context.Background(), panelstore.Node{ID: 2, Name: "exit", IsExit: true})
+	files, err := p.decoyFiles(context.Background(), panelstore.Node{ID: 2, Name: "exit", IsExit: true}, nil, nil)
 	if err != nil || files != nil {
 		t.Fatalf("exit decoy files = %+v, err=%v", files, err)
 	}
 
-	disabled := decoyRelayNode("https://github.com/owner/repo")
-	disabled.Transports[0].Enabled = false
-	files, err = p.decoyFiles(context.Background(), disabled)
-	if err != nil {
-		t.Fatalf("disabled decoy files: %v", err)
-	}
-	if len(files) != 1 || files[0].Name != decoyPlaceholder {
-		t.Fatalf("disabled placeholder files = %+v", files)
+	disabled := decoyRoute("https://github.com/owner/repo")
+	disabled.Enabled = false
+	files = decoyFilesFor(t, p, node, disabled)
+	if len(files) != 0 {
+		t.Fatalf("disabled decoy files = %+v", files)
 	}
 }
 
@@ -59,19 +73,16 @@ func TestDecoyFilesDownloadsSite(t *testing.T) {
 	srv := newDecoyHTTPServer(t, zipData, nil)
 
 	p := New(&fakeStore{}, Options{HTTPClient: srv.Client()})
-	files, err := p.decoyFiles(context.Background(), decoyRelayNode(srv.URL+"/owner/repo"))
-	if err != nil {
-		t.Fatalf("decoy files: %v", err)
-	}
+	files := decoyFilesFor(t, p, decoyRelayNode(), decoyRoute(srv.URL+"/owner/repo"))
 	got := fileMap(files)
 	if len(got) != 2 {
 		t.Fatalf("files = %+v", got)
 	}
-	if _, ok := got["decoy/index.html"]; !ok {
-		t.Fatalf("missing decoy/index.html in %+v", got)
+	if _, ok := got["decoy/relay-route-1/index.html"]; !ok {
+		t.Fatalf("missing decoy/relay-route-1/index.html in %+v", got)
 	}
-	if _, ok := got["decoy/app.js"]; !ok {
-		t.Fatalf("missing decoy/app.js in %+v", got)
+	if _, ok := got["decoy/relay-route-1/app.js"]; !ok {
+		t.Fatalf("missing decoy/relay-route-1/app.js in %+v", got)
 	}
 }
 
@@ -81,8 +92,9 @@ func TestDeployNodeCleansOldDecoySite(t *testing.T) {
 	})
 	srv := newDecoyHTTPServer(t, zipData, nil)
 
-	relay := decoyRelayNode(srv.URL + "/owner/repo")
-	store := &fakeStore{nodes: []panelstore.Node{relay}}
+	relay := decoyRelayNode()
+	route := decoyRoute(srv.URL + "/owner/repo")
+	store := &fakeStore{nodes: []panelstore.Node{relay}, routes: []panelstore.Route{route}}
 	remote := &fakeRemote{failOnce: map[string]bool{}}
 	p := New(store, Options{
 		LocalBinDir: writeFakeBinaries(t),
@@ -108,14 +120,15 @@ func TestDeployNodeCleansOldDecoySite(t *testing.T) {
 	}
 
 	uploaded := fileMap(remote.uploads)
-	if _, ok := uploaded["decoy/index.html"]; !ok {
+	if _, ok := uploaded["decoy/relay-route-1/index.html"]; !ok {
 		t.Fatalf("decoy site was not uploaded: %+v", uploaded)
 	}
 }
 
 func TestDeployNodeUploadsDecoyPlaceholderWithoutLink(t *testing.T) {
-	relay := decoyRelayNode("")
-	store := &fakeStore{nodes: []panelstore.Node{relay}}
+	relay := decoyRelayNode()
+	route := decoyRoute("")
+	store := &fakeStore{nodes: []panelstore.Node{relay}, routes: []panelstore.Route{route}}
 	remote := &fakeRemote{failOnce: map[string]bool{}}
 	p := New(store, Options{
 		LocalBinDir: writeFakeBinaries(t),
@@ -125,22 +138,24 @@ func TestDeployNodeUploadsDecoyPlaceholderWithoutLink(t *testing.T) {
 		t.Fatalf("deploy: %v", err)
 	}
 	uploaded := fileMap(remote.uploads)
-	if _, ok := uploaded[decoyPlaceholder]; !ok {
+	if _, ok := uploaded["decoy/relay-route-1/.keep"]; !ok {
 		t.Fatalf("decoy placeholder was not uploaded: %+v", uploaded)
 	}
-	if _, ok := uploaded["decoy/index.html"]; ok {
+	if _, ok := uploaded["decoy/relay-route-1/index.html"]; ok {
 		t.Fatalf("unexpected decoy site upload: %+v", uploaded)
 	}
 }
 
 func TestRenderRelayMountsDecoyDir(t *testing.T) {
-	files, err := RenderRelay(decoyRelayNode(""), RenderOptions{})
+	node := decoyRelayNode()
+	route := decoyRoute("")
+	files, err := RenderRelay(node, RenderOptions{Routes: []panelstore.Route{route}, Nodes: []panelstore.Node{node}})
 	if err != nil {
 		t.Fatal(err)
 	}
 	m := fileMap(files)
 	compose := string(m["docker-compose.yml"].Data)
-	for _, want := range []string{"./decoy:/opt/shampoore/decoy:ro", "-decoy-dir", "/opt/shampoore/decoy"} {
+	for _, want := range []string{"./decoy/relay-route-1:/opt/shampoore/decoy:ro", "-decoy-dir", "/opt/shampoore/decoy"} {
 		if !strings.Contains(compose, want) {
 			t.Fatalf("compose missing %q:\n%s", want, compose)
 		}
@@ -151,7 +166,7 @@ func TestRenderRelayMountsDecoyDir(t *testing.T) {
 		t.Fatalf("compose yaml: %v", err)
 	}
 	services, _ := parsed["services"].(map[string]any)
-	relay, _ := services["relay"].(map[string]any)
+	relay, _ := services["relay-route-1"].(map[string]any)
 	command, _ := relay["command"].([]any)
 	var args []string
 	for _, item := range command {
@@ -163,7 +178,7 @@ func TestRenderRelayMountsDecoyDir(t *testing.T) {
 	}
 
 	caddy := string(m["Caddyfile"].Data)
-	if !strings.Contains(caddy, "reverse_proxy relay:8787") || !strings.Contains(caddy, "ws.example.com") {
-		t.Fatalf("Caddyfile must proxy raw_ws domain to relay:8787:\n%s", caddy)
+	if !strings.Contains(caddy, "reverse_proxy relay-route-1:8787") || !strings.Contains(caddy, "ws.example.com") {
+		t.Fatalf("Caddyfile must proxy raw_ws domain to relay-route-1:8787:\n%s", caddy)
 	}
 }

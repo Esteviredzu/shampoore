@@ -1,13 +1,12 @@
 package panel
 
 import (
-	"fmt"
 	"net/http"
-	"strconv"
 	"strings"
 
 	"github.com/Esteviredzu/shampoore/internal/app"
 	"github.com/Esteviredzu/shampoore/internal/panelstore"
+	"github.com/Esteviredzu/shampoore/internal/routeplan"
 )
 
 type OfflineBundle struct {
@@ -63,9 +62,10 @@ func (a *API) subscriptionSettings(r *http.Request, user panelstore.User) ([]app
 		if !route.Enabled {
 			continue
 		}
+		identity := a.subscriptionIdentity(user)
 		if route.TransportType != "" {
 			if descriptor, ok := app.DescriptorFor(route.TransportType); ok && descriptor.Caps.Multi != nil {
-				settings, err := multiRouteSettings(route, routeByID, byID, user)
+				settings, err := multiRouteSettings(route, routeByID, byID, identity)
 				if err != nil {
 					if a.logger != nil {
 						a.logger.Warn("panel: skip multi route: ", err)
@@ -76,7 +76,7 @@ func (a *API) subscriptionSettings(r *http.Request, user panelstore.User) ([]app
 				continue
 			}
 		}
-		if settings, ok := singleRouteSettings(route, byID, user); ok {
+		if settings, ok := singleRouteSettings(route, byID, identity); ok {
 			out = append(out, settings)
 		}
 	}
@@ -100,52 +100,14 @@ func orderedRoutesForUser(routes []panelstore.Route, user panelstore.User) []pan
 	return out
 }
 
-func singleRouteSettings(route panelstore.Route, byID map[int64]panelstore.Node, user panelstore.User) (app.Settings, bool) {
-	return singleRouteSettingsIn(route, byID, user, route)
+func (a *API) subscriptionIdentity(user panelstore.User) routeplan.Identity {
+	return routeplan.Identity{UserID: user.ID, EncryptionPassword: user.EncryptionPassword}
 }
 
-func singleRouteSettingsIn(
-	route panelstore.Route,
-	byID map[int64]panelstore.Node,
-	user panelstore.User,
-	namespace panelstore.Route,
-) (app.Settings, bool) {
-	entry, ok := byID[route.EntryNodeID]
-	if !ok {
-		return app.Settings{}, false
-	}
-	exit, ok := byID[route.ExitNodeID]
-	if !ok {
-		return app.Settings{}, false
-	}
-	tr, ok := entry.EnabledTransport(route.TransportType)
-	if !ok {
-		return app.Settings{}, false
-	}
-	descriptor, ok := app.DescriptorFor(route.TransportType)
-	if !ok || descriptor.Caps.Client == nil {
-		return app.Settings{}, false
-	}
-	settings, err := descriptor.ClientConfig(app.RouteContext{
-		Role:               app.RouteRoleSubscription,
-		RouteID:            namespace.ID,
-		RouteName:          namespace.Name,
-		SubRouteID:         route.ID,
-		SubRouteName:       route.Name,
-		UserID:             user.ID,
-		ExitNodeID:         strconv.FormatInt(exit.ID, 10),
-		Domain:             tr.Domain,
-		EncryptionPassword: entry.GeneratedSecrets["encryption_password"],
-		Secrets:            entry.GeneratedSecrets,
-	})
+func singleRouteSettings(route panelstore.Route, byID map[int64]panelstore.Node, identity routeplan.Identity) (app.Settings, bool) {
+	settings, err := routeplan.RouteSettings(route, routeplan.NewNodeSetFromMap(byID), nil, identity, false, nil)
 	if err != nil {
 		return app.Settings{}, false
-	}
-	if strings.TrimSpace(settings.Type) == "" {
-		settings.Type = descriptor.Kind
-	}
-	if strings.TrimSpace(settings.Name) == "" {
-		settings.Name = route.Name
 	}
 	return settings, true
 }
@@ -154,49 +116,7 @@ func multiRouteSettings(
 	route panelstore.Route,
 	routeByID map[int64]panelstore.Route,
 	byID map[int64]panelstore.Node,
-	user panelstore.User,
+	identity routeplan.Identity,
 ) (app.Settings, error) {
-	descriptor, ok := app.DescriptorFor(route.TransportType)
-	if !ok || descriptor.Caps.Multi == nil {
-		return app.Settings{}, fmt.Errorf("multi route %d: transport %q is not a multi composer", route.ID, route.TransportType)
-	}
-	entry, ok := byID[route.EntryNodeID]
-	if !ok {
-		return app.Settings{}, fmt.Errorf("multi route %d: entry node %d not found", route.ID, route.EntryNodeID)
-	}
-	exit, ok := byID[route.ExitNodeID]
-	if !ok {
-		return app.Settings{}, fmt.Errorf("multi route %d: exit node %d not found", route.ID, route.ExitNodeID)
-	}
-	req := app.MultiRequest{
-		Strategy:           route.MultiStrategy,
-		RouteID:            route.ID,
-		RouteName:          route.Name,
-		UserID:             user.ID,
-		ExitNodeID:         strconv.FormatInt(exit.ID, 10),
-		EncryptionPassword: entry.GeneratedSecrets["encryption_password"],
-	}
-	for _, id := range route.SubRouteIDs {
-		child, ok := routeByID[id]
-		if !ok || !child.Enabled {
-			continue
-		}
-		childDescriptor, ok := app.DescriptorFor(child.TransportType)
-		if !ok || childDescriptor.Caps.Multi != nil {
-			continue
-		}
-		childSettings, ok := singleRouteSettingsIn(child, byID, user, route)
-		if !ok {
-			continue
-		}
-		req.Subflows = append(req.Subflows, app.SubflowSpec{
-			Type:      childSettings.Type,
-			Name:      child.Name,
-			Transport: childSettings.Transport,
-		})
-	}
-	if err := descriptor.Caps.Multi.Validate(req); err != nil {
-		return app.Settings{}, fmt.Errorf("multi route %d: %w", route.ID, err)
-	}
-	return descriptor.Caps.Multi.BuildSubscription(req)
+	return routeplan.MultiSettings(route, routeplan.NewNodeSetFromMap(byID), routeByID, identity, nil, false)
 }

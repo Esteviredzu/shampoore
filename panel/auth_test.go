@@ -3,10 +3,8 @@ package panel
 import (
 	"context"
 	"encoding/hex"
-	"encoding/json"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -71,7 +69,7 @@ func newTestAPI(t *testing.T, token string) (*API, *fakeManager, string) {
 	t.Helper()
 	dir := t.TempDir()
 	sup := &fakeManager{}
-	api := New(control.NewClient(filepath.Join(dir, "control.sock")), sup, logging.New("panel-test", false), token, dir, nil, "")
+	api := New(control.NewClient(filepath.Join(dir, "control.sock")), sup, logging.New("panel-test", false), token, nil, "")
 	return api, sup, dir
 }
 
@@ -124,8 +122,8 @@ func TestHandlerRequiresAuth(t *testing.T) {
 	api, _, _ := newTestAPI(t, "secret")
 	h := api.Handler()
 
-	if rec := perform(h, http.MethodGet, "/api/configs", "", nil); rec.Code != http.StatusUnauthorized {
-		t.Fatalf("GET /api/configs without auth = %d, want 401", rec.Code)
+	if rec := perform(h, http.MethodGet, "/api/templates", "", nil); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("GET /api/templates without auth = %d, want 401", rec.Code)
 	}
 	if rec := perform(h, http.MethodGet, "/api/users", "", nil); rec.Code != http.StatusUnauthorized {
 		t.Fatalf("GET /api/users without auth = %d, want 401", rec.Code)
@@ -149,16 +147,16 @@ func TestHandlerRequiresAuth(t *testing.T) {
 		t.Fatalf("GET /login.html = %d, want 200", rec.Code)
 	}
 
-	if rec := perform(h, http.MethodGet, "/api/configs?token=secret", "", nil); rec.Code != http.StatusUnauthorized {
+	if rec := perform(h, http.MethodGet, "/api/templates?token=secret", "", nil); rec.Code != http.StatusUnauthorized {
 		t.Fatalf("query token accepted: %d", rec.Code)
 	}
-	if rec := perform(h, http.MethodGet, "/api/configs", "", func(r *http.Request) {
+	if rec := perform(h, http.MethodGet, "/api/templates", "", func(r *http.Request) {
 		r.Header.Set("X-Panel-Token", "secret")
 	}); rec.Code != http.StatusUnauthorized {
 		t.Fatalf("X-Panel-Token accepted: %d", rec.Code)
 	}
 
-	if rec := perform(h, http.MethodGet, "/api/configs", "", func(r *http.Request) {
+	if rec := perform(h, http.MethodGet, "/api/templates", "", func(r *http.Request) {
 		r.Header.Set("Authorization", "Bearer secret")
 	}); rec.Code != http.StatusOK {
 		t.Fatalf("bearer auth = %d, want 200", rec.Code)
@@ -173,7 +171,7 @@ func TestHandlerRequiresAuth(t *testing.T) {
 func TestHandlerRejectsEmptyToken(t *testing.T) {
 	api, _, _ := newTestAPI(t, "")
 	h := api.Handler()
-	if rec := perform(h, http.MethodGet, "/api/configs", "", func(r *http.Request) {
+	if rec := perform(h, http.MethodGet, "/api/templates", "", func(r *http.Request) {
 		r.Header.Set("Authorization", "Bearer ")
 	}); rec.Code != http.StatusInternalServerError {
 		t.Fatalf("empty panel token = %d, want 500", rec.Code)
@@ -204,7 +202,7 @@ func TestLoginSetsHttpOnlyCookie(t *testing.T) {
 		t.Fatalf("cookie flags: HttpOnly=%v SameSite=%v Path=%q", cookie.HttpOnly, cookie.SameSite, cookie.Path)
 	}
 
-	if rec := perform(h, http.MethodGet, "/api/configs", "", func(r *http.Request) {
+	if rec := perform(h, http.MethodGet, "/api/templates", "", func(r *http.Request) {
 		r.AddCookie(&http.Cookie{Name: authCookieName, Value: "secret"})
 	}); rec.Code != http.StatusOK {
 		t.Fatalf("cookie auth = %d, want 200", rec.Code)
@@ -234,64 +232,5 @@ func TestLoginRateLimit(t *testing.T) {
 	}
 	if rec := perform(h, http.MethodPost, "/api/login", `{"token":"secret"}`, nil); rec.Code != http.StatusTooManyRequests {
 		t.Fatalf("blocked login = %d, want 429", rec.Code)
-	}
-}
-
-func TestConfigFilePermissions(t *testing.T) {
-	api, _, dir := newTestAPI(t, "secret")
-	h := api.Handler()
-
-	content := `{"type":"paneltest","transport":{},"encryption_password":"secret"}`
-	body, err := json.Marshal(map[string]string{"name": "cfg1", "content": content})
-	if err != nil {
-		t.Fatal(err)
-	}
-	rec := perform(h, http.MethodPost, "/api/configs", string(body), func(r *http.Request) {
-		r.Header.Set("Authorization", "Bearer secret")
-	})
-	if rec.Code != http.StatusCreated {
-		t.Fatalf("add config = %d, want 201 (%s)", rec.Code, rec.Body.String())
-	}
-
-	configPath := filepath.Join(dir, "cfg1.json")
-	info, err := os.Stat(configPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if perm := info.Mode().Perm(); perm != 0o600 {
-		t.Fatalf("config permissions = %o, want 600", perm)
-	}
-
-	stateInfo, err := os.Stat(filepath.Join(dir, ".state.json"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if perm := stateInfo.Mode().Perm(); perm != 0o600 {
-		t.Fatalf("state permissions = %o, want 600", perm)
-	}
-}
-
-func TestRestartStartsOfflineServer(t *testing.T) {
-	api, sup, _ := newTestAPI(t, "secret")
-	h := api.Handler()
-
-	rec := perform(h, http.MethodPost, "/api/configs/demo/restart", "", func(r *http.Request) {
-		r.Header.Set("Authorization", "Bearer secret")
-	})
-	if rec.Code != http.StatusOK {
-		t.Fatalf("restart = %d, want 200 (%s)", rec.Code, rec.Body.String())
-	}
-	var body struct {
-		OK      bool `json:"ok"`
-		Started bool `json:"started"`
-	}
-	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
-		t.Fatal(err)
-	}
-	if !body.OK || !body.Started {
-		t.Fatalf("restart response = %+v, want ok+started", body)
-	}
-	if started, _ := sup.counters(); started != 1 {
-		t.Fatalf("start calls = %d, want 1", started)
 	}
 }

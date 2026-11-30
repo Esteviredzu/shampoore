@@ -169,6 +169,9 @@ if (err.isNotEmpty()) {
 
 // Статистика
 val statsJson = Mobile.getStats()
+
+// Подписка /sub/<token> -> список shampoore:// ссылок (JSON приходит из панели)
+val links = Mobile.configLinks(subscriptionJson)
 ```
 
 Полный пример и описание методов в [advanced.md](advanced.md).
