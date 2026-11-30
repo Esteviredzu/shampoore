@@ -122,6 +122,10 @@ func (cm *connManager) addTube(name string, tube tubeLike) {
 	if cm.conn != nil {
 		cm.conn.addSubflow(name, tube)
 	}
+	if cm.logger != nil && found {
+
+		cm.logger.Debug("bond: tube ", name, " replaced; awaiting the fresh peer session")
+	}
 }
 
 func (cm *connManager) dropTube(name string) {

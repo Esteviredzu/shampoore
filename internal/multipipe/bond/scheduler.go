@@ -24,6 +24,7 @@ const (
 
 	inflightBDPFactor = 1.35
 	minInflightChunks = 6
+	minCreditChunks   = 2
 	reorderGuardRatio = 0.55
 
 	slowArrivalSkew = 150 * time.Millisecond
@@ -108,6 +109,17 @@ func (m *tubeMetrics) rttStats(now time.Time) (srtt, rttvar, minRTT time.Duratio
 		}
 	}
 	return srtt, rttvar, minRTT, m.rttSamples
+}
+
+func (m *tubeMetrics) resetBandwidth() {
+	m.mu.Lock()
+	m.bwHist = [bwWindowBuckets]bwSample{}
+	m.bwIdx = 0
+	m.btlBw = 0
+	m.bwSamples = 0
+	m.deliveredBytes = 0
+	m.deliveredTime = time.Time{}
+	m.mu.Unlock()
 }
 
 func (m *tubeMetrics) deliverySnapshot() (int64, time.Time) {
@@ -219,6 +231,9 @@ type subflow struct {
 	readCtx    context.Context
 	readCancel context.CancelFunc
 
+	sendCtx    context.Context
+	sendCancel context.CancelFunc
+
 	queue      chan queuedChunk
 	workerDone chan struct{}
 
@@ -237,7 +252,8 @@ type subflow struct {
 
 	confirmed atomic.Bool
 
-	lastProbe atomic.Int64
+	lastProbe    atomic.Int64
+	lastDataFail atomic.Int64
 
 	metrics tubeMetrics
 }
@@ -339,14 +355,62 @@ func (sf *subflow) cancelRead() {
 	}
 }
 
+func (sf *subflow) bindSend(parent context.Context, timeout time.Duration) (tubeLike, uint32, context.Context, context.CancelFunc) {
+	sf.tubeMu.Lock()
+	tube, gen := sf.tube, sf.tubeGen
+	if sf.sendCtx == nil {
+		sf.sendCtx, sf.sendCancel = context.WithCancel(parent)
+	}
+	base := sf.sendCtx
+	sf.tubeMu.Unlock()
+	ctx, cancel := context.WithTimeout(base, timeout)
+	return tube, gen, ctx, cancel
+}
+
+func (sf *subflow) cancelSend() {
+	sf.tubeMu.Lock()
+	cancel := sf.sendCancel
+	sf.sendCtx = nil
+	sf.sendCancel = nil
+	sf.tubeMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+func (sf *subflow) dropQueue() int {
+	if sf == nil {
+		return 0
+	}
+	dropped := 0
+	for {
+		select {
+		case chunk := <-sf.queue:
+			dropped++
+			if chunk.kind == chunkPrimary {
+				sf.queuedBytes.Add(-int64(len(chunk.data)))
+			}
+		default:
+			sf.queuedBytes.Store(0)
+			return dropped
+		}
+	}
+}
+
 func (sf *subflow) swapTube(t tubeLike) {
 	sf.tubeMu.Lock()
 	sf.tube = t
 	sf.tubeGen++
-	cancel := sf.readCancel
+	cancelRead := sf.readCancel
+	cancelSend := sf.sendCancel
+	sf.sendCtx = nil
+	sf.sendCancel = nil
 	sf.tubeMu.Unlock()
-	if cancel != nil {
-		cancel()
+	if cancelRead != nil {
+		cancelRead()
+	}
+	if cancelSend != nil {
+		cancelSend()
 	}
 }
 
@@ -418,6 +482,48 @@ func (s *scheduler) MarkAlive(sf *subflow) {
 	sf.confirmed.Store(true)
 	sf.reviveBackoff.Store(0)
 	sf.reviveAt.Store(0)
+}
+
+func (s *scheduler) markProbeAlive(sf *subflow, hold time.Duration) {
+	if sf == nil {
+		return
+	}
+	if hold > 0 {
+		if last := sf.lastDataFail.Load(); last != 0 && time.Since(time.Unix(0, last)) < hold {
+			return
+		}
+	}
+	s.MarkAlive(sf)
+}
+
+func (s *scheduler) drainQueues() int {
+	dropped := 0
+	for _, sf := range s.list() {
+		dropped += sf.dropQueue()
+	}
+	return dropped
+}
+
+func (s *scheduler) cancelSends() {
+	for _, sf := range s.list() {
+		sf.cancelSend()
+	}
+}
+
+func (s *scheduler) resetHealth() {
+	for _, sf := range s.list() {
+		if sf.loadTube() == nil {
+			continue
+		}
+		sf.deadUntil.Store(0)
+		sf.errorCount.Store(0)
+		sf.confirmed.Store(true)
+		sf.reviveAt.Store(0)
+		sf.reviveBackoff.Store(0)
+		sf.lastProbe.Store(0)
+		sf.lastDataFail.Store(0)
+		sf.metrics.resetBandwidth()
+	}
 }
 
 func (s *scheduler) MarkGone(sf *subflow) {
@@ -691,6 +797,10 @@ func (s *scheduler) pickDelayAwarePass(subs []*subflow, now time.Time, nowNs int
 				capped = true
 			}
 		}
+		if inflight == 0 && totalOutstanding < int64(minCreditChunks*chunkSize) {
+
+			capped = false
+		}
 
 		wireBDP := bw * minRTT.Seconds()
 		inflightExcess := float64(inflight) - wireBDP
@@ -901,6 +1011,7 @@ type SubflowSnapshot struct {
 	Name          string
 	QueueLen      int
 	QueueCap      int
+	QueuedBytes   int64
 	SentBytes     int64
 	Dead          bool
 	Pending       int
@@ -931,6 +1042,7 @@ func (s *scheduler) Snapshot() []SubflowSnapshot {
 			Name:          sf.name,
 			QueueLen:      len(sf.queue),
 			QueueCap:      cap(sf.queue),
+			QueuedBytes:   sf.queuedBytes.Load(),
 			SentBytes:     sf.sentBytes.Load(),
 			Dead:          sf.deadUntil.Load() > nowNs,
 			Pending:       int(sf.inflight.Load()),

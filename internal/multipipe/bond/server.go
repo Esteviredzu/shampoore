@@ -220,6 +220,10 @@ func (s *Server) register(tube, userID string, tr transport.Transport) (func(), 
 		stopCtx, cancel := context.WithTimeout(context.Background(), aggregateStopTimeout)
 		_ = previousRaw.Stop(stopCtx)
 		cancel()
+		if s.logger != nil {
+			s.logger.Info("bond: user ", userID, " re-established tube ", tube,
+				"; stale bond state is cleared on the new peer session")
+		}
 	}
 
 	if !started {

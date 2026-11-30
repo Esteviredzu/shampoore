@@ -124,16 +124,25 @@ type connOptions struct {
 	maxSentChunks int
 	maxSentBytes  int
 
+	enqueueTimeout time.Duration
+	noTubeGrace    time.Duration
+	sendBudget     time.Duration
+	probeHold      time.Duration
+
 	retiredLocal []uint32
 }
 
 func defaultConnOptions() connOptions {
 	return connOptions{
-		maxReorder:    maxReorderChunks,
-		gapTimeout:    defaultGapTimeout,
-		nackInterval:  defaultNackInterval,
-		maxSentChunks: maxSentChunks,
-		maxSentBytes:  maxSentBytes,
+		maxReorder:     maxReorderChunks,
+		gapTimeout:     defaultGapTimeout,
+		nackInterval:   defaultNackInterval,
+		maxSentChunks:  maxSentChunks,
+		maxSentBytes:   maxSentBytes,
+		enqueueTimeout: enqueueDeadline,
+		noTubeGrace:    noTubeGraceTimeout,
+		sendBudget:     noTubeGraceTimeout,
+		probeHold:      2 * keepaliveInterval,
 	}
 }
 
@@ -179,6 +188,11 @@ type BondConn struct {
 	nackInterval  time.Duration
 	maxSentChunks int
 	maxSentBytes  int
+
+	enqueueTimeout time.Duration
+	noTubeGrace    time.Duration
+	sendBudget     time.Duration
+	probeHold      time.Duration
 
 	session   uint32
 	createdAt time.Time
@@ -255,6 +269,40 @@ func (bc *BondConn) spawn(fn func()) bool {
 	return true
 }
 
+func (bc *BondConn) spawnTracked(fn func()) bool {
+	return bc.spawn(func() {
+		defer bc.wg.Done()
+		fn()
+	})
+}
+
+func (bc *BondConn) markDead(sf *subflow, err error) {
+	if sf == nil {
+		return
+	}
+	bc.sched.MarkDead(sf, err)
+	bc.signalSched()
+	bc.signalSendWindow()
+}
+
+func (bc *BondConn) markAlive(sf *subflow) {
+	if sf == nil {
+		return
+	}
+	bc.sched.MarkAlive(sf)
+	bc.signalSched()
+	bc.signalSendWindow()
+}
+
+func (bc *BondConn) markGone(sf *subflow) {
+	if sf == nil {
+		return
+	}
+	bc.sched.MarkGone(sf)
+	bc.signalSched()
+	bc.signalSendWindow()
+}
+
 func NewBondConn(
 	ctx context.Context,
 	names []string,
@@ -298,6 +346,18 @@ func newBondConn(
 	if opts.maxSentBytes <= 0 {
 		opts.maxSentBytes = maxSentBytes
 	}
+	if opts.enqueueTimeout <= 0 {
+		opts.enqueueTimeout = enqueueDeadline
+	}
+	if opts.noTubeGrace <= 0 {
+		opts.noTubeGrace = noTubeGraceTimeout
+	}
+	if opts.sendBudget <= 0 {
+		opts.sendBudget = opts.noTubeGrace
+	}
+	if opts.probeHold <= 0 {
+		opts.probeHold = 2 * keepaliveInterval
+	}
 
 	c, cancel := context.WithCancel(ctx)
 	maxPayload := aggregateMaxPayload(tubes)
@@ -318,6 +378,10 @@ func newBondConn(
 		nackInterval:    opts.nackInterval,
 		maxSentChunks:   opts.maxSentChunks,
 		maxSentBytes:    opts.maxSentBytes,
+		enqueueTimeout:  opts.enqueueTimeout,
+		noTubeGrace:     opts.noTubeGrace,
+		sendBudget:      opts.sendBudget,
+		probeHold:       opts.probeHold,
 		session:         newSessionID(),
 		createdAt:       time.Now(),
 		readySignal:     make(chan struct{}, 1),
@@ -432,17 +496,19 @@ func (bc *BondConn) sendKeepaliveAll(markDead bool) {
 			cancel()
 			if err != nil {
 				if markDead {
-					bc.sched.MarkDead(sf, err)
+					bc.markDead(sf, err)
 				}
 				if bc.logger != nil {
 					bc.logger.Debug("bond: keepalive on ", sf.name, " failed: ", err)
 				}
 				return
 			}
-			bc.sched.MarkAlive(sf)
+			bc.sched.markProbeAlive(sf, bc.probeHold)
 		}()
 	}
 	wg.Wait()
+	bc.signalSched()
+	bc.signalSendWindow()
 }
 
 func (bc *BondConn) keepaliveLoop() {
@@ -540,7 +606,7 @@ func (bc *BondConn) addSubflow(name string, tube tubeLike) bool {
 		return false
 	}
 	sf := bc.sched.addSubflow(name, tube)
-	bc.sched.MarkAlive(sf)
+	bc.markAlive(sf)
 	bc.refreshMaxPayload()
 	bc.startSubflowLoops(sf)
 	bc.signalSched()
@@ -551,7 +617,7 @@ func (bc *BondConn) addSubflow(name string, tube tubeLike) bool {
 func (bc *BondConn) dropSubflow(name string) {
 	for _, sf := range bc.sched.list() {
 		if sf.name == name {
-			bc.sched.MarkGone(sf)
+			bc.markGone(sf)
 			sf.cancelRead()
 			break
 		}
@@ -569,7 +635,8 @@ func (bc *BondConn) swapTube(name string, tube tubeLike) bool {
 			continue
 		}
 		sf.swapTube(tube)
-		bc.sched.MarkAlive(sf)
+		sf.lastDataFail.Store(0)
+		bc.markAlive(sf)
 		if sf.readerOn.CompareAndSwap(false, true) {
 			bc.readers.Add(1)
 			if !bc.spawn(func() { bc.readLoop(sf) }) {
@@ -655,6 +722,7 @@ func (bc *BondConn) signalSched() {
 
 func (bc *BondConn) workerLoop(sf *subflow) {
 	defer bc.wg.Done()
+	defer sf.workerOn.Store(false)
 	defer close(sf.workerDone)
 
 	for {
@@ -673,6 +741,8 @@ func (bc *BondConn) workerLoop(sf *subflow) {
 			sf.inflight.Add(1)
 			bc.sendChunk(sf, chunk)
 			sf.inflight.Add(-1)
+			bc.signalSched()
+			bc.signalSendWindow()
 		}
 	}
 }
@@ -726,11 +796,25 @@ func (bc *BondConn) sendChunk(sf *subflow, chunk queuedChunk) {
 	}
 	path := sf
 	var lastErr error
-	var noTubeSince time.Time
+	var firstFailure time.Time
 
 	for {
 		if bc.terminalErr() != nil || bc.isClosed() {
 			return
+		}
+		if chunk.epoch != 0 && chunk.epoch != bc.sendEpoch.Load() {
+
+			return
+		}
+		if !firstFailure.IsZero() && time.Since(firstFailure) > bc.sendBudget {
+			bc.fail(fmt.Errorf(
+				"bond: chunk seq=%d lost: no subflow could send it for %s (last error: %v)",
+				chunk.seq, bc.sendBudget, lastErr))
+			return
+		}
+		if path != nil && bc.sched.isDead(path) {
+
+			path = nil
 		}
 
 		if path == nil || !path.fits(len(chunk.data)) {
@@ -748,32 +832,43 @@ func (bc *BondConn) sendChunk(sf *subflow, chunk queuedChunk) {
 				path = alt
 				continue
 			}
+			if firstFailure.IsZero() {
+				firstFailure = time.Now()
+			}
 
 		} else {
-			tube := path.loadTube()
-			if tube == nil {
-				lastErr = fmt.Errorf("tube %s is not bound", path.name)
-				path = nil
+			sendWait := path.sendTimeout()
+			if bc.sendBudget > 0 && sendWait > bc.sendBudget {
+				sendWait = bc.sendBudget
+			}
+			if !firstFailure.IsZero() {
+				if remaining := bc.sendBudget - time.Since(firstFailure); remaining < sendWait {
+					sendWait = remaining
+				}
+			}
+			if sendWait <= 0 {
 				continue
 			}
+			tube, gen, sendCtx, cancel := path.bindSend(bc.ctx, sendWait)
 
 			if chunk.kind == chunkPrimary {
 				del0, delT0 := path.metrics.deliverySnapshot()
 				bc.attachChunkInflight(chunk.seq, path, len(chunk.data), time.Now(), del0, delT0)
 			}
 
-			ctx, cancel := context.WithTimeout(bc.ctx, path.sendTimeout())
-			err := tube.Send(ctx, buf)
+			err := tube.Send(sendCtx, buf)
 			cancel()
 			if err == nil {
 				path.sentBytes.Add(int64(len(chunk.data)))
 				if chunk.kind == chunkPrimary {
 					bc.totalPrimaryBytes.Add(int64(len(chunk.data)))
+					path.lastDataFail.Store(0)
 				} else if chunk.kind == chunkRetransmit {
 					bc.totalRetransmitBytes.Add(int64(len(chunk.data)))
 					bc.retransmitCount.Add(1)
+					path.lastDataFail.Store(0)
 				}
-				bc.sched.MarkAlive(path)
+				bc.markAlive(path)
 				return
 			}
 
@@ -783,11 +878,27 @@ func (bc *BondConn) sendChunk(sf *subflow, chunk queuedChunk) {
 			}
 
 			if bc.ctx.Err() != nil || bc.isClosed() {
-
+				return
+			}
+			if chunk.epoch != 0 && chunk.epoch != bc.sendEpoch.Load() {
 				return
 			}
 
+			if path.generation() != gen {
+
+				lastErr = err
+				path = nil
+				tried = make(map[*subflow]struct{}, 2)
+				continue
+			}
+
 			lastErr = err
+			if firstFailure.IsZero() {
+				firstFailure = time.Now()
+			}
+			if chunk.kind != chunkDuplicate {
+				path.lastDataFail.Store(time.Now().UnixNano())
+			}
 			switch chunk.kind {
 			case chunkDuplicate:
 
@@ -796,7 +907,7 @@ func (bc *BondConn) sendChunk(sf *subflow, chunk queuedChunk) {
 				}
 				return
 			default:
-				bc.sched.MarkDead(path, err)
+				bc.markDead(path, err)
 				if bc.logger != nil {
 					bc.logger.Warn("bond: send on ", path.name, " failed: ", err)
 				}
@@ -813,19 +924,6 @@ func (bc *BondConn) sendChunk(sf *subflow, chunk queuedChunk) {
 			return
 		}
 
-		if bc.sched.allDead() {
-			if noTubeSince.IsZero() {
-				noTubeSince = time.Now()
-			}
-			if time.Since(noTubeSince) > noTubeGraceTimeout {
-				bc.fail(fmt.Errorf(
-					"bond: chunk seq=%d lost: no alive subflow for %s (last error: %v)",
-					chunk.seq, noTubeGraceTimeout, lastErr))
-				return
-			}
-		} else {
-			noTubeSince = time.Time{}
-		}
 		select {
 		case <-bc.closed:
 			return
@@ -846,7 +944,7 @@ func (bc *BondConn) readLoop(sf *subflow) {
 	progressed := false
 	defer func() {
 		bc.noteReaderExit(sf, progressed)
-		bc.sched.MarkDead(sf, errSubflowReceiveStopped)
+		bc.markDead(sf, errSubflowReceiveStopped)
 
 		if bc.readers.Add(-1) == 0 && bc.terminalErr() == nil && !bc.isClosed() &&
 			bc.ctx.Err() == nil && bc.sched.allDead() && bc.logger != nil {
@@ -881,7 +979,7 @@ func (bc *BondConn) readLoop(sf *subflow) {
 					bc.logger.Warn("bond: subflow ", sf.name,
 						" keeps resetting without delivering data; keeping it in the pool for a later recovery")
 				}
-				bc.sched.MarkDead(sf, err)
+				bc.markDead(sf, err)
 				delay := time.Duration(resets) * 50 * time.Millisecond
 				if delay > 500*time.Millisecond {
 					delay = 500 * time.Millisecond
@@ -897,7 +995,7 @@ func (bc *BondConn) readLoop(sf *subflow) {
 				}
 				continue
 			}
-			bc.sched.MarkDead(sf, err)
+			bc.markDead(sf, err)
 			if bc.logger != nil {
 
 				if sf.errorCount.Load() <= 1 {
@@ -911,7 +1009,7 @@ func (bc *BondConn) readLoop(sf *subflow) {
 		resets = 0
 		progressed = true
 
-		bc.sched.MarkAlive(sf)
+		bc.markAlive(sf)
 
 		if len(data) == 0 {
 			if bc.logger != nil {
@@ -984,7 +1082,7 @@ func (bc *BondConn) parkTube(sf *subflow, reason error) {
 	if sf == nil {
 		return
 	}
-	bc.sched.MarkDead(sf, reason)
+	bc.markDead(sf, reason)
 	if bc.logger != nil {
 		bc.logger.Warn(reason, "; parking the subflow and keeping the bond session alive")
 	}
@@ -1009,10 +1107,10 @@ func (bc *BondConn) replyPong(sf *subflow, probeID, txMs uint32) {
 		err := tube.Send(ctx, frame)
 		cancel()
 		if err != nil {
-			bc.sched.MarkDead(sf, err)
+			bc.markDead(sf, err)
 			return
 		}
-		bc.sched.MarkAlive(sf)
+		bc.markAlive(sf)
 	})
 }
 
@@ -1140,23 +1238,80 @@ func (bc *BondConn) noteRemoteSession(session uint32) bool {
 	}
 	previous := bc.remoteSession
 	bc.retireSessionLocked(previous)
-	bc.remoteSession = session
-	bc.reorder = make(map[uint32][]byte)
-	bc.recvSeq = 0
-	bc.highestRecvSeq = 0
-	bc.unackedRecvCount = 0
-	bc.recvAckState.Store(ackState(0, session))
-	bc.gapSince = time.Time{}
 	bc.mu.Unlock()
 
+	bc.resetPeerSession(fmt.Sprintf("peer session %d -> %d", previous, session), session, true)
+	return true
+}
+
+func (bc *BondConn) resetForNewPeerSession(reason string) {
+	bc.resetPeerSession(reason, 0, false)
+}
+
+func (bc *BondConn) resetPeerSession(reason string, session uint32, keepSession bool) {
+	if reason == "" {
+		reason = "peer session changed"
+	}
+	if bc.ctx.Err() != nil || bc.isClosed() || bc.terminalErr() != nil {
+		return
+	}
+
+	bc.mu.Lock()
+	bc.reorder = make(map[uint32][]byte)
+	bc.gapSince = time.Time{}
+	bc.unackedRecvCount = 0
+	bc.highestRecvSeq = 0
+	bc.recvSeq = 0
+	if keepSession {
+		bc.remoteSession = session
+		bc.remoteSessionSet = true
+		bc.recvAckState.Store(ackState(0, session))
+	} else {
+		bc.remoteSession = 0
+		bc.remoteSessionSet = false
+		bc.recvAckState.Store(0)
+	}
+	bc.mu.Unlock()
+
+	bc.readMu.Lock()
+	bc.readBuf = nil
+	bc.readMu.Unlock()
+	bc.drainReadBuffer()
+	bc.drainReadyQueue()
+
+	dropped := bc.sched.drainQueues()
+	bc.sched.cancelSends()
 	bc.resetSentState()
+	bc.sched.resetHealth()
+
 	bc.signalPeerReset()
+	bc.signalSched()
+	bc.signalSendWindow()
+	select {
+	case bc.readySignal <- struct{}{}:
+	default:
+	}
 
 	if bc.logger != nil {
-		bc.logger.Warn("bond: peer session changed (", previous, " -> ", session,
-			"); resetting unacked/reorder and restarting both streams from seq=0")
+		bc.logger.Warn("bond: new peer session (", reason, "): dropped ", dropped,
+			" queued chunks and stale unacked state, reset DEAD/bw")
 	}
-	return true
+}
+
+func (bc *BondConn) drainReadBuffer() {
+	for {
+		select {
+		case <-bc.readCh:
+		default:
+			return
+		}
+	}
+}
+
+func (bc *BondConn) drainReadyQueue() {
+	bc.readyMu.Lock()
+	bc.readyQueue = nil
+	bc.readyMu.Unlock()
 }
 
 func (bc *BondConn) signalPeerReset() {
@@ -1490,13 +1645,13 @@ func (bc *BondConn) sendNack() {
 	err := tube.Send(ctx, frame)
 	cancel()
 	if err != nil {
-		bc.sched.MarkDead(sf, err)
+		bc.markDead(sf, err)
 		if bc.logger != nil {
 			bc.logger.Debug("bond: nack on ", sf.name, " failed: ", err)
 		}
 		return
 	}
-	bc.sched.MarkAlive(sf)
+	bc.markAlive(sf)
 	if bc.logger != nil {
 		bc.logger.Debug("bond: nack seqs=", missing, " via ", sf.name)
 	}
@@ -1588,10 +1743,10 @@ func (bc *BondConn) sendAckFrame() {
 	err := tube.Send(ctx, frame)
 	cancel()
 	if err != nil {
-		bc.sched.MarkDead(sf, err)
+		bc.markDead(sf, err)
 		return
 	}
-	bc.sched.MarkAlive(sf)
+	bc.markAlive(sf)
 }
 
 func (bc *BondConn) tlpLoop() {
@@ -1669,10 +1824,11 @@ func (bc *BondConn) checkSpeculativeTLP() {
 	epoch := bc.sendEpoch.Load()
 	bc.sentMu.Unlock()
 
-	bc.spawn(func() {
-		defer bc.wg.Done()
+	bc.spawnTracked(func() {
 		bc.sendChunk(fastSF, queuedChunk{seq: headSeq, data: data, kind: chunkRetransmit, epoch: epoch})
 	})
+	bc.signalSched()
+	bc.signalSendWindow()
 }
 
 func (bc *BondConn) handleNack(seqs []uint32) {
@@ -1720,6 +1876,8 @@ func (bc *BondConn) handleNack(seqs []uint32) {
 		if retransmitted > 0 && bc.logger != nil {
 			bc.logger.Debug("bond: retransmitted ", retransmitted, " chunks after nack")
 		}
+		bc.signalSched()
+		bc.signalSendWindow()
 	})
 }
 
@@ -1859,7 +2017,7 @@ func (bc *BondConn) WriteContext(ctx context.Context, p []byte) (int, error) {
 			return total, err
 		}
 
-		deadline := time.Now().Add(enqueueDeadline)
+		deadline := time.Now().Add(bc.enqueueTimeout)
 		if err := bc.enqueue(ctx, chunk, deadline); err != nil {
 			return total, err
 		}
@@ -1886,7 +2044,7 @@ func (bc *BondConn) enqueue(ctx context.Context, chunk queuedChunk, deadline tim
 					sf.queuedBytes.Add(-int64(len(chunk.data)))
 				}
 
-				if bc.spawn(func() { bc.sendChunk(sf, chunk) }) {
+				if bc.spawnTracked(func() { bc.sendChunk(sf, chunk) }) {
 					return nil
 				}
 			}
@@ -1943,7 +2101,7 @@ func (bc *BondConn) enqueueFirst(ctx context.Context, chunk queuedChunk, deadlin
 		default:
 
 			sf := sf
-			if bc.spawn(func() { bc.sendChunk(sf, dup) }) {
+			if bc.spawnTracked(func() { bc.sendChunk(sf, dup) }) {
 				copies++
 			}
 		}
