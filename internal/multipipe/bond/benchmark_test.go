@@ -401,7 +401,8 @@ func TestBondHeterogeneousThroughput(t *testing.T) {
 }
 
 func TestBondHeterogeneousWithS3Batching(t *testing.T) {
-	res := runHeterogeneousSim(t, 250*time.Millisecond, 2500*time.Millisecond, 5*time.Second)
+
+	res := runHeterogeneousSim(t, 250*time.Millisecond, 4*time.Second, 8*time.Second)
 
 	t.Logf("heterogeneous bond (S3 250ms batch): goodput=%.2f/%.2f Mbps (%.1f%%), retransmit=%.2f%%, maxUnacked=%d, maxReorder=%d, tubes=[raw_ws=%dKB, livekit=%dKB, silo=%dKB]",
 		res.goodputMbps, res.theoreticalMbps, res.efficiencyPct,

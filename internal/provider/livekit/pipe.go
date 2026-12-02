@@ -3,15 +3,18 @@ package livekit
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"io"
+	mrand "math/rand/v2"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	lksdk "github.com/livekit/server-sdk-go/v2"
 
+	"github.com/Esteviredzu/shampoore/internal/net/stealth"
 	"github.com/Esteviredzu/shampoore/internal/transport"
 )
 
@@ -32,6 +35,9 @@ var (
 )
 
 func isHeartbeatPayload(data []byte) bool {
+	if bytes.HasPrefix(data, []byte("LKHB")) {
+		return true
+	}
 	return len(data) == len(heartbeatPayload) && bytes.Equal(data, heartbeatPayload)
 }
 
@@ -71,6 +77,7 @@ type Pipe struct {
 	started   atomic.Bool
 	closeOnce sync.Once
 	closed    chan struct{}
+	wg        sync.WaitGroup
 
 	bytesSent atomic.Int64
 	bytesRecv atomic.Int64
@@ -211,15 +218,20 @@ func (p *Pipe) GetRemoteID() string {
 }
 
 func (p *Pipe) Start(ctx context.Context) error {
+	p.ctxMu.Lock()
 	if !p.started.CompareAndSwap(false, true) {
+		p.ctxMu.Unlock()
 		return nil
 	}
-	p.ctxMu.Lock()
 	p.ctx, p.cancel = context.WithCancel(ctx)
 	runCtx := p.ctx
+	p.wg.Add(1)
 	p.ctxMu.Unlock()
 	p.ResetLiveness()
-	go p.heartbeatLoop(runCtx)
+	go func() {
+		defer p.wg.Done()
+		p.heartbeatLoop(runCtx)
+	}()
 	return nil
 }
 
@@ -228,18 +240,12 @@ func (p *Pipe) heartbeatLoop(ctx context.Context) {
 	if interval <= 0 {
 		interval = pipeHeartbeatInterval
 	}
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
-
-	for {
+	stealth.RunJitterLoop(ctx, stealth.JitterSpec{Base: interval, Spread: 0.2, Min: interval}, func(ctx context.Context) bool {
 		select {
-		case <-ctx.Done():
-			return
 		case <-p.closed:
-			return
-		case <-ticker.C:
+			return false
+		default:
 		}
-
 		p.sendHeartbeat()
 
 		timeout := p.heartbeatTimeout
@@ -249,12 +255,14 @@ func (p *Pipe) heartbeatLoop(ctx context.Context) {
 
 		if !p.peerPresent.Load() {
 
-			continue
+			return true
 		}
 		if time.Since(time.Unix(0, p.lastRecv.Load())) >= timeout {
 			p.fireDead()
+			return false
 		}
-	}
+		return true
+	})
 }
 
 func (p *Pipe) sendHeartbeat() {
@@ -273,7 +281,10 @@ func (p *Pipe) sendHeartbeat() {
 		opts = append(opts, lksdk.WithDataPublishDestination([]string{rid}))
 	}
 
-	_ = local.PublishDataPacket(lksdk.UserData(heartbeatPayload), opts...)
+	payload := make([]byte, 12+mrand.IntN(21))
+	copy(payload, "LKHB")
+	_, _ = rand.Read(payload[4:])
+	_ = local.PublishDataPacket(lksdk.UserData(payload), opts...)
 }
 
 func (p *Pipe) fireDead() {
@@ -423,6 +434,7 @@ func (p *Pipe) Stop(_ context.Context) error {
 		}
 		close(p.closed)
 	})
+	p.wg.Wait()
 	return nil
 }
 

@@ -8,12 +8,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	mrand "math/rand/v2"
 	"net"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/Esteviredzu/shampoore/internal/logging"
+	"github.com/Esteviredzu/shampoore/internal/net/stealth"
 	"github.com/Esteviredzu/shampoore/internal/transport"
 )
 
@@ -59,8 +61,8 @@ const (
 	maxConsecutiveResets = 8
 
 	keepaliveSendTimeout = 5 * time.Second
-	warmupPingInterval   = 250 * time.Millisecond
-	warmupPingDuration   = 2 * time.Second
+	warmupPingInterval   = 1500 * time.Millisecond
+	warmupPingDuration   = 5 * time.Second
 
 	warmupChunks = 8
 
@@ -93,7 +95,7 @@ type sentEntry struct {
 	inflightActive bool
 }
 
-var keepaliveInterval = 3 * time.Second
+var keepaliveInterval = 10 * time.Second
 
 var errSubflowReceiveStopped = errors.New("subflow receive stopped")
 
@@ -254,8 +256,10 @@ type BondConn struct {
 	closed    chan struct{}
 	wg        sync.WaitGroup
 
-	wgMu     sync.Mutex
-	stopping atomic.Bool
+	wgMu        sync.Mutex
+	stopping    atomic.Bool
+	warmupLimit uint32
+	nackWorkers chan struct{}
 }
 
 func (bc *BondConn) spawn(fn func()) bool {
@@ -398,6 +402,8 @@ func newBondConn(
 		failed:          make(chan struct{}),
 		readErr:         make(chan error, 1),
 		closed:          make(chan struct{}),
+		warmupLimit:     uint32(5 + mrand.IntN(8)),
+		nackWorkers:     make(chan struct{}, 2),
 	}
 	bc.maxPayload.Store(int64(maxPayload))
 
@@ -418,16 +424,13 @@ func newBondConn(
 	go bc.ackLoop()
 	bc.wg.Add(1)
 	go bc.tlpLoop()
-	bc.wg.Add(1)
-	go bc.keepaliveLoop()
+	for _, sf := range bc.sched.list() {
+		sf := sf
+		bc.wg.Add(1)
+		go bc.keepaliveSubflowLoop(sf)
+	}
 	bc.wg.Add(1)
 	go bc.superviseLoop()
-
-	bc.spawn(func() {
-		defer bc.wg.Done()
-		bc.sendKeepaliveAll(false)
-	})
-
 	return bc
 }
 
@@ -457,90 +460,72 @@ func (bc *BondConn) elapsedMs() uint32 {
 	return uint32(ms)
 }
 
-func (bc *BondConn) sendKeepaliveAll(markDead bool) {
-	if bc.ctx.Err() != nil || bc.isClosed() || bc.terminalErr() != nil {
+func (bc *BondConn) keepaliveSubflowLoop(sf *subflow) {
+	defer bc.wg.Done()
+	first := true
+	stealth.RunJitterLoopWakeDynamic(bc.ctx, func() stealth.JitterSpec {
+		if time.Since(bc.createdAt) < warmupPingDuration {
+			return stealth.JitterSpec{Base: warmupPingInterval, Spread: 0.2, Min: warmupPingInterval}
+		}
+		return stealth.JitterSpec{Base: keepaliveInterval, Spread: 0.25, Min: keepaliveInterval}
+	}, sf.probeWake, func(context.Context) bool {
+		if bc.isClosed() || bc.terminalErr() != nil {
+			return false
+		}
+		if first {
+			first = false
+			if stealth.SleepCtx(bc.ctx, warmupPingInterval) != nil {
+				return false
+			}
+		}
+		bc.sendKeepalive(sf, true)
+		return true
+	})
+}
+
+func (bc *BondConn) sendKeepalive(sf *subflow, markDead bool) {
+	if bc.ctx == nil || bc.ctx.Err() != nil || bc.isClosed() || bc.terminalErr() != nil || sf == nil {
+		return
+	}
+	if bc.sched.isDead(sf) {
+		now := time.Now().UnixNano()
+		if last := sf.lastProbe.Load(); last != 0 && now-last < int64(deadTubeProbeInterval) {
+			return
+		}
+	}
+	sf.lastProbe.Store(time.Now().UnixNano())
+	tube := sf.loadTube()
+	if tube == nil {
 		return
 	}
 	ack, ackSession := bc.outboundAck()
-	txMs := bc.elapsedMs()
-	subs := bc.sched.list()
-	if len(subs) == 0 {
+	frame := encodeControlFrame(controlPing, bc.session, ack, ackSession, encodePingArgs(sf.probeSeq.Add(1), bc.elapsedMs()))
+	ctx, cancel := context.WithTimeout(bc.ctx, keepaliveSendTimeout)
+	err := tube.Send(ctx, frame)
+	cancel()
+	if err != nil {
+		if markDead {
+			bc.markDead(sf, err)
+		}
+		if bc.logger != nil {
+			bc.logger.Debug("bond: keepalive on ", sf.name, " failed: ", err)
+		}
 		return
 	}
+	bc.sched.markProbeAlive(sf, bc.probeHold)
+}
 
+func (bc *BondConn) sendKeepaliveAll(markDead bool) {
 	var wg sync.WaitGroup
-	for _, sf := range subs {
+	for _, sf := range bc.sched.list() {
 		sf := sf
-		if bc.sched.isDead(sf) {
-
-			now := time.Now().UnixNano()
-			if last := sf.lastProbe.Load(); last != 0 && now-last < int64(deadTubeProbeInterval) {
-				continue
-			}
-		}
-		sf.lastProbe.Store(time.Now().UnixNano())
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			if bc.ctx.Err() != nil || bc.isClosed() || bc.terminalErr() != nil {
-				return
-			}
-			tube := sf.loadTube()
-			if tube == nil {
-				return
-			}
-			probeID := sf.probeSeq.Add(1)
-			frame := encodeControlFrame(controlPing, bc.session, ack, ackSession, encodePingArgs(probeID, txMs))
-			ctx, cancel := context.WithTimeout(bc.ctx, keepaliveSendTimeout)
-			err := tube.Send(ctx, frame)
-			cancel()
-			if err != nil {
-				if markDead {
-					bc.markDead(sf, err)
-				}
-				if bc.logger != nil {
-					bc.logger.Debug("bond: keepalive on ", sf.name, " failed: ", err)
-				}
-				return
-			}
-			bc.sched.markProbeAlive(sf, bc.probeHold)
+			bc.sendKeepalive(sf, markDead)
 		}()
 	}
 	wg.Wait()
-	bc.signalSched()
-	bc.signalSendWindow()
-}
-
-func (bc *BondConn) keepaliveLoop() {
-	defer bc.wg.Done()
-
-	warmupUntil := bc.createdAt.Add(warmupPingDuration)
-	interval := warmupPingInterval
-	if keepaliveInterval < interval {
-		interval = keepaliveInterval
-	}
-	timer := time.NewTimer(interval)
-	defer timer.Stop()
-
-	for {
-		select {
-		case <-bc.closed:
-			return
-		case <-bc.failed:
-			return
-		case <-bc.ctx.Done():
-			return
-		case <-timer.C:
-		}
-
-		bc.sendKeepaliveAll(true)
-
-		next := keepaliveInterval
-		if time.Now().Before(warmupUntil) && warmupPingInterval < next {
-			next = warmupPingInterval
-		}
-		timer.Reset(next)
-	}
 }
 
 func (bc *BondConn) fail(reason error) {
@@ -609,6 +594,9 @@ func (bc *BondConn) addSubflow(name string, tube tubeLike) bool {
 	bc.markAlive(sf)
 	bc.refreshMaxPayload()
 	bc.startSubflowLoops(sf)
+	if !bc.spawnTracked(func() { bc.sendKeepalive(sf, false) }) {
+		return false
+	}
 	bc.signalSched()
 	bc.signalSendWindow()
 	return true
@@ -635,8 +623,12 @@ func (bc *BondConn) swapTube(name string, tube tubeLike) bool {
 			continue
 		}
 		sf.swapTube(tube)
+		sf.lastProbe.Store(0)
 		sf.lastDataFail.Store(0)
 		bc.markAlive(sf)
+		if !bc.spawnTracked(func() { bc.sendKeepalive(sf, false) }) {
+			return false
+		}
 		if sf.readerOn.CompareAndSwap(false, true) {
 			bc.readers.Add(1)
 			if !bc.spawn(func() { bc.readLoop(sf) }) {
@@ -1605,22 +1597,19 @@ func (bc *BondConn) missingSeqs() []uint32 {
 func (bc *BondConn) nackLoop() {
 	defer bc.wg.Done()
 
-	ticker := time.NewTicker(bc.nackInterval)
-	defer ticker.Stop()
-
-	for {
+	stealth.RunJitterLoopWake(bc.ctx, stealth.JitterSpec{Base: bc.nackInterval, Spread: 0.15, Min: bc.nackInterval * 3 / 4}, bc.nackSignal, func(context.Context) bool {
 		select {
 		case <-bc.closed:
-			return
+			return false
 		case <-bc.failed:
-			return
+			return false
 		case <-bc.ctx.Done():
-			return
-		case <-bc.nackSignal:
-		case <-ticker.C:
+			return false
+		default:
 		}
 		bc.sendNack()
-	}
+		return true
+	})
 }
 
 func (bc *BondConn) sendNack() {
@@ -1660,23 +1649,19 @@ func (bc *BondConn) sendNack() {
 func (bc *BondConn) ackLoop() {
 	defer bc.wg.Done()
 
-	ticker := time.NewTicker(ackDelayMax)
-	defer ticker.Stop()
-
-	for {
+	stealth.RunJitterLoopWake(bc.ctx, stealth.JitterSpec{Base: ackDelayMax / 2, Spread: 0.2, Min: ackDelayMax / 4, Max: ackDelayMax}, bc.ackSignal, func(context.Context) bool {
 		select {
 		case <-bc.closed:
-			return
+			return false
 		case <-bc.failed:
-			return
+			return false
 		case <-bc.ctx.Done():
-			return
-		case <-bc.ackSignal:
-			bc.sendAckFrame()
-		case <-ticker.C:
-			bc.sendAckFrame()
+			return false
+		default:
 		}
-	}
+		bc.sendAckFrame()
+		return true
+	})
 }
 
 func (bc *BondConn) buildSackSnapshot() (highestRecv uint32, ranges []sackRange, pending bool) {
@@ -1752,21 +1737,18 @@ func (bc *BondConn) sendAckFrame() {
 func (bc *BondConn) tlpLoop() {
 	defer bc.wg.Done()
 
-	ticker := time.NewTicker(tlpCheckInterval)
-	defer ticker.Stop()
-
-	for {
+	stealth.RunJitterLoop(bc.ctx, stealth.JitterSpec{Base: tlpCheckInterval, Spread: 0.2, Min: tlpCheckInterval / 2}, func(context.Context) bool {
 		select {
 		case <-bc.closed:
-			return
+			return false
 		case <-bc.failed:
-			return
+			return false
 		case <-bc.ctx.Done():
-			return
-		case <-ticker.C:
+		default:
 		}
 		bc.checkSpeculativeTLP()
-	}
+		return true
+	})
 }
 
 func (bc *BondConn) checkSpeculativeTLP() {
@@ -1835,8 +1817,14 @@ func (bc *BondConn) handleNack(seqs []uint32) {
 	if len(seqs) == 0 || bc.terminalErr() != nil || bc.isClosed() || bc.ctx.Err() != nil {
 		return
 	}
+	select {
+	case bc.nackWorkers <- struct{}{}:
+	default:
+		return
+	}
 	bc.spawn(func() {
 		defer bc.wg.Done()
+		defer func() { <-bc.nackWorkers }()
 		now := time.Now()
 		retransmitted := 0
 		for _, seq := range seqs {
@@ -2028,7 +2016,7 @@ func (bc *BondConn) WriteContext(ctx context.Context, p []byte) (int, error) {
 
 func (bc *BondConn) enqueue(ctx context.Context, chunk queuedChunk, deadline time.Time) error {
 
-	if chunk.kind == chunkPrimary && (chunk.seq == 0 || (chunk.seq < warmupChunks && !bc.sched.anyConfirmed())) {
+	if chunk.kind == chunkPrimary && (chunk.seq == 0 || (chunk.seq < bc.warmupLimit && !bc.sched.anyConfirmed())) {
 		return bc.enqueueFirst(ctx, chunk, deadline)
 	}
 	if len(chunk.data) <= smallDatagramBytes {
@@ -2137,7 +2125,7 @@ func (bc *BondConn) enqueueChunk(ctx context.Context, chunk queuedChunk, deadlin
 		default:
 		}
 
-		if sf := bc.sched.pickDelayAware(len(chunk.data), bc.maxReorder, chunk.seq < warmupChunks); sf != nil {
+		if sf := bc.sched.pickDelayAware(len(chunk.data), bc.maxReorder, chunk.seq < bc.warmupLimit); sf != nil {
 			if chunk.kind == chunkPrimary {
 				sf.queuedBytes.Add(int64(len(chunk.data)))
 			}

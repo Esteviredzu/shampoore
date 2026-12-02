@@ -12,6 +12,7 @@ import (
 	"github.com/Esteviredzu/shampoore/internal/logging"
 	"github.com/Esteviredzu/shampoore/internal/multiplexing"
 	"github.com/Esteviredzu/shampoore/internal/multiplexing/tunnel"
+	"github.com/Esteviredzu/shampoore/internal/net/stealth"
 	"github.com/Esteviredzu/shampoore/internal/transport"
 )
 
@@ -79,6 +80,7 @@ func newMultiServer(
 		muxCfg: tunnel.Config{
 			FlushThreshold: eff.Int("mux_flush_threshold", 12000),
 			FlushInterval:  time.Duration(eff.Int("mux_flush_ms", 20)) * time.Millisecond,
+			FlushJitter:    time.Duration(eff.Int("mux_flush_jitter_ms", 10)) * time.Millisecond,
 			Registry:       registry,
 		},
 		sessions: make(map[string]*multiSession),
@@ -248,12 +250,7 @@ func (m *MultiServer) startSession(ctx context.Context, userID string) {
 		}()
 
 		waitRetry := func() bool {
-			select {
-			case <-sessionCtx.Done():
-				return false
-			case <-time.After(sessionRetryDelay):
-				return true
-			}
+			return stealth.SleepCtx(sessionCtx, stealth.Jitter(stealth.JitterSpec{Base: sessionRetryDelay, Spread: 0.25, Min: sessionRetryDelay})) == nil
 		}
 
 		for {

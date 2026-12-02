@@ -491,8 +491,6 @@ func TestFirstChunkFansOutAcrossAllSubflows(t *testing.T) {
 	)
 	defer func() { _ = bc.Close() }()
 
-	bc.sendKeepaliveAll(false)
-
 	if _, err := bc.Write([]byte("first")); err != nil {
 		t.Fatalf("write first chunk: %v", err)
 	}

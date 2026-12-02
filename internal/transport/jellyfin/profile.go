@@ -66,19 +66,19 @@ func defaultProfile() httpstream.MimicProfile {
 			Mode: httpstream.PlaceHeader,
 			Name: sessionHeader,
 		},
-		MaxStreamBytes:    256 << 20,
-		MaxStreamDuration: 30 * time.Minute,
+		MaxStreamBytes:    288 << 20,
+		MaxStreamDuration: 36 * time.Minute,
 
 		DownlinkReplayBytes: 16 << 20,
-		AckInterval:         500 * time.Millisecond,
+		AckInterval:         12 * time.Second,
 		MaxUplinkInflight:   2,
-		Padding:             httpstream.Padding{MinPad: 64, MaxPad: 512, TargetBuckets: []int{560, 1536, 4096, 16384, 65536}},
+		Padding:             httpstream.Padding{MinPad: 64, MaxPad: 512},
 		UplinkBatchWindow:   15 * time.Millisecond,
 		MaxUplinkBatchBytes: 32 << 10,
 		DecoyRequests: []httpstream.DecoySpec{{
 			Paths:       []string{"/System/Endpoint", "/SyncPlay/List"},
-			IntervalMin: 12 * time.Second,
-			IntervalMax: 25 * time.Second,
+			IntervalMin: 30 * time.Second,
+			IntervalMax: 90 * time.Second,
 		}},
 	}
 }

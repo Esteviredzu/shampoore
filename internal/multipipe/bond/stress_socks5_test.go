@@ -235,7 +235,11 @@ func TestBondStreamsThirtyMegabytesWhileATubeIsCutAndReconnected(t *testing.T) {
 		time.Sleep(20 * time.Millisecond)
 	}
 	if revived.Received() == 0 {
-		t.Fatal("the reconnected tube never carried data again")
+		var states []string
+		for _, sf := range live.sched.list() {
+			states = append(states, fmt.Sprintf("%s{dead=%t confirmed=%t q=%d sent=%d gen=%d errors=%d}", sf.name, live.sched.isDead(sf), sf.confirmed.Load(), len(sf.queue), sf.sentBytes.Load(), sf.generation(), sf.errorCount.Load()))
+		}
+		t.Fatalf("the reconnected tube never carried data again (subflows=%v)", states)
 	}
 
 	again := dialViaSOCKS5(t, socksAddr, host, port)

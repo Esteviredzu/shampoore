@@ -49,7 +49,7 @@ func TestSetDecoyDirLoadsShape(t *testing.T) {
 	if shape.Padding.MinTotalBytes != 4096 || !shape.Padding.On() {
 		t.Fatalf("padding = %+v", shape.Padding)
 	}
-	if shape.Pulse.PingIntervalMs != 1500 || shape.Pulse.ReadIdleMs != 2500 {
+	if shape.Pulse.PingIntervalMs != 1500 || shape.Pulse.ReadIdleMs != 4500 {
 		t.Fatalf("pulse = %+v", shape.Pulse)
 	}
 	if shape.Rate.MaxRateKBps != 64 || shape.Rate.BurstBytes != 8192 {
@@ -96,7 +96,7 @@ func TestDecoyTickFramesMatchShape(t *testing.T) {
 	s.tickDelay = func() time.Duration { return 5 * time.Millisecond }
 	srv := newTestServer(t, s)
 
-	conn, _, err := dialWithProtocols(t, streamURL(srv, "guarded-room"), nil)
+	conn, _, err := dialWithProtocols(t, streamURL(srv, ""), nil)
 	if err != nil {
 		t.Fatalf("dial: %v", err)
 	}
@@ -106,8 +106,8 @@ func TestDecoyTickFramesMatchShape(t *testing.T) {
 		if err != nil {
 			t.Fatalf("read %d: %v", i, err)
 		}
-		if len(data) < 4096 || len(data) > 4159 {
-			t.Fatalf("frame %d = %d bytes, outside the profile target 4096..4159", i, len(data))
+		if len(data) == 0 || len(data) >= 4096 {
+			t.Fatalf("frame %d = %d bytes; JSON tick should not have whitespace padding", i, len(data))
 		}
 		var tick Tick
 		if err := json.Unmarshal(data, &tick); err != nil {
@@ -128,7 +128,7 @@ func TestDecoyFeedRespectsRateLimit(t *testing.T) {
 	s.tickDelay = func() time.Duration { return time.Millisecond }
 	srv := newTestServer(t, s)
 
-	conn, _, err := dialWithProtocols(t, streamURL(srv, "guarded-room"), nil)
+	conn, _, err := dialWithProtocols(t, streamURL(srv, ""), nil)
 	if err != nil {
 		t.Fatalf("dial: %v", err)
 	}
@@ -160,7 +160,7 @@ func TestDecoyReadLimitUsesShape(t *testing.T) {
 	s.tickDelay = func() time.Duration { return 10 * time.Millisecond }
 	srv := newTestServer(t, s)
 
-	conn, _, err := dialWithProtocols(t, streamURL(srv, "guarded-room"), nil)
+	conn, _, err := dialWithProtocols(t, streamURL(srv, ""), nil)
 	if err != nil {
 		t.Fatalf("dial: %v", err)
 	}

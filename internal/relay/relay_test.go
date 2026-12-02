@@ -32,7 +32,7 @@ func TestRelayPasswordAndBroadcast(t *testing.T) {
 
 	if _, resp, err := dialRelay(t, srv, "room", "wrong"); err == nil {
 		t.Fatal("wrong password was accepted")
-	} else if resp == nil || resp.StatusCode != http.StatusUnauthorized {
+	} else if resp == nil || resp.StatusCode != http.StatusNotFound {
 		t.Fatalf("wrong password status = %v", resp)
 	}
 

@@ -11,6 +11,9 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/Esteviredzu/shampoore/internal/net/stealth"
+	"github.com/Esteviredzu/shampoore/internal/net/utlsdial"
 )
 
 const (
@@ -25,6 +28,9 @@ const (
 	feedJitter      = 0.0015
 	feedNewsLimit   = 5
 	maxFeedNews     = 12
+
+	feedUserAgent      = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36"
+	feedAcceptLanguage = "en-US,en;q=0.9"
 )
 
 var defaultSymbols = []string{"BTCUSDT", "ETHUSDT", "SOLUSDT"}
@@ -56,11 +62,10 @@ type MarketSnapshot struct {
 }
 
 type Tick struct {
-	Type      string     `json:"type"`
-	TS        int64      `json:"ts"`
-	Quotes    []Quote    `json:"quotes"`
-	News      []NewsItem `json:"news,omitempty"`
-	Simulated bool       `json:"simulated,omitempty"`
+	Type   string     `json:"type"`
+	TS     int64      `json:"ts"`
+	Quotes []Quote    `json:"quotes"`
+	News   []NewsItem `json:"news,omitempty"`
 }
 
 type FeedOptions struct {
@@ -107,7 +112,8 @@ func NewFeed(opts FeedOptions) *Feed {
 		f.interval = DefaultFeedInterval
 	}
 	if f.client == nil {
-		f.client = &http.Client{Timeout: feedHTTPTimeout}
+		session := stealth.NewSession(stealth.SessionConfig{Profile: utlsdial.ProfileChrome})
+		f.client = session.HTTPClient(stealth.HTTPClientOptions{Timeout: feedHTTPTimeout})
 	}
 	if len(f.symbols) == 0 {
 		f.symbols = append([]string(nil), defaultSymbols...)
@@ -143,16 +149,25 @@ func (f *Feed) Start(ctx context.Context) {
 
 func (f *Feed) run(ctx context.Context) {
 	f.Refresh(ctx)
-	ticker := time.NewTicker(f.interval)
-	defer ticker.Stop()
+	timer := time.NewTimer(feedDelay(f.interval))
+	defer timer.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-ticker.C:
+		case <-timer.C:
 			f.Refresh(ctx)
+			timer.Reset(feedDelay(f.interval))
 		}
 	}
+}
+
+func feedDelay(interval time.Duration) time.Duration {
+	if interval <= 0 {
+		interval = DefaultFeedInterval
+	}
+	jitter := time.Duration(rand.Int64N(int64(interval/5) + 1))
+	return interval + jitter
 }
 
 func (f *Feed) Refresh(ctx context.Context) {
@@ -222,10 +237,9 @@ func (f *Feed) Tick() Tick {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	tick := Tick{
-		Type:      "tick",
-		TS:        f.now().UTC().Unix(),
-		Quotes:    append([]Quote(nil), f.snapshot.Quotes...),
-		Simulated: f.snapshot.Simulated,
+		Type:   "tick",
+		TS:     f.now().UTC().Unix(),
+		Quotes: append([]Quote(nil), f.snapshot.Quotes...),
 	}
 	if len(f.snapshot.News) > 0 {
 		idx := f.tickIdx % len(f.snapshot.News)
@@ -269,7 +283,10 @@ func (f *Feed) fetchQuotes(ctx context.Context) []Quote {
 		return nil
 	}
 	req.Header.Set("Accept", "application/json")
-	req.Header.Set("User-Agent", "Mozilla/5.0 (compatible; shampoore-relay/1.0)")
+	req.Header.Set("Accept-Language", feedAcceptLanguage)
+	req.Header.Set("User-Agent", feedUserAgent)
+	req.Header.Set("Cache-Control", "no-cache")
+	req.Header.Set("Pragma", "no-cache")
 
 	resp, err := f.client.Do(req)
 	if err != nil {
@@ -314,7 +331,10 @@ func (f *Feed) fetchNews(ctx context.Context) []NewsItem {
 		return nil
 	}
 	req.Header.Set("Accept", "application/rss+xml, application/xml, text/xml")
-	req.Header.Set("User-Agent", "Mozilla/5.0 (compatible; shampoore-relay/1.0)")
+	req.Header.Set("Accept-Language", feedAcceptLanguage)
+	req.Header.Set("User-Agent", feedUserAgent)
+	req.Header.Set("Cache-Control", "no-cache")
+	req.Header.Set("Pragma", "no-cache")
 
 	resp, err := f.client.Do(req)
 	if err != nil {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"sync"
 	"time"
 
@@ -417,6 +418,15 @@ func (m *Mux) Start(ctx context.Context) error {
 	for i := range secured {
 		i := i
 		go func() {
+			if i > 0 {
+				delay := 300*time.Millisecond + time.Duration(rand.Int64N(int64(1200*time.Millisecond)))
+				select {
+				case <-runCtx.Done():
+					results <- startResult{idx: i, err: runCtx.Err()}
+					return
+				case <-time.After(delay):
+				}
+			}
 			begin := time.Now()
 			err := secured[i].Start(runCtx)
 			if err == nil && logger != nil {
@@ -480,6 +490,7 @@ wait:
 	cfg := tunnel.Config{
 		FlushThreshold: aggregate,
 		FlushInterval:  20 * time.Millisecond,
+		FlushJitter:    10 * time.Millisecond,
 		UserID:         userID,
 		ExitNodeID:     exitNodeID,
 	}

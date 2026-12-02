@@ -14,6 +14,7 @@ import (
 
 	mrand "math/rand/v2"
 
+	"github.com/Esteviredzu/shampoore/internal/net/stealth"
 	"github.com/Esteviredzu/shampoore/internal/net/utlsdial"
 )
 
@@ -88,6 +89,8 @@ type MimicProfile struct {
 	MaxStreamDuration time.Duration `json:"max_stream_duration,omitempty"`
 	MaxStreamBytes    int           `json:"max_stream_bytes,omitempty"`
 
+	RangeSupport bool `json:"range_support,omitempty"`
+
 	TargetChunkMin int           `json:"target_chunk_min,omitempty"`
 	TargetChunkMax int           `json:"target_chunk_max,omitempty"`
 	IdlePauseMin   time.Duration `json:"idle_pause_min,omitempty"`
@@ -128,10 +131,10 @@ func (p MimicProfile) Normalize() MimicProfile {
 		out.AckHeader = defaultAckHeader
 	}
 	if out.MaxStreamDuration <= 0 {
-		out.MaxStreamDuration = 10 * time.Minute
+		out.MaxStreamDuration = 12 * time.Minute
 	}
 	if out.MaxStreamBytes <= 0 {
-		out.MaxStreamBytes = 32 << 20
+		out.MaxStreamBytes = 36 << 20
 	}
 	if out.TargetChunkMin <= 0 {
 		out.TargetChunkMin = 16 << 10
@@ -143,10 +146,10 @@ func (p MimicProfile) Normalize() MimicProfile {
 		out.TargetChunkMax = out.TargetChunkMin
 	}
 	if out.IdlePauseMin <= 0 {
-		out.IdlePauseMin = 100 * time.Millisecond
+		out.IdlePauseMin = 150 * time.Millisecond
 	}
 	if out.IdlePauseMax <= 0 {
-		out.IdlePauseMax = 500 * time.Millisecond
+		out.IdlePauseMax = 900 * time.Millisecond
 	}
 	if out.IdlePauseMax < out.IdlePauseMin {
 		out.IdlePauseMax = out.IdlePauseMin
@@ -204,6 +207,16 @@ func (p MimicProfile) Normalize() MimicProfile {
 			out.DownlinkSpecs[i].Method = http.MethodGet
 		}
 		out.DownlinkSpecs[i].Method = strings.ToUpper(strings.TrimSpace(out.DownlinkSpecs[i].Method))
+	}
+	if !out.RangeSupport {
+
+		out.RangeSupport = true
+		for _, spec := range out.DownlinkSpecs {
+			if strings.TrimSpace(spec.Headers["Range"]) != "" {
+				out.RangeSupport = false
+				break
+			}
+		}
 	}
 	for i := range out.UplinkSpecs {
 		if strings.TrimSpace(out.UplinkSpecs[i].Method) == "" {
@@ -365,10 +378,12 @@ func (p Padding) PadLen(size int) int {
 	if p.MaxPad <= 0 {
 		return 0
 	}
-	if p.MaxPad <= p.MinPad {
-		return p.MinPad
-	}
-	return p.MinPad + mrand.IntN(p.MaxPad-p.MinPad+1)
+	return stealth.NewPacketShaper(stealth.SizeProfile{
+		MinBytes:        size + p.MinPad,
+		SmallPadMax:     p.MaxPad,
+		LargePadMax:     p.MaxPad,
+		TargetMeanBytes: size + 1,
+	}).PadLen(size)
 }
 
 func (spec RequestSpec) WrapUplinkBody(frame []byte) (string, []byte, error) {

@@ -48,6 +48,7 @@ func BuildRuntime(
 	rt.SessionServer = res.SessionServer
 	rt.MuxConfig = MuxConfig{
 		FlushMs:        eff.Int("mux_flush_ms", 20),
+		FlushJitterMs:  eff.Int("mux_flush_jitter_ms", 10),
 		FlushThreshold: eff.Int("mux_flush_threshold", 12000),
 		UserID:         s.UserID,
 		ExitNodeID:     s.ExitNodeID,

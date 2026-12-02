@@ -32,7 +32,14 @@ var errPeerClosed = errors.New("httpstream: peer closed session")
 
 var requestTimeout = httpRequestLimit
 
-var downlinkAckMinInterval = 100 * time.Millisecond
+const (
+	downlinkAckWatermark         = 1 << 20
+	downlinkAckUrgentMinInterval = 15 * time.Millisecond
+	downlinkAckCoalesceMin       = 10 * time.Millisecond
+	downlinkAckCoalesceMax       = 20 * time.Millisecond
+)
+
+var downlinkAckMinInterval = 40 * time.Millisecond
 
 type outboundMsg struct {
 	data []byte
@@ -52,6 +59,7 @@ type Client struct {
 	sid     [16]byte
 
 	httpClient *http.Client
+	fp         utlsdial.Fingerprint
 
 	stateMu sync.Mutex
 	ctx     context.Context
@@ -73,8 +81,10 @@ type Client struct {
 	resetPending atomic.Bool
 	wake         chan struct{}
 
-	ackWake   chan struct{}
-	lastAckAt atomic.Int64
+	ackWake          chan struct{}
+	ackUrgent        chan struct{}
+	lastAckAt        atomic.Int64
+	downlinkAckBytes atomic.Int64
 
 	dlMu     sync.Mutex
 	dlCancel context.CancelFunc
@@ -109,8 +119,9 @@ func NewClient(profile MimicProfile, cfg ClientConfig) (*Client, error) {
 	}
 
 	httpClient := cfg.HTTPClient
+	fp := utlsdial.Resolve(utlsdial.Profile(profile.UTLSProfile)).WithALPN(utlsdial.HTTP1ALPN)
 	if httpClient == nil {
-		tr := utlsdial.NewHTTPTransport(utlsdial.Profile(profile.UTLSProfile))
+		tr := utlsdial.NewHTTP1TransportFP(fp)
 		httpClient = &http.Client{Transport: tr}
 	}
 
@@ -132,10 +143,12 @@ func NewClient(profile MimicProfile, cfg ClientConfig) (*Client, error) {
 		info:       info,
 		sid:        sid,
 		httpClient: httpClient,
+		fp:         fp,
 		sendCh:     make(chan outboundMsg, sendQueueCap),
 		recvCh:     make(chan recvItem, recvQueueCap),
 		wake:       make(chan struct{}, 1),
 		ackWake:    make(chan struct{}, 1),
+		ackUrgent:  make(chan struct{}, 1),
 	}
 	c.epoch.Store(1)
 	c.downlinkNext.Store(1)
@@ -554,7 +567,7 @@ func (c *Client) sendUplinkFrame(ctx context.Context, seq uint64, frame []byte, 
 			req.Header.Set("Accept", "*/*")
 		}
 		if req.Header.Get("User-Agent") == "" {
-			req.Header.Set("User-Agent", utlsdial.UserAgent(utlsdial.Profile(c.profile.UTLSProfile)))
+			req.Header.Set("User-Agent", c.fp.UA)
 		}
 		if contentType != "" && (spec.ContentType != "" || req.Header.Get("Content-Type") == "") {
 			req.Header.Set("Content-Type", contentType)
@@ -730,7 +743,7 @@ func (c *Client) downlinkStream(ctx context.Context) error {
 		req.Header.Set("Accept", "application/octet-stream")
 	}
 	if req.Header.Get("User-Agent") == "" {
-		req.Header.Set("User-Agent", utlsdial.UserAgent(utlsdial.Profile(c.profile.UTLSProfile)))
+		req.Header.Set("User-Agent", c.fp.UA)
 	}
 	if err := c.profile.applySessionToken(req, token); err != nil {
 		return err
@@ -868,7 +881,7 @@ func (c *Client) pollOnce(ctx context.Context) (bool, error) {
 		req.Header.Set("Accept", "application/octet-stream")
 	}
 	if req.Header.Get("User-Agent") == "" {
-		req.Header.Set("User-Agent", utlsdial.UserAgent(utlsdial.Profile(c.profile.UTLSProfile)))
+		req.Header.Set("User-Agent", c.fp.UA)
 	}
 	if err := c.profile.applySessionToken(req, token); err != nil {
 		return false, err
@@ -985,7 +998,7 @@ func (c *Client) deliverDownlink(frame decodedFrame) error {
 	c.ctr.MessagesRecv.Add(int64(len(frame.Messages)))
 	c.ctr.FramesRecv.Add(1)
 	c.clearReset()
-	c.noteDownlinkProgress()
+	c.noteDownlinkProgress(framePayloadLen(frame.Messages))
 	return nil
 }
 
@@ -1018,43 +1031,151 @@ func (c *Client) pause(ctx context.Context) {
 	}
 }
 
+func jitterDuration(d time.Duration) time.Duration {
+	if d <= 0 {
+		return d
+	}
+	return d + time.Duration(mrand.Int64N(int64(d/4)+1))
+}
+
 func (c *Client) ackLoop(ctx context.Context, _ context.Context) {
 	defer c.wg.Done()
-	ticker := time.NewTicker(c.cfg.AckInterval)
-	defer ticker.Stop()
+	timer := time.NewTimer(jitterDuration(c.cfg.AckInterval))
+	defer timer.Stop()
+	resetTimer := func() {
+		if !timer.Stop() {
+			select {
+			case <-timer.C:
+			default:
+			}
+		}
+		timer.Reset(jitterDuration(c.cfg.AckInterval))
+	}
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-ticker.C:
+		case <-c.ackUrgent:
+			if !c.waitUrgentAckGuard(ctx) {
+				return
+			}
+			drainAckWake(c.ackWake)
+			drainAckWake(c.ackUrgent)
 			c.sendAck(ctx)
+			resetTimer()
+		case <-timer.C:
+			c.sendAck(ctx)
+			resetTimer()
 		case <-c.ackWake:
+			if c.downlinkAckBytes.Load() >= downlinkAckWatermark {
+				if !c.waitUrgentAckGuard(ctx) {
+					return
+				}
+			} else {
+				urgent, ok := c.waitNormalAck(ctx)
+				if !ok {
+					return
+				}
+				if urgent && !c.waitUrgentAckGuard(ctx) {
+					return
+				}
+			}
+			drainAckWake(c.ackWake)
+			drainAckWake(c.ackUrgent)
 			c.sendAck(ctx)
+			resetTimer()
+		}
+	}
+}
+
+func (c *Client) waitNormalAck(ctx context.Context) (urgent bool, ok bool) {
+	delay := randomInterval(downlinkAckCoalesceMin, downlinkAckCoalesceMax)
+	if interval := downlinkAckMinInterval; interval > 0 {
+		if last := c.lastAckAt.Load(); last != 0 {
+			remaining := time.Unix(0, last).Add(interval).Sub(time.Now())
+			if remaining > delay {
+				delay = remaining
+			}
+		}
+	}
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false, false
+	case <-c.ackUrgent:
+		return true, true
+	case <-timer.C:
+		return false, true
+	}
+}
+
+func (c *Client) waitUrgentAckGuard(ctx context.Context) bool {
+	last := c.lastAckAt.Load()
+	if last == 0 {
+		return true
+	}
+	guard := jitterDuration(downlinkAckUrgentMinInterval)
+	remaining := time.Unix(0, last).Add(guard).Sub(time.Now())
+	if remaining <= 0 {
+		return true
+	}
+	timer := time.NewTimer(remaining)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
+	}
+}
+
+func randomInterval(min, max time.Duration) time.Duration {
+	if max <= min {
+		return min
+	}
+	return min + time.Duration(mrand.Int64N(int64(max-min)+1))
+}
+
+func drainAckWake(wake <-chan struct{}) {
+	for {
+		select {
+		case <-wake:
+		default:
+			return
 		}
 	}
 }
 
 func (c *Client) sendAck(ctx context.Context) {
+	c.downlinkAckBytes.Swap(0)
 	c.lastAckAt.Store(time.Now().UnixNano())
 	if err := c.sendControl(ctx, frameKeepAlive); err != nil && ctx.Err() == nil && c.logger != nil {
 		c.logger.Debug("httpstream: keepalive failed: ", err)
 	}
 }
 
-func (c *Client) noteDownlinkProgress() {
-	if interval := downlinkAckMinInterval; interval > 0 {
-		if last := c.lastAckAt.Load(); last != 0 && time.Since(time.Unix(0, last)) < interval {
-			return
-		}
+func (c *Client) noteDownlinkProgress(bytes int) {
+	if bytes > 0 {
+		c.downlinkAckBytes.Add(int64(bytes))
+	}
+	urgent := c.downlinkAckBytes.Load() >= downlinkAckWatermark
+	wake := c.ackWake
+	if urgent {
+		wake = c.ackUrgent
 	}
 	select {
-	case c.ackWake <- struct{}{}:
+	case wake <- struct{}{}:
 	default:
 	}
 }
 
 func (c *Client) sendControl(ctx context.Context, kind frameKind) error {
-	frame := encodeFrame(kind, c.sid, c.epoch.Load(), 0, c.downlinkCursor.Load(), nil, 0)
+	pad := 0
+	if kind == frameKeepAlive {
+		pad = keepAlivePad(c.profile.Padding)
+	}
+	frame := encodeFrame(kind, c.sid, c.epoch.Load(), 0, c.downlinkCursor.Load(), nil, pad)
 	return c.sendUplinkFrame(ctx, 0, frame, 0, 0)
 }
 
@@ -1111,7 +1232,7 @@ func (c *Client) decoyOnce(ctx context.Context, spec DecoySpec) {
 		req.Header.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
 	}
 	if req.Header.Get("User-Agent") == "" {
-		req.Header.Set("User-Agent", utlsdial.UserAgent(utlsdial.Profile(c.profile.UTLSProfile)))
+		req.Header.Set("User-Agent", c.fp.UA)
 	}
 	resp, err := c.httpClient.Do(req)
 	if err != nil {

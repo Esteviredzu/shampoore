@@ -64,7 +64,7 @@ func (a *API) nodeSync(w http.ResponseWriter, r *http.Request) {
 	}
 	secret := nodeSecret(r)
 	if secret == "" {
-		w.Header().Set("WWW-Authenticate", `Bearer realm="shampoore-node"`)
+		w.Header().Set("WWW-Authenticate", `Bearer realm="api"`)
 		writeErr(w, http.StatusUnauthorized, fmt.Errorf("node secret is required"))
 		return
 	}

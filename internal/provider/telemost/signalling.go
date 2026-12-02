@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"net"
 	"net/http"
 	"net/url"
@@ -19,12 +20,13 @@ import (
 
 	"github.com/Esteviredzu/shampoore/internal/core/channel/vp8"
 	"github.com/Esteviredzu/shampoore/internal/logging"
+	"github.com/Esteviredzu/shampoore/internal/net/stealth"
 	"github.com/Esteviredzu/shampoore/internal/net/utlsdial"
 	"github.com/Esteviredzu/shampoore/internal/netdial"
 )
 
 const (
-	wsPingPeriod       = 5 * time.Second
+	wsPingPeriod       = 10 * time.Second
 	wsWriteTimeout     = 10 * time.Second
 	wsHandshakeTimeout = 15 * time.Second
 	disconnectGrace    = 5 * time.Second
@@ -330,13 +332,18 @@ func (s *signaling) connectWS(ctx context.Context) error {
 		}
 	}
 
-	profile := utlsdial.Profile(s.cfg.UTLSProfile)
-	ua := utlsdial.UserAgent(profile)
+	sess := s.boot.sess
+	if sess == nil {
+		sess = stealth.NewSession(stealth.SessionConfig{Profile: desktopProfile(s.cfg.UTLSProfile), AcceptLanguage: telemostAcceptLanguage})
+		s.boot.sess = sess
+	}
+	fp := sess.Fingerprint()
+	ua := sess.Meta().UserAgent
 	addr := net.JoinHostPort(u.Hostname(), port)
 
 	var conn net.Conn
 	if u.Scheme == "wss" {
-		conn, err = utlsdial.DialContext(ctx, "tcp", addr, u.Hostname(), utlsdial.WebSocketALPN, profile)
+		conn, err = utlsdial.DialContextFP(ctx, "tcp", addr, u.Hostname(), utlsdial.WebSocketALPN, fp)
 	} else {
 		dialer := &net.Dialer{Timeout: wsHandshakeTimeout, Control: netdial.Control}
 		conn, err = dialer.DialContext(ctx, "tcp", addr)
@@ -371,6 +378,9 @@ func (s *signaling) connectWS(ctx context.Context) error {
 
 	header := http.Header{}
 	header.Set("User-Agent", ua)
+	for key, values := range sess.WSHeaders(s.boot.info.MediaServerURL, nil) {
+		header[key] = values
+	}
 	header.Set("Origin", pageOrigin)
 	header.Set("Referer", pageOrigin+"/")
 	if s.boot.jar != nil {
@@ -460,6 +470,9 @@ func (s *signaling) Run(ctx context.Context) error {
 		return err
 	}
 	defer s.closeWS()
+	if err := stealth.SleepCtx(dialCtx, stealth.Jitter(stealth.JitterSpec{Base: 375 * time.Millisecond, Spread: 0.6, Min: 150 * time.Millisecond, Max: 600 * time.Millisecond})); err != nil {
+		return err
+	}
 
 	if err := s.sendHello(); err != nil {
 		return fmt.Errorf("telemost: send hello: %w", err)
@@ -496,13 +509,13 @@ func (s *signaling) Run(ctx context.Context) error {
 }
 
 func (s *signaling) pingLoop(ctx context.Context) {
-	t := time.NewTicker(wsPingPeriod)
-	defer t.Stop()
+	timer := time.NewTimer(telemostPingDelay())
+	defer timer.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-t.C:
+		case <-timer.C:
 			err := s.wsSend(map[string]any{
 				"uid":  newUUID(),
 				"ping": map[string]any{},
@@ -514,8 +527,14 @@ func (s *signaling) pingLoop(ctx context.Context) {
 				}
 				return
 			}
+			timer.Reset(telemostPingDelay())
 		}
 	}
+}
+
+func telemostPingDelay() time.Duration {
+
+	return wsPingPeriod + time.Duration(rand.Int64N(int64(8*time.Second)+1))
 }
 
 func (s *signaling) sendHello() error {
@@ -554,8 +573,8 @@ func (s *signaling) sendHello() error {
 			"sdkInfo": map[string]any{
 				"implementation": "browser",
 				"version":        s.cfg.SDKVersion,
-				"userAgent":      utlsdial.UserAgent(utlsdial.Profile(s.cfg.UTLSProfile)),
-				"hwConcurrency":  8,
+				"userAgent":      s.boot.ua,
+				"hwConcurrency":  telemostConcurrency(s.boot.sess),
 			},
 			"sdkInitializationId":    newUUID(),
 			"disablePublisher":       false,
@@ -564,6 +583,13 @@ func (s *signaling) sendHello() error {
 		},
 	}
 	return s.wsSend(hello)
+}
+
+func telemostConcurrency(sess *stealth.Session) int {
+	if sess == nil || sess.Meta().HWConcurrency <= 0 {
+		return 8
+	}
+	return sess.Meta().HWConcurrency
 }
 
 func (s *signaling) handleMessage(raw []byte) error {
@@ -710,11 +736,11 @@ func (s *signaling) initPeerConnections(ice []ICEServer) error {
 		return err
 	}
 
-	trackID := "video-" + s.boot.info.PeerID
-	streamID := "shampoore-" + s.boot.info.PeerID
+	trackID := "video-" + newUUID()
+	streamID := newUUID()
 	if s.cfg.UseSharing {
-		trackID = "screen-" + s.boot.info.PeerID
-		streamID = "shampoore-screen-" + s.boot.info.PeerID
+		trackID = "screen-" + newUUID()
+		streamID = newUUID()
 	}
 	videoTrack, err := webrtc.NewTrackLocalStaticSample(
 		webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeVP8},

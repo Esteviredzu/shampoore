@@ -5,6 +5,7 @@ import (
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
+	"math/rand/v2"
 	"net"
 	"net/http"
 	"strings"
@@ -13,6 +14,7 @@ import (
 
 	"github.com/gorilla/websocket"
 
+	"github.com/Esteviredzu/shampoore/internal/net/stealth"
 	"github.com/Esteviredzu/shampoore/internal/wsshape"
 )
 
@@ -39,6 +41,7 @@ type Server struct {
 	pongWait       time.Duration
 	roomUpgrader   websocket.Upgrader
 	decoyUpgrader  websocket.Upgrader
+	guard          *stealth.ServerGuard
 
 	feed      *Feed
 	now       func() time.Time
@@ -108,6 +111,9 @@ func New(password string) *Server {
 	}
 	s.shape.config = wsshape.Default()
 	s.shape.source = "default"
+	s.guard = stealth.NewServerGuard(stealth.ServerGuardConfig{
+		AllowedMethods: []string{http.MethodGet, http.MethodHead, http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete, http.MethodOptions},
+	})
 	base := websocket.Upgrader{
 		CheckOrigin:     func(*http.Request) bool { return true },
 		ReadBufferSize:  32 << 10,
@@ -117,6 +123,8 @@ func New(password string) *Server {
 	s.roomUpgrader.Subprotocols = []string{SubprotocolTelemetry}
 
 	s.decoyUpgrader = base
+	s.roomUpgrader.Error = s.wsUpgradeError
+	s.decoyUpgrader.Error = s.wsUpgradeError
 	return s
 }
 
@@ -175,7 +183,8 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) serveRoom(w http.ResponseWriter, r *http.Request, room string) {
 	if !s.authorized(r, room) {
-		http.Error(w, "unauthorized", http.StatusUnauthorized)
+
+		s.serveDecoy(w, r)
 		return
 	}
 	conn, err := s.roomUpgrader.Upgrade(w, r, nil)
@@ -186,8 +195,17 @@ func (s *Server) serveRoom(w http.ResponseWriter, r *http.Request, room string) 
 }
 
 func (s *Server) serveStream(w http.ResponseWriter, r *http.Request) {
+	if !websocket.IsWebSocketUpgrade(r) {
+		s.serveDecoy(w, r)
+		return
+	}
 	room := strings.TrimSpace(r.URL.Query().Get("room"))
-	if room != "" && !strings.Contains(room, "/") && s.authorized(r, room) {
+	if room != "" {
+		if strings.Contains(room, "/") || !s.authorized(r, room) {
+
+			s.serveDecoy(w, r)
+			return
+		}
 		conn, err := s.roomUpgrader.Upgrade(w, r, nil)
 		if err != nil {
 			return
@@ -195,11 +213,31 @@ func (s *Server) serveStream(w http.ResponseWriter, r *http.Request) {
 		s.serveTunnel(room, conn)
 		return
 	}
+
+	if !s.hasDecoySite() {
+		s.serveDecoy(w, r)
+		return
+	}
 	s.serveTelemetry(w, r)
+}
+
+func (s *Server) wsUpgradeError(w http.ResponseWriter, r *http.Request, status int, err error) {
+	s.decoyMu.Lock()
+	guard := s.guard
+	s.decoyMu.Unlock()
+	if guard != nil {
+		guard.WSUpgradeError(w, r, status, err)
+		return
+	}
+	http.NotFound(w, r)
 }
 
 func (s *Server) serveTunnel(room string, conn *websocket.Conn) {
 	conn.SetReadLimit(s.maxMessageSize)
+	if s.pingEvery() <= 0 {
+		_ = conn.Close()
+		return
+	}
 
 	wait := s.pongWaitDuration()
 	if wait <= 0 {
@@ -286,14 +324,10 @@ func (s *Server) serveTelemetry(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			return
 		}
-		frame := wsshape.PadPayload(payload, shape.Padding)
-		if maxFrame := shape.Frame.MaxFrameBytes; maxFrame > 0 && len(frame) > maxFrame {
-
-			if len(payload) > maxFrame {
-				continue
-			}
-			frame = payload
+		if maxFrame := shape.Frame.MaxFrameBytes; maxFrame > 0 && len(payload) > maxFrame {
+			continue
 		}
+		frame := payload
 		if limiter != nil {
 			waitCtx, cancel := context.WithTimeout(ctx, decoyRateWait)
 			err := limiter.WaitN(waitCtx, len(frame))
@@ -328,21 +362,30 @@ func (s *Server) writeLoop(c *client) {
 }
 
 func (s *Server) pingLoop(c *client, stop <-chan struct{}) {
-	ticker := time.NewTicker(s.pingEvery())
-	defer ticker.Stop()
+	interval := s.pingEvery()
+	timer := time.NewTimer(jitterPing(interval))
+	defer timer.Stop()
 	for {
 		select {
 		case <-stop:
 			return
 		case <-c.done:
 			return
-		case <-ticker.C:
+		case <-timer.C:
 			if !c.enqueue(clientMessage{typ: websocket.PingMessage}) {
 				c.close()
 				return
 			}
+			timer.Reset(jitterPing(interval))
 		}
 	}
+}
+
+func jitterPing(interval time.Duration) time.Duration {
+	if interval <= 0 {
+		interval = defaultPingInterval
+	}
+	return interval + time.Duration(rand.Int64N(int64(interval/5)+1))
 }
 
 func (s *Server) add(room string, c *client) {

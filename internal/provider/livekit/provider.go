@@ -175,12 +175,12 @@ func (p *Provider) connect() error {
 		},
 	}
 
-	room, err := lksdk.ConnectToRoomWithToken(
-		signalURL,
-		token,
-		cb,
+	room := lksdk.NewRoom(cb)
+	ctx, cancel := context.WithTimeout(p.ctx, connectTimeout)
+	err = room.JoinWithContextAndToken(ctx, signalURL, token,
 		lksdk.WithConnectTimeout(connectTimeout),
 	)
+	cancel()
 	if err != nil {
 		return fmt.Errorf("livekit: connect: %w", err)
 	}
@@ -412,7 +412,6 @@ func (p *Provider) Stop(ctx context.Context) error {
 		if room != nil {
 			room.Disconnect()
 		}
-
 		p.wg.Wait()
 	})
 	return nil

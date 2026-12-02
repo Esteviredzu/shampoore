@@ -236,6 +236,7 @@ type subflow struct {
 
 	queue      chan queuedChunk
 	workerDone chan struct{}
+	probeWake  chan struct{}
 
 	deadUntil     atomic.Int64
 	errorCount    atomic.Int64
@@ -279,6 +280,8 @@ func (s *scheduler) addSubflow(name string, tube tubeLike) *subflow {
 		if sf.name == name {
 			if tube != nil {
 				sf.swapTube(tube)
+				sf.lastProbe.Store(0)
+				sf.signalProbe()
 			}
 			return sf
 		}
@@ -288,6 +291,7 @@ func (s *scheduler) addSubflow(name string, tube tubeLike) *subflow {
 		tube:       tube,
 		queue:      make(chan queuedChunk, queueCap),
 		workerDone: make(chan struct{}),
+		probeWake:  make(chan struct{}, 1),
 	}
 	s.subflows = append(s.subflows, sf)
 	return sf
@@ -414,6 +418,16 @@ func (sf *subflow) swapTube(t tubeLike) {
 	}
 }
 
+func (sf *subflow) signalProbe() {
+	if sf == nil || sf.probeWake == nil {
+		return
+	}
+	select {
+	case sf.probeWake <- struct{}{}:
+	default:
+	}
+}
+
 func (sf *subflow) generation() uint32 {
 	sf.tubeMu.Lock()
 	defer sf.tubeMu.Unlock()
@@ -447,6 +461,7 @@ func newScheduler(names []string, tubes []tubeLike) *scheduler {
 			tube:       tubes[i],
 			queue:      make(chan queuedChunk, queueCap),
 			workerDone: make(chan struct{}),
+			probeWake:  make(chan struct{}, 1),
 		})
 	}
 	return s

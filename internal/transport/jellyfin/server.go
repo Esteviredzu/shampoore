@@ -59,6 +59,7 @@ func newServer(cfg Config, logger logging.ContextLogger, registry *auth.UserRegi
 		muxCfg: tunnel.Config{
 			FlushThreshold: defaultFlushThreshold,
 			FlushInterval:  defaultFlushInterval,
+			FlushJitter:    10 * time.Millisecond,
 			Registry:       registry,
 		},
 	}, nil

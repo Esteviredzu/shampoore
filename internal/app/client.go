@@ -48,6 +48,7 @@ func BuildClient(
 	muxCfg := tunnel.Config{
 		FlushThreshold: rt.MuxConfig.FlushThreshold,
 		FlushInterval:  time.Duration(rt.MuxConfig.FlushMs) * time.Millisecond,
+		FlushJitter:    time.Duration(rt.MuxConfig.FlushJitterMs) * time.Millisecond,
 		UserID:         rt.MuxConfig.UserID,
 		ExitNodeID:     rt.MuxConfig.ExitNodeID,
 		OnSessionError: cfg.OnSessionError,

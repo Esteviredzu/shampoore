@@ -3,6 +3,7 @@ package yandex
 import (
 	"context"
 	"errors"
+	"math/rand/v2"
 	"net/http"
 	"strconv"
 	"sync"
@@ -11,6 +12,7 @@ import (
 	"github.com/coder/websocket"
 
 	"github.com/Esteviredzu/shampoore/internal/logging"
+	"github.com/Esteviredzu/shampoore/internal/net/stealth"
 	"github.com/Esteviredzu/shampoore/internal/net/utlsdial"
 )
 
@@ -30,6 +32,7 @@ type BoardConfig struct {
 	QueueSize         int
 	HeartbeatDisabled bool
 	UTLSProfile       string
+	Session           *stealth.Session
 }
 
 func DefaultBoardConfig() BoardConfig {
@@ -62,6 +65,9 @@ type BoardClient struct {
 
 	readerDone       chan struct{}
 	supervisorCancel context.CancelFunc
+	cancel           context.CancelFunc
+	ctx              context.Context
+	wg               sync.WaitGroup
 }
 
 func NewBoardClient(logger logging.ContextLogger, creds *Credentials, cfg BoardConfig) *BoardClient {
@@ -90,15 +96,28 @@ func (c *BoardClient) InitialObjects() []map[string]any {
 }
 
 func (c *BoardClient) Connect(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	c.mu.Lock()
 	if c.connected {
 		c.mu.Unlock()
 		return nil
 	}
 	c.closing = false
+	runCtx, cancel := context.WithCancel(ctx)
+	c.cancel = cancel
+	c.ctx = runCtx
+	c.wg.Add(1)
 	c.mu.Unlock()
+	defer c.wg.Done()
+	if err := stealth.SleepCtx(runCtx, stealth.Jitter(stealth.JitterSpec{Base: 375 * time.Millisecond, Spread: 0.6, Min: 150 * time.Millisecond, Max: 600 * time.Millisecond})); err != nil {
+		cancel()
+		return err
+	}
 
-	if err := c.establishConnection(ctx); err != nil {
+	if err := c.establishConnection(runCtx); err != nil {
+		cancel()
 		return err
 	}
 
@@ -107,11 +126,11 @@ func (c *BoardClient) Connect(ctx context.Context) error {
 	c.connected = true
 	c.mu.Unlock()
 
-	go c.readerLoop(ctx)
+	c.wg.Add(1)
+	go func() { defer c.wg.Done(); c.readerLoop(runCtx) }()
 
-	supervisorCtx, cancel := context.WithCancel(ctx)
-	c.supervisorCancel = cancel
-	go c.supervisor(supervisorCtx)
+	c.wg.Add(1)
+	go func() { defer c.wg.Done(); c.supervisor(runCtx) }()
 
 	return nil
 }
@@ -120,9 +139,9 @@ func (c *BoardClient) Close() error {
 	c.mu.Lock()
 	c.closing = true
 	c.connected = false
-	if c.supervisorCancel != nil {
-		c.supervisorCancel()
-		c.supervisorCancel = nil
+	if c.cancel != nil {
+		c.cancel()
+		c.cancel = nil
 	}
 	ws := c.ws
 	c.ws = nil
@@ -138,6 +157,7 @@ func (c *BoardClient) Close() error {
 	if ws != nil {
 		_ = ws.Close(websocket.StatusNormalClosure, "closing")
 	}
+	c.wg.Wait()
 	return nil
 }
 
@@ -149,29 +169,40 @@ func (c *BoardClient) NotifyNetworkChanged() {
 	if ws == nil || closing {
 		return
 	}
-	c.logger.Info("yandex-board: network changed, reconnecting")
-	if err := ws.Close(websocket.StatusGoingAway, "network changed"); err != nil {
+	if c.logger != nil {
+		c.logger.Info("yandex-board: network changed, reconnecting")
+	}
+	if err := ws.Close(websocket.StatusGoingAway, "network changed"); err != nil && c.logger != nil {
 		c.logger.Debug("yandex-board: close for reconnect: ", err)
 	}
 }
 
 func (c *BoardClient) establishConnection(ctx context.Context) error {
-	c.logger.Debug("connecting to Yandex Boards...")
+	if c.logger != nil {
+		c.logger.Debug("connecting to Yandex Boards...")
+	}
 
-	profile := utlsdial.Profile(c.cfg.UTLSProfile)
+	sess := c.cfg.Session
+	if sess == nil {
+		sess = stealth.NewSession(stealth.SessionConfig{Profile: utlsdial.Profile(c.cfg.UTLSProfile), AcceptLanguage: yandexAcceptLanguage})
+	}
 	opts := &websocket.DialOptions{
-		HTTPClient: &http.Client{Transport: utlsdial.NewHTTPTransport(profile)},
-		HTTPHeader: http.Header{
-			"User-Agent":   []string{utlsdial.UserAgent(profile)},
-			"Cookie":       []string{c.creds.Cookie},
-			"Origin":       []string{boardsOrigin},
-			"X-Auth-Proxy": []string{"true"},
-		},
+		HTTPClient: sess.HTTPClient(stealth.HTTPClientOptions{HTTP1Only: true}),
+		HTTPHeader: func() http.Header {
+			h := sess.WSHeaders(boardsWSPath, nil)
+			h.Set("Cookie", c.creds.Cookie)
+			h.Set("Origin", boardsOrigin)
+			h.Set("X-Auth-Proxy", "true")
+			return h
+		}(),
 	}
 
 	ws, resp, err := websocket.Dial(ctx, boardsWSPath, opts)
 	if err != nil {
 		if resp != nil {
+			if resp.Body != nil {
+				_ = resp.Body.Close()
+			}
 			return errors.New("websocket dial: status " +
 				strconv.Itoa(resp.StatusCode) + ": " + err.Error())
 		}
@@ -183,7 +214,9 @@ func (c *BoardClient) establishConnection(ctx context.Context) error {
 	c.ws = ws
 	c.mu.Unlock()
 
-	c.logger.Debug("WebSocket connection established")
+	if c.logger != nil {
+		c.logger.Debug("WebSocket connection established")
+	}
 
 	if err := c.engineHandshake(ctx); err != nil {
 		_ = ws.Close(websocket.StatusInternalError, "engine.io failed")
@@ -371,7 +404,8 @@ func (c *BoardClient) supervisor(ctx context.Context) {
 
 			c.logger.Info("connection restored (generation ", gen, ")")
 
-			go c.readerLoop(ctx)
+			c.wg.Add(1)
+			go func() { defer c.wg.Done(); c.readerLoop(ctx) }()
 			break
 		}
 	}
@@ -488,19 +522,41 @@ func (c *BoardClient) StartPeriodicHeartbeat(ctx context.Context) {
 		c.logger.Info("yandex-board: periodic heartbeat disabled")
 		return
 	}
+	c.mu.Lock()
+	if c.closing || !c.connected {
+		c.mu.Unlock()
+		return
+	}
+	if c.ctx != nil {
+		ctx = c.ctx
+	}
+	c.wg.Add(1)
+	c.mu.Unlock()
 	go func() {
-		ticker := time.NewTicker(20 * time.Second)
-		defer ticker.Stop()
+		defer c.wg.Done()
+		timer := time.NewTimer(boardHeartbeatDelay())
+		defer timer.Stop()
 		for {
 			select {
 			case <-ctx.Done():
 				return
-			case <-ticker.C:
+			case <-timer.C:
 				packetID := c.nextPacketID()
 				if err := c.SendHeartbeat(ctx, packetID); err != nil {
-					c.logger.Warn("heartbeat failed: ", err)
+					if c.logger != nil {
+						c.logger.Warn("heartbeat failed: ", err)
+					}
 				}
+				timer.Reset(boardHeartbeatDelay())
 			}
 		}
 	}()
+}
+
+func boardHeartbeatDelay() time.Duration {
+
+	const base = 20 * time.Second
+	delta := int64(base / 5)
+	offset := rand.Int64N(2*delta+1) - delta
+	return base + time.Duration(offset)
 }

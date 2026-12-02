@@ -34,6 +34,10 @@ type RenderOptions struct {
 type relaySite struct {
 	Upstream string
 	Domains  []string
+
+	MinIO bool
+
+	AccessKey string
 }
 
 type relayService struct {
@@ -148,6 +152,10 @@ func RenderRelayPlan(node panelstore.Node, opts RenderOptions) (RenderResult, er
 			data.Sites = append(data.Sites, relaySite{Upstream: upstream})
 		}
 		data.Sites[idx].Domains = append(data.Sites[idx].Domains, instance.Domain)
+		if asset.MinIO {
+			data.Sites[idx].MinIO = true
+			data.Sites[idx].AccessKey = asset.AccessKey
+		}
 	}
 	if len(data.Sites) == 0 {
 		return RenderResult{Files: emptyRelayFiles(data)}, nil

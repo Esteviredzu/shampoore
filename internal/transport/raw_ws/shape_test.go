@@ -76,7 +76,7 @@ func TestTransportAppliesShapeOverrides(t *testing.T) {
 	if got := tr.pingTimeout(); got != 700*time.Millisecond {
 		t.Fatalf("pingTimeout = %s", got)
 	}
-	if got := tr.pingWait(); got != 2500*time.Millisecond {
+	if got := tr.pingWait(); got != 4500*time.Millisecond {
 		t.Fatalf("pingWait = %s", got)
 	}
 	if got := tr.MaxMessageSize(); got != 2048 {

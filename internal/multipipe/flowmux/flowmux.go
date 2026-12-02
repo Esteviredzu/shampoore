@@ -50,9 +50,14 @@ const defaultSubflowOpenTimeout = 5 * time.Second
 
 var subflowOpenTimeout = defaultSubflowOpenTimeout
 
+func subflowStartStagger() time.Duration {
+	return 300*time.Millisecond + time.Duration(rand.Int64N(int64(1200*time.Millisecond)))
+}
+
 type Config struct {
 	FlushThreshold int
 	FlushInterval  time.Duration
+	FlushJitter    time.Duration
 	SampleInterval time.Duration
 	StatsTTL       time.Duration
 
@@ -64,6 +69,7 @@ func DefaultConfig() Config {
 	return Config{
 		FlushThreshold: 12000,
 		FlushInterval:  20 * time.Millisecond,
+		FlushJitter:    10 * time.Millisecond,
 		SampleInterval: 2 * time.Second,
 		StatsTTL:       transport.DefaultStatsCacheTTL,
 	}
@@ -121,9 +127,11 @@ type FlowMux struct {
 	done       chan struct{}
 	doneClosed bool
 
-	stateMu sync.Mutex
-	started bool
-	wg      sync.WaitGroup
+	stateMu  sync.Mutex
+	opMu     sync.Mutex
+	started  bool
+	starting bool
+	wg       sync.WaitGroup
 }
 
 var _ multiplexing.StreamMultiplexer = (*FlowMux)(nil)
@@ -157,6 +165,7 @@ func New(
 		tm := tunnel.New(transports[i], logger, tunnel.Config{
 			FlushThreshold: cfg.FlushThreshold,
 			FlushInterval:  cfg.FlushInterval,
+			FlushJitter:    cfg.FlushJitter,
 			UserID:         cfg.UserID,
 			ExitNodeID:     cfg.ExitNodeID,
 		})
@@ -179,13 +188,20 @@ func (m *FlowMux) NotifyNetworkChanged() {
 }
 
 func (m *FlowMux) Start(ctx context.Context) error {
+	m.opMu.Lock()
+	defer m.opMu.Unlock()
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	m.stateMu.Lock()
-	defer m.stateMu.Unlock()
-
-	if m.started {
+	if m.started || m.starting {
+		m.stateMu.Unlock()
 		return nil
 	}
+	m.starting = true
 	m.ctx, m.cancel = context.WithCancel(ctx)
+	startCtx := m.ctx
+	m.stateMu.Unlock()
 	m.drainIncomingStreams()
 	m.doneMu.Lock()
 	if m.done == nil || m.doneClosed {
@@ -196,8 +212,28 @@ func (m *FlowMux) Start(ctx context.Context) error {
 
 	live := make([]*subflow, 0, len(m.subflows))
 	var firstErr error
-	for _, sf := range m.subflows {
-		if err := sf.mux.Start(ctx); err != nil {
+	for idx, sf := range m.subflows {
+		if idx > 0 {
+			select {
+			case <-startCtx.Done():
+				m.stateMu.Lock()
+				m.starting = false
+				cancel := m.cancel
+				m.cancel, m.ctx = nil, nil
+				m.stateMu.Unlock()
+				if cancel != nil {
+					cancel()
+				}
+				for _, started := range live {
+					stopCtx, stopCancel := context.WithTimeout(context.Background(), subflowOpenTimeout)
+					_ = started.mux.Stop(stopCtx)
+					stopCancel()
+				}
+				return startCtx.Err()
+			case <-time.After(subflowStartStagger()):
+			}
+		}
+		if err := sf.mux.Start(startCtx); err != nil {
 			if m.logger != nil {
 				m.logger.Warn("flowmux: subflow ", sf.name, " failed to start, dropping it: ", err)
 			}
@@ -209,19 +245,27 @@ func (m *FlowMux) Start(ctx context.Context) error {
 			cancelStop()
 			continue
 		}
-		m.logger.Info("flowmux: subflow ", sf.name, " started")
+		if m.logger != nil {
+			m.logger.Info("flowmux: subflow ", sf.name, " started")
+		}
 		live = append(live, sf)
 	}
 	if len(live) == 0 {
+		m.stateMu.Lock()
+		m.starting = false
 		m.cancel()
 		m.ctx = nil
 		m.cancel = nil
+		m.stateMu.Unlock()
 		if firstErr == nil {
 			firstErr = fmt.Errorf("flowmux: no subflow could be started")
 		}
 		return firstErr
 	}
 	m.subflows = live
+	m.stateMu.Lock()
+	defer m.stateMu.Unlock()
+	m.starting = false
 	for _, sf := range m.subflows {
 		m.wg.Add(1)
 		go m.acceptLoop(sf)
@@ -235,6 +279,8 @@ func (m *FlowMux) Start(ctx context.Context) error {
 }
 
 func (m *FlowMux) Stop(ctx context.Context) error {
+	m.opMu.Lock()
+	defer m.opMu.Unlock()
 	m.stateMu.Lock()
 	defer m.stateMu.Unlock()
 
@@ -279,6 +325,8 @@ func (m *FlowMux) watchSubflows() {
 	ctx := m.ctx
 
 	deadCh := make(chan struct{}, len(m.subflows))
+	var watchers sync.WaitGroup
+	defer watchers.Wait()
 	monitored := 0
 	for _, sf := range m.subflows {
 		if sf == nil || sf.mux == nil {
@@ -289,7 +337,9 @@ func (m *FlowMux) watchSubflows() {
 			continue
 		}
 		monitored++
+		watchers.Add(1)
 		go func(done <-chan struct{}) {
+			defer watchers.Done()
 			select {
 			case <-done:
 				select {
@@ -387,16 +437,20 @@ func (m *FlowMux) OpenStream(ctx context.Context, meta map[string]any) (multiple
 			sf.inflight.Add(-1)
 			sf.failUntil.Store(0)
 			sf.active.Add(1)
-			m.logger.Info("flowmux: new stream on ", sf.name,
-				" (active=", sf.active.Load(),
-				" tp=", sf.throughput.Load(), " B/s)")
+			if m.logger != nil {
+				m.logger.Info("flowmux: new stream on ", sf.name,
+					" (active=", sf.active.Load(),
+					" tp=", sf.throughput.Load(), " B/s)")
+			}
 			return &wrappedStream{Stream: s, sf: sf}, nil
 		}
 		lastErr = err
 		sf.inflight.Add(-1)
 		sf.recordError(1.0)
 		sf.failUntil.Store(time.Now().Add(subflowFailCooldown).UnixNano())
-		m.logger.Warn("flowmux: open on ", sf.name, " failed, trying another subflow: ", err)
+		if m.logger != nil {
+			m.logger.Warn("flowmux: open on ", sf.name, " failed, trying another subflow: ", err)
+		}
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
@@ -467,7 +521,9 @@ func (m *FlowMux) drainIncomingStreams() {
 		select {
 		case s := <-m.incoming:
 			if err := s.Close(); err != nil {
-				m.logger.Debug("flowmux: drain incoming stream: ", err)
+				if m.logger != nil {
+					m.logger.Debug("flowmux: drain incoming stream: ", err)
+				}
 			}
 		default:
 			return
@@ -488,7 +544,9 @@ func (m *FlowMux) acceptLoop(sf *subflow) {
 			if m.ctx.Err() != nil {
 				return
 			}
-			m.logger.Warn("flowmux: accept on ", sf.name, ": ", err)
+			if m.logger != nil {
+				m.logger.Warn("flowmux: accept on ", sf.name, ": ", err)
+			}
 			select {
 			case <-m.ctx.Done():
 				return
@@ -514,7 +572,9 @@ func (m *FlowMux) pickSubflow() *subflow {
 	n := len(candidates)
 	if n == 0 {
 		if len(m.subflows) == 0 {
-			m.logger.Warn("flowmux: no subflows configured")
+			if m.logger != nil {
+				m.logger.Warn("flowmux: no subflows configured")
+			}
 			return nil
 		}
 		candidates = append([]*subflow(nil), m.subflows...)
@@ -545,8 +605,10 @@ func (m *FlowMux) pickSubflow() *subflow {
 	if count%softProbeEvery == 0 {
 		sf := candidates[rand.IntN(n)]
 		sf.totalOpened.Add(1)
-		m.logger.Info("flowmux: soft-probe -> ", sf.name,
-			" (tp=", sf.throughput.Load(), " B/s)")
+		if m.logger != nil {
+			m.logger.Info("flowmux: soft-probe -> ", sf.name,
+				" (tp=", sf.throughput.Load(), " B/s)")
+		}
 		return sf
 	}
 
@@ -802,8 +864,10 @@ func (m *FlowMux) logThroughputs(inProbe bool) {
 			sf.name, sf.throughput.Load(), sf.recentRate.Load(),
 			streams, streamShare, bytes, byteShare, sf.active.Load(), excluded)
 	}
-	m.logger.Info("flowmux[", tag, "] threshold=", threshold,
-		"B/s: ", joinStrings(parts, " "))
+	if m.logger != nil {
+		m.logger.Info("flowmux[", tag, "] threshold=", threshold,
+			"B/s: ", joinStrings(parts, " "))
+	}
 }
 
 func joinStrings(parts []string, sep string) string {

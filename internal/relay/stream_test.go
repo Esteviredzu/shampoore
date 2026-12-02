@@ -92,7 +92,7 @@ func TestStreamLegacyPathRejectsBadPassword(t *testing.T) {
 	url := "ws" + strings.TrimPrefix(srv.URL, "http") + "/ws/room-1"
 	if _, resp, err := dialWithProtocols(t, url, nil); err == nil {
 		t.Fatal("unauthenticated legacy dial succeeded")
-	} else if resp == nil || resp.StatusCode != http.StatusUnauthorized {
+	} else if resp == nil || resp.StatusCode != http.StatusNotFound {
 		t.Fatalf("status = %v", resp)
 	}
 }
@@ -105,12 +105,13 @@ func TestStreamDecoyTelemetryForStrangers(t *testing.T) {
 	})
 	feed.Refresh(context.Background())
 	s.SetFeed(feed)
+	s.SetDecoyDir(writeDecoySite(t, map[string]string{"index.html": "<html>decoy</html>"}))
 	s.tickDelay = func() time.Duration { return 5 * time.Millisecond }
 
 	srv := httptest.NewServer(s)
 	defer srv.Close()
 
-	conn, resp, err := dialWithProtocols(t, streamURL(srv, "guarded-room"), nil)
+	conn, resp, err := dialWithProtocols(t, streamURL(srv, ""), nil)
 	if err != nil {
 		t.Fatalf("decoy dial: %v", err)
 	}
@@ -155,18 +156,12 @@ func TestStreamWrongOrStaleTokenGetsDecoyFeed(t *testing.T) {
 	for name, protocols := range cases {
 		t.Run(name, func(t *testing.T) {
 			conn, resp, err := dialWithProtocols(t, streamURL(srv, "guarded-room"), protocols)
-			if err != nil {
-				t.Fatalf("dial: %v", err)
+			if err == nil {
+				_ = conn.Close()
+				t.Fatalf("expected decoy page, got a websocket: %v", resp)
 			}
-			if resp.StatusCode != http.StatusSwitchingProtocols {
-				t.Fatalf("status = %d", resp.StatusCode)
-			}
-			if got := resp.Header.Get("Sec-WebSocket-Protocol"); got != SubprotocolTelemetry {
-				t.Fatalf("subprotocol = %q", got)
-			}
-			ticks := readTicks(t, conn, 1)
-			if ticks[0].Type != "tick" {
-				t.Fatalf("payload = %+v", ticks[0])
+			if resp == nil || resp.StatusCode != http.StatusNotFound {
+				t.Fatalf("status = %v, want a decoy 404", resp)
 			}
 		})
 	}

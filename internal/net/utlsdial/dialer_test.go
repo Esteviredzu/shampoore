@@ -10,7 +10,9 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -282,17 +284,41 @@ func TestNewWebSocketDialerChromeAgainstCaddyALPN(t *testing.T) {
 	}
 }
 
+func TestResolveKeepsHelloAndUserAgentTogether(t *testing.T) {
+	for _, profile := range []Profile{ProfileChrome, ProfileFirefox, ProfileSafari, ProfileIOS, ProfileEdge} {
+		fp := Resolve(profile)
+		if fp.UA == "" {
+			t.Fatalf("%s: empty UA", profile)
+		}
+		if fp.Hello.Version == "" {
+			t.Fatalf("%s: empty hello version", profile)
+		}
+		if profile == ProfileChrome && !strings.Contains(fp.UA, "Chrome/"+fp.Hello.Version+".") {
+			t.Fatalf("chrome UA %q does not match hello %s", fp.UA, fp.Hello.Version)
+		}
+	}
+	for i := 0; i < 32; i++ {
+		fp := Resolve(ProfileRandom)
+		if fp.Profile == "" || fp.Profile == ProfileRandom {
+			t.Fatalf("random family = %q", fp.Profile)
+		}
+		if fp.Hello.Version == "" {
+			t.Fatalf("random hello has no version: %+v", fp.Hello)
+		}
+	}
+}
+
 func TestProfileMapping(t *testing.T) {
 	cases := map[Profile]utls.ClientHelloID{
-		ProfileChrome:       utls.HelloChrome_Auto,
-		"":                  utls.HelloChrome_Auto,
-		"default":           utls.HelloChrome_Auto,
-		"unknown":           utls.HelloChrome_Auto,
-		ProfileFirefox:      utls.HelloFirefox_Auto,
-		ProfileSafari:       utls.HelloSafari_Auto,
-		ProfileIOS:          utls.HelloIOS_Auto,
-		ProfileEdge:         utls.HelloEdge_Auto,
-		Profile(" SAFARI "): utls.HelloSafari_Auto,
+		ProfileChrome:       utls.HelloChrome_133,
+		"":                  utls.HelloChrome_133,
+		"default":           utls.HelloChrome_133,
+		"unknown":           utls.HelloChrome_133,
+		ProfileFirefox:      utls.HelloFirefox_120,
+		ProfileSafari:       utls.HelloSafari_16_0,
+		ProfileIOS:          utls.HelloIOS_14,
+		ProfileEdge:         utls.HelloChrome_133,
+		Profile(" SAFARI "): utls.HelloSafari_16_0,
 	}
 	for profile, want := range cases {
 		if got := clientHelloID(profile); got != want {
@@ -363,9 +389,7 @@ func TestRandomHelloPool(t *testing.T) {
 	required := []utls.ClientHelloID{
 		utls.HelloChrome_Auto,
 		utls.HelloFirefox_Auto,
-		utls.HelloSafari_Auto,
-		utls.HelloIOS_Auto,
-		utls.HelloEdge_Auto,
+		utls.HelloChrome_131,
 	}
 	for _, want := range required {
 		found := false
@@ -377,6 +401,13 @@ func TestRandomHelloPool(t *testing.T) {
 		}
 		if !found {
 			t.Fatalf("random pool misses %v", want)
+		}
+	}
+	for _, old := range []utls.ClientHelloID{utls.HelloChrome_120, utls.HelloFirefox_105, utls.HelloIOS_14, utls.HelloSafari_16_0} {
+		for _, entry := range randomHelloPool {
+			if entry.hello == old {
+				t.Fatalf("stale profile %v remains in random pool", old)
+			}
 		}
 	}
 
@@ -445,6 +476,87 @@ func TestDialContextRandomProfile(t *testing.T) {
 	}
 }
 
+func TestDialContextUsesUTLSThroughHTTPProxyCONNECT(t *testing.T) {
+	origin := newTLSServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, "proxy-ok")
+	}), "http/1.1")
+	originAddr := serverAddr(t, origin)
+	var connectCount atomic.Int32
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodConnect {
+			http.Error(w, "CONNECT required", http.StatusMethodNotAllowed)
+			return
+		}
+		connectCount.Add(1)
+		upstream, err := net.Dial("tcp", r.Host)
+		if err != nil {
+			http.Error(w, "dial upstream", http.StatusBadGateway)
+			return
+		}
+		hijacker, ok := w.(http.Hijacker)
+		if !ok {
+			_ = upstream.Close()
+			http.Error(w, "hijack unavailable", http.StatusInternalServerError)
+			return
+		}
+		client, rw, err := hijacker.Hijack()
+		if err != nil {
+			_ = upstream.Close()
+			return
+		}
+		_, _ = rw.WriteString("HTTP/1.1 200 Connection Established\r\n\r\n")
+		if err := rw.Flush(); err != nil {
+			_ = client.Close()
+			_ = upstream.Close()
+			return
+		}
+		go func() {
+			_, _ = io.Copy(upstream, rw)
+			_ = upstream.Close()
+		}()
+		_, _ = io.Copy(client, upstream)
+		_ = client.Close()
+		_ = upstream.Close()
+	}))
+	defer proxy.Close()
+	proxyURL, err := url.Parse(proxy.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HTTPS_PROXY", proxyURL.String())
+	t.Setenv("https_proxy", "")
+	t.Setenv("HTTP_PROXY", "")
+	t.Setenv("http_proxy", "")
+	t.Setenv("NO_PROXY", "")
+	t.Setenv("no_proxy", "")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	conn, err := DialContextFP(ctx, "tcp", originAddr, "localhost", HTTP1ALPN, Resolve(ProfileChrome))
+	if err != nil {
+		t.Fatalf("uTLS dial via HTTPS_PROXY CONNECT: %v", err)
+	}
+	defer conn.Close()
+	if _, err := io.WriteString(conn, "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"); err != nil {
+		t.Fatal(err)
+	}
+	response, err := http.ReadResponse(bufio.NewReader(conn), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := io.ReadAll(response.Body)
+	_ = response.Body.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if response.StatusCode != http.StatusOK || string(body) != "proxy-ok" {
+		t.Fatalf("response status=%d body=%q", response.StatusCode, body)
+	}
+	if connectCount.Load() != 1 {
+		t.Fatalf("CONNECT count = %d, want 1", connectCount.Load())
+	}
+}
+
 func newPipeUConn(t *testing.T, profile Profile, alpn []string) *utls.UConn {
 	t.Helper()
 	client, server := net.Pipe()
@@ -492,8 +604,8 @@ func TestNewUConnNarrowsPresetToHTTP1(t *testing.T) {
 func TestNewUConnKeepsHTTP2Preset(t *testing.T) {
 	uconn := newPipeUConn(t, ProfileChrome, HTTPTransportALPN)
 
-	if uconn.ClientHelloID != utls.HelloChrome_Auto {
-		t.Fatalf("client hello id = %v, want utls.HelloChrome_Auto", uconn.ClientHelloID)
+	if uconn.ClientHelloID != utls.HelloChrome_133 {
+		t.Fatalf("client hello id = %v, want utls.HelloChrome_133", uconn.ClientHelloID)
 	}
 	if err := uconn.BuildHandshakeState(); err != nil {
 		t.Fatalf("build handshake state: %v", err)

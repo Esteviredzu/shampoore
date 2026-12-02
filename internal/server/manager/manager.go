@@ -320,6 +320,7 @@ func (m *Manager) startEntrySync(me *ManagedEntry, gen uint64) error {
 		muxCfg := tunnel.Config{
 			FlushThreshold: rt.MuxConfig.FlushThreshold,
 			FlushInterval:  time.Duration(rt.MuxConfig.FlushMs) * time.Millisecond,
+			FlushJitter:    time.Duration(rt.MuxConfig.FlushJitterMs) * time.Millisecond,
 			Registry:       rt.UserRegistry,
 		}
 		mux = tunnel.New(rt.Transport, logger, muxCfg)

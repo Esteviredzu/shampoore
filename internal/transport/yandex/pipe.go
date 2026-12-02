@@ -12,6 +12,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/Esteviredzu/shampoore/internal/logging"
+	"github.com/Esteviredzu/shampoore/internal/net/stealth"
 	"github.com/Esteviredzu/shampoore/internal/transport"
 )
 
@@ -221,17 +222,15 @@ func (p *YandexPipe) DeleteMessage(ctx context.Context, key string) error {
 
 func (p *YandexPipe) outboundFlushLoop() {
 	defer p.outboundTicker.Stop()
-
-	for {
+	stealth.RunJitterLoop(p.ctx, stealth.JitterSpec{Base: time.Duration(p.cfg.SendFlushMs) * time.Millisecond, Spread: 0.2, Min: time.Duration(p.cfg.SendFlushMs) * time.Millisecond}, func(ctx context.Context) bool {
 		select {
-		case <-p.ctx.Done():
-			return
 		case <-p.flushDone:
-			return
-		case <-p.outboundTicker.C:
-			_ = p.flushOutbound(context.Background())
+			return false
+		default:
 		}
-	}
+		_ = p.flushOutbound(ctx)
+		return true
+	})
 }
 
 func (p *YandexPipe) snapshotOutbound() outboundBatch {
@@ -383,23 +382,19 @@ func (p *YandexPipe) receiveLoop() {
 }
 
 func (p *YandexPipe) deleteFlushLoop() {
-	ticker := time.NewTicker(time.Duration(p.cfg.DeleteFlushMs) * time.Millisecond)
-	defer ticker.Stop()
-
-	for {
+	stealth.RunJitterLoop(p.ctx, stealth.JitterSpec{Base: time.Duration(p.cfg.DeleteFlushMs) * time.Millisecond, Spread: 0.2, Min: time.Duration(p.cfg.DeleteFlushMs) * time.Millisecond}, func(ctx context.Context) bool {
 		select {
-		case <-p.ctx.Done():
-			return
 		case <-p.flushDone:
-			return
-		case <-ticker.C:
-			p.deleteMu.Lock()
-			if len(p.deleteBuf) > 0 {
-				_ = p.flushDeletesLocked(context.Background())
-			}
-			p.deleteMu.Unlock()
+			return false
+		default:
 		}
-	}
+		p.deleteMu.Lock()
+		if len(p.deleteBuf) > 0 {
+			_ = p.flushDeletesLocked(ctx)
+		}
+		p.deleteMu.Unlock()
+		return true
+	})
 }
 
 func (p *YandexPipe) statsLoop() {

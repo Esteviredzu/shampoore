@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/Esteviredzu/shampoore/internal/logging"
+	"github.com/Esteviredzu/shampoore/internal/net/stealth"
 )
 
 const stubPage = `<!DOCTYPE html>
@@ -19,6 +20,10 @@ const stubPage = `<!DOCTYPE html>
 </html>
 `
 
+var fallbackGuard = stealth.NewServerGuard(stealth.ServerGuardConfig{
+	AllowedMethods: []string{http.MethodGet, http.MethodHead, http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete, http.MethodOptions, http.MethodTrace},
+})
+
 func newFallbackHandler(upstream string, logger logging.ContextLogger) http.Handler {
 	upstream = strings.TrimSpace(upstream)
 	if upstream == "" {
@@ -27,7 +32,7 @@ func newFallbackHandler(upstream string, logger logging.ContextLogger) http.Hand
 	target, err := url.Parse(upstream)
 	if err != nil || target.Host == "" {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			http.Error(w, "jellyfin upstream is misconfigured", http.StatusBadGateway)
+			fallbackGuard.ServeDecoy(w, r, http.StatusNotFound)
 		})
 	}
 
@@ -57,7 +62,7 @@ func newFallbackHandler(upstream string, logger logging.ContextLogger) http.Hand
 		if logger != nil {
 			logger.Warn("jellyfin: upstream proxy failed: ", err)
 		}
-		http.Error(w, "bad gateway", http.StatusBadGateway)
+		fallbackGuard.ServeDecoy(w, r, http.StatusNotFound)
 	}
 	return proxy
 }
@@ -85,7 +90,7 @@ func serveStub(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		_, _ = w.Write([]byte(stubPage))
 	default:
-		http.NotFound(w, r)
+		fallbackGuard.ServeDecoy(w, r, http.StatusNotFound)
 	}
 }
 

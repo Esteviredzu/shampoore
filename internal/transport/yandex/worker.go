@@ -50,7 +50,7 @@ func NewCleanupWorker(creds *Credentials, logger logging.ContextLogger, cfg Work
 }
 
 func (w *CleanupWorker) Start(ctx context.Context) error {
-	boardCfg := BoardConfig{QueueSize: 65536, UTLSProfile: w.cfg.UTLSProfile}
+	boardCfg := BoardConfig{QueueSize: 65536, UTLSProfile: w.cfg.UTLSProfile, Session: w.creds.session}
 	client := NewBoardClient(w.logger, w.creds, boardCfg)
 	if err := client.Connect(ctx); err != nil {
 		return err

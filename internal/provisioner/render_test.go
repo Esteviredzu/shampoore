@@ -275,6 +275,15 @@ func TestRenderRelaySiloOnly(t *testing.T) {
 	if !strings.Contains(caddy, "reverse_proxy relay-route-23:9000") {
 		t.Fatalf("Caddyfile missing silo upstream:\n%s", caddy)
 	}
+	if !strings.Contains(caddy, "<!doctype html>") || !strings.Contains(caddy, "Cache-Control \"public, max-age=300\"") || !strings.Contains(caddy, "ETag") {
+		t.Fatalf("Caddyfile does not return a cacheable HTML decoy:\n%s", caddy)
+	}
+	if !strings.Contains(caddy, `AWS4-HMAC-SHA256 Credential=minio-test/*`) {
+		t.Fatalf("Caddyfile does not gate S3 by access key:\n%s", caddy)
+	}
+	if !strings.Contains(caddy, "not path /minio/* /minio") {
+		t.Fatalf("Caddyfile does not keep the MinIO browser path behind the decoy:\n%s", caddy)
+	}
 	if strings.Contains(caddy, "minio:9000") || strings.Contains(caddy, "relay-route-10:8787") {
 		t.Fatalf("Caddyfile contains unexpected upstreams:\n%s", caddy)
 	}

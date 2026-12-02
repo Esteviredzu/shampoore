@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -13,6 +14,8 @@ import (
 	lkauth "github.com/livekit/protocol/auth"
 	livekitpb "github.com/livekit/protocol/livekit"
 	lksdk "github.com/livekit/server-sdk-go/v2"
+	"github.com/livekit/server-sdk-go/v2/signalling"
+	"github.com/twitchtv/twirp"
 
 	"github.com/Esteviredzu/shampoore/internal/app"
 	"github.com/Esteviredzu/shampoore/internal/auth"
@@ -20,6 +23,8 @@ import (
 	"github.com/Esteviredzu/shampoore/internal/logging"
 	"github.com/Esteviredzu/shampoore/internal/multiplexing"
 	"github.com/Esteviredzu/shampoore/internal/multiplexing/tunnel"
+	"github.com/Esteviredzu/shampoore/internal/net/stealth"
+	"github.com/Esteviredzu/shampoore/internal/net/utlsdial"
 )
 
 const (
@@ -89,6 +94,8 @@ type MultiServer struct {
 
 	connectRoom roomDialFunc
 	deleteRoom  func(ctx context.Context, room string) error
+	session     *stealth.Session
+	httpClient  *http.Client
 
 	mu           sync.Mutex
 	handler      app.SessionHandler
@@ -114,6 +121,11 @@ func NewMultiServer(
 ) *MultiServer {
 	cfg.applyDefaults()
 	muxCfg.Registry = registry
+	profile := utlsdial.NormalizeProfile(utlsdial.Profile(strings.TrimSpace(cfg.UTLSProfile)))
+	if profile == utlsdial.ProfileRandom {
+		profile = utlsdial.ProfileChrome
+	}
+	sess := stealth.NewSession(stealth.SessionConfig{Profile: profile})
 	m := &MultiServer{
 		cfg:          cfg,
 		logger:       logger,
@@ -125,8 +137,12 @@ func NewMultiServer(
 		starting:     make(map[string]struct{}),
 		syncInterval: defaultSyncInterval,
 		syncCh:       make(chan struct{}, 1),
+		session:      sess,
+		httpClient:   sess.HTTPClient(stealth.HTTPClientOptions{}),
 	}
-	m.connectRoom = connectLiveKitRoom
+	m.connectRoom = func(ctx context.Context, url, token string, events roomEvents) (roomSession, error) {
+		return connectLiveKitRoomWithSession(ctx, url, token, events, sess)
+	}
 	m.deleteRoom = m.deleteRemoteRoom
 	return m
 }
@@ -156,6 +172,10 @@ func (m *MultiServer) transportSink() app.SessionTransportSink {
 }
 
 func connectLiveKitRoom(ctx context.Context, url, token string, events roomEvents) (roomSession, error) {
+	return connectLiveKitRoomWithSession(ctx, url, token, events, stealth.NewSession(stealth.SessionConfig{}))
+}
+
+func connectLiveKitRoomWithSession(ctx context.Context, url, token string, events roomEvents, sess *stealth.Session) (roomSession, error) {
 	cb := &lksdk.RoomCallback{
 		ParticipantCallback: lksdk.ParticipantCallback{
 			OnDataPacket: func(data lksdk.DataPacket, params lksdk.DataReceiveParams) {
@@ -195,10 +215,8 @@ func connectLiveKitRoom(ctx context.Context, url, token string, events roomEvent
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	room, err := lksdk.ConnectToRoomWithToken(
-		url,
-		token,
-		cb,
+	room := lksdk.NewRoom(cb)
+	err := room.JoinWithContextAndToken(ctx, url, token,
 		lksdk.WithConnectTimeout(connectTimeout),
 	)
 	if err != nil {
@@ -276,6 +294,9 @@ func (m *MultiServer) Stop(ctx context.Context) error {
 	}()
 	select {
 	case <-done:
+		if m.httpClient != nil {
+			m.httpClient.CloseIdleConnections()
+		}
 		return nil
 	case <-ctx.Done():
 		return ctx.Err()
@@ -458,7 +479,7 @@ func (m *MultiServer) openSession(
 
 	pipe.SetAdoptFirstPacket(true)
 	pipe.SetDeadHandler(func() {
-		session.closeKeepRoom("heartbeat timeout")
+		go session.closeKeepRoom("heartbeat timeout")
 	})
 	password := m.password
 	var resolver func(string) (string, error)
@@ -603,9 +624,25 @@ func (m *MultiServer) deleteRemoteRoom(ctx context.Context, room string) error {
 	if m.cfg.SignalURL == "" || m.cfg.APIKey == "" || m.cfg.APISecret == "" {
 		return nil
 	}
-	client := lksdk.NewRoomServiceClient(m.cfg.SignalURL, m.cfg.APIKey, m.cfg.APISecret)
-	_, err := client.DeleteRoom(ctx, &livekitpb.DeleteRoomRequest{Room: room})
+	token, err := makeRoomDeleteToken(m.cfg.APIKey, m.cfg.APISecret)
+	if err != nil {
+		return err
+	}
+	ctx, err = twirp.WithHTTPRequestHeaders(ctx, http.Header{
+		"Authorization": []string{"Bearer " + token},
+	})
+	if err != nil {
+		return err
+	}
+	client := livekitpb.NewRoomServiceProtobufClient(signalling.ToHttpURL(m.cfg.SignalURL), m.httpClient)
+	_, err = client.DeleteRoom(ctx, &livekitpb.DeleteRoomRequest{Room: room})
 	return err
+}
+
+func makeRoomDeleteToken(apiKey, apiSecret string) (string, error) {
+	token := lkauth.NewAccessToken(apiKey, apiSecret)
+	token.SetVideoGrant(&lkauth.VideoGrant{RoomCreate: true})
+	return token.ToJWT()
 }
 
 func shortID() string {

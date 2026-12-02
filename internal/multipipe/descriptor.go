@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math/rand/v2"
 	"sync"
 	"time"
 
@@ -255,6 +256,7 @@ func buildServerMulti(
 		muxCfg := tunnel.Config{
 			FlushThreshold: eff.Int("mux_flush_threshold", 12000),
 			FlushInterval:  time.Duration(eff.Int("mux_flush_ms", 20)) * time.Millisecond,
+			FlushJitter:    time.Duration(eff.Int("mux_flush_jitter_ms", 10)) * time.Millisecond,
 			Registry:       registry,
 		}
 		srv := bond.NewServer(tubeNames, sessions, logger, muxCfg, registry)
@@ -364,6 +366,15 @@ func buildAll(
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
+			if i > 0 {
+				delay := 300*time.Millisecond + time.Duration(rand.Int64N(int64(1200*time.Millisecond)))
+				select {
+				case <-ctx.Done():
+					done <- outcome{idx: i, err: ctx.Err()}
+					return
+				case <-time.After(delay):
+				}
+			}
 			done <- buildOne(ctx, s, role, logger, i, spec)
 		}()
 	}

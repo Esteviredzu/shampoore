@@ -133,6 +133,13 @@ func (s *TunnelStream) Close() error {
 	var err error
 	s.closeOnce.Do(func() {
 		s.closed.Store(true)
+		s.dlMu.Lock()
+		timer := s.readTimer
+		s.readTimer = nil
+		s.dlMu.Unlock()
+		if timer != nil {
+			timer.Stop()
+		}
 		s.recvMu.Lock()
 		s.recvClosed = true
 		if s.recvErr == nil {
@@ -174,6 +181,13 @@ func (s *TunnelStream) deliverEOF(err error) {
 	s.notifyAck(nil)
 	s.closeOnce.Do(func() {
 		s.closed.Store(true)
+		s.dlMu.Lock()
+		timer := s.readTimer
+		s.readTimer = nil
+		s.dlMu.Unlock()
+		if timer != nil {
+			timer.Stop()
+		}
 		s.recvMu.Lock()
 		s.recvClosed = true
 		s.recvErr = err
@@ -189,6 +203,13 @@ func (s *TunnelStream) abort(err error) {
 	s.notifyAck(err)
 	s.closeOnce.Do(func() {
 		s.closed.Store(true)
+		s.dlMu.Lock()
+		timer := s.readTimer
+		s.readTimer = nil
+		s.dlMu.Unlock()
+		if timer != nil {
+			timer.Stop()
+		}
 		s.recvMu.Lock()
 		s.recvClosed = true
 		s.recvErr = err

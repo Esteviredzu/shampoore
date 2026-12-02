@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -16,6 +17,7 @@ import (
 	"github.com/Esteviredzu/shampoore/internal/auth"
 	"github.com/Esteviredzu/shampoore/internal/logging"
 	"github.com/Esteviredzu/shampoore/internal/multiplexing"
+	"github.com/Esteviredzu/shampoore/internal/net/stealth"
 	"github.com/Esteviredzu/shampoore/internal/transport"
 )
 
@@ -38,6 +40,8 @@ var errHelloPending = errors.New("tunnel: hello handshake is still pending")
 type Config struct {
 	FlushThreshold int
 	FlushInterval  time.Duration
+
+	FlushJitter time.Duration
 
 	UserID     string
 	ExitNodeID string
@@ -83,6 +87,7 @@ func DefaultConfig() Config {
 	return Config{
 		FlushThreshold: 12000,
 		FlushInterval:  20 * time.Millisecond,
+		FlushJitter:    10 * time.Millisecond,
 	}
 }
 
@@ -163,6 +168,9 @@ func New(
 	}
 	if cfg.FlushInterval <= 0 {
 		cfg.FlushInterval = 20 * time.Millisecond
+	}
+	if cfg.FlushJitter < 0 {
+		cfg.FlushJitter = 0
 	}
 	if max := t.MaxMessageSize(); max > 0 && cfg.FlushThreshold > max {
 		cfg.FlushThreshold = max
@@ -529,12 +537,22 @@ func (m *TunnelMultiplexer) heartbeatLoop(ctx context.Context) {
 		timeout = defaultPingTimeout
 	}
 
-	m.sendPing(ctx)
-
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
 	helloTicker := time.NewTicker(helloRetryInterval)
 	defer helloTicker.Stop()
+	pingCtx, cancelPing := context.WithCancel(ctx)
+	defer cancelPing()
+	go stealth.RunJitterLoop(pingCtx, stealth.JitterSpec{Base: interval, Spread: 0.2, Min: interval}, func(pingCtx context.Context) bool {
+		m.sendPing(pingCtx)
+		if !m.peerModern.Load() {
+			return true
+		}
+		last := m.lastRecv.Load()
+		if last > 0 && time.Since(time.Unix(0, last)) > timeout {
+			m.failSession(fmt.Errorf("tunnel: peer silent for %s", timeout))
+			return false
+		}
+		return true
+	})
 	for {
 		select {
 		case <-ctx.Done():
@@ -547,20 +565,6 @@ func (m *TunnelMultiplexer) heartbeatLoop(ctx context.Context) {
 				helloCancel()
 			}
 			continue
-		case <-ticker.C:
-		}
-		m.sendPing(ctx)
-		if !m.peerModern.Load() {
-
-			continue
-		}
-		last := m.lastRecv.Load()
-		if last == 0 {
-			continue
-		}
-		if time.Since(time.Unix(0, last)) > timeout {
-			m.failSession(fmt.Errorf("tunnel: peer silent for %s", timeout))
-			return
 		}
 	}
 }
@@ -763,6 +767,9 @@ func (m *TunnelMultiplexer) OpenStream(
 		if errors.Is(err, errHelloPending) {
 
 			m.forgetStream(id)
+			if err := stealth.SleepCtx(ctx, stealth.Jitter(stealth.JitterSpec{Base: 10 * time.Millisecond, Spread: 0.5, Min: time.Millisecond, Max: 25 * time.Millisecond})); err != nil {
+				return nil, err
+			}
 			continue
 		}
 		if err != nil {
@@ -1116,11 +1123,22 @@ func (m *TunnelMultiplexer) drainOutbound(err error) {
 	}
 }
 
+func (m *TunnelMultiplexer) flushDelay() time.Duration {
+	d := m.cfg.FlushInterval
+	if d <= 0 {
+		d = 20 * time.Millisecond
+	}
+	if m.cfg.FlushJitter > 0 {
+		d += time.Duration(rand.Int64N(int64(m.cfg.FlushJitter) + 1))
+	}
+	return d
+}
+
 func (m *TunnelMultiplexer) writeLoop(ctx context.Context, done chan struct{}) {
 	defer m.wg.Done()
 	defer close(done)
 
-	timer := time.NewTimer(m.cfg.FlushInterval)
+	timer := time.NewTimer(m.flushDelay())
 	defer timer.Stop()
 
 	var buf []byte
@@ -1151,7 +1169,7 @@ func (m *TunnelMultiplexer) writeLoop(ctx context.Context, done chan struct{}) {
 			default:
 			}
 		}
-		timer.Reset(m.cfg.FlushInterval)
+		timer.Reset(m.flushDelay())
 	}
 
 	for {
@@ -1194,7 +1212,7 @@ func (m *TunnelMultiplexer) writeLoop(ctx context.Context, done chan struct{}) {
 			if err := flush(ctx); err != nil && ctx.Err() == nil {
 				m.logger.Warn("tunnel: flush error: ", err)
 			}
-			timer.Reset(m.cfg.FlushInterval)
+			timer.Reset(m.flushDelay())
 
 		case <-ctx.Done():
 			if len(buf) > 0 {

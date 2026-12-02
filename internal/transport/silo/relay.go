@@ -69,6 +69,8 @@ func (relayProvider) RelayAsset(ctx capability.RelayContext) (capability.RelayAs
 		Upstream:      name + ":9000",
 		LocalUpstream: fmt.Sprintf("127.0.0.1:%d", port),
 		Compose:       buf.Bytes(),
+		MinIO:         true,
+		AccessKey:     strings.TrimSpace(ctx.Secrets["minio_root_user"]),
 		Steps: []capability.NodeStep{{
 			Name:    "create silo bucket",
 			Command: "docker exec shampoore-" + name + " mkdir -p " + capability.ShellQuote("/data/"+bucket),

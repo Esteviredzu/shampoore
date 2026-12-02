@@ -141,6 +141,7 @@ func buildTransport(
 	boardCfg.QueueSize = cfg.BoardQueue
 	boardCfg.HeartbeatDisabled = cfg.HeartbeatDisabled
 	boardCfg.UTLSProfile = cfg.UTLSProfile
+	boardCfg.Session = creds.session
 
 	client := NewBoardClient(logger, creds, boardCfg)
 	if err := client.Connect(ctx); err != nil {
@@ -194,6 +195,7 @@ func buildTransport(
 		srv := app.NewSingleSessionServer(session, logger, tunnel.Config{
 			FlushThreshold: eff.Int("mux_flush_threshold", 12000),
 			FlushInterval:  time.Duration(eff.Int("mux_flush_ms", 20)) * time.Millisecond,
+			FlushJitter:    time.Duration(eff.Int("mux_flush_jitter_ms", 10)) * time.Millisecond,
 			Registry:       registry,
 			ExitNodeID:     s.ExitNodeID,
 		}, registry, userIDs(cfg.Users))

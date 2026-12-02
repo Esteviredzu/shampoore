@@ -29,7 +29,7 @@ const (
 
 const (
 	defaultMaxMessageSize   = 16 << 10
-	defaultAckInterval      = 2 * time.Second
+	defaultAckInterval      = 12 * time.Second
 	defaultMaxUplinkRetries = 1
 	defaultReconnectDelay   = 500 * time.Millisecond
 	defaultReconnectMax     = 15 * time.Second
@@ -44,7 +44,7 @@ const (
 	defaultReorderCapacity       = 4096
 	defaultReorderMaxBytes       = 16 << 20
 	defaultDownlinkReplayBytes   = 4 << 20
-	defaultKeepAliveInterval     = 5 * time.Second
+	defaultKeepAliveInterval     = 20 * time.Second
 	defaultStableSessionLifetime = 15 * time.Second
 
 	defaultDeliveryTimeout = 30 * time.Second
@@ -322,6 +322,71 @@ func setNoBufferHeaders(w http.ResponseWriter) {
 func setStreamHeaders(w http.ResponseWriter) {
 	setNoBufferHeaders(w)
 	w.Header().Set("Content-Type", "application/octet-stream")
+	w.Header().Set("Accept-Ranges", "bytes")
+}
+
+func parseRangeOffset(r *http.Request, total int64) (int64, int64, bool) {
+	if r == nil {
+		return 0, 0, false
+	}
+	raw := strings.TrimSpace(r.Header.Get("Range"))
+	if raw == "" {
+		return 0, 0, false
+	}
+	if !strings.HasPrefix(strings.ToLower(raw), "bytes=") {
+		return 0, 0, false
+	}
+	spec := strings.TrimSpace(raw[len("bytes="):])
+	if strings.Contains(spec, ",") {
+		return 0, 0, false
+	}
+	parts := strings.SplitN(spec, "-", 2)
+	if len(parts) != 2 {
+		return 0, 0, false
+	}
+	startRaw := strings.TrimSpace(parts[0])
+	endRaw := strings.TrimSpace(parts[1])
+	if startRaw == "" {
+		return 0, 0, false
+	}
+	start, err := strconv.ParseInt(startRaw, 10, 64)
+	if err != nil || start < 0 {
+		return 0, 0, false
+	}
+	end := total - 1
+	if endRaw != "" {
+		parsed, err := strconv.ParseInt(endRaw, 10, 64)
+		if err != nil || parsed < start {
+			return 0, 0, false
+		}
+		end = parsed
+	}
+	if total > 0 && start >= total {
+		return 0, 0, false
+	}
+	if total > 0 && end >= total {
+		end = total - 1
+	}
+	if end < start {
+		return 0, 0, false
+	}
+	return start, end, true
+}
+
+func applyRangeHeaders(w http.ResponseWriter, r *http.Request, total int64) bool {
+	start, end, ok := parseRangeOffset(r, total)
+	if !ok {
+		return false
+	}
+	w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, total))
+	w.WriteHeader(http.StatusPartialContent)
+	return true
+}
+
+func writeDownlinkStatus(w http.ResponseWriter, r *http.Request, total int64) {
+	if !applyRangeHeaders(w, r, total) {
+		w.WriteHeader(http.StatusOK)
+	}
 }
 
 func flushResponse(w http.ResponseWriter) {

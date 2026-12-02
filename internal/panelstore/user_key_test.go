@@ -28,13 +28,13 @@ func TestPrepareRouteTransportNormalizesBareDomain(t *testing.T) {
 		RelayNodeID:   relay.ID,
 		ExitNodeID:    exit.ID,
 		TransportType: TransportRawWS,
-		Transport:     []byte(`{"server_url":"call2.kakaobaobab.casa","room":"room-1"}`),
+		Transport:     []byte(`{"server_url":"relay.example.com","room":"room-1"}`),
 		Enabled:       true,
 	})
 	if err != nil {
 		t.Fatalf("create raw_ws route: %v", err)
 	}
-	if got := transportDomain(t, rawWS.Transport, "server_url"); got != "wss://call2.kakaobaobab.casa" {
+	if got := transportDomain(t, rawWS.Transport, "server_url"); got != "wss://relay.example.com" {
 		t.Fatalf("raw_ws server_url = %q", got)
 	}
 
@@ -83,7 +83,7 @@ func TestBareAndSchemedDomainConflictOnSameRelay(t *testing.T) {
 		RelayNodeID:   relay.ID,
 		ExitNodeID:    exitA.ID,
 		TransportType: TransportRawWS,
-		Transport:     []byte(`{"server_url":"call2.kakaobaobab.casa","room":"room-a"}`),
+		Transport:     []byte(`{"server_url":"relay.example.com","room":"room-a"}`),
 		Enabled:       true,
 	}); err != nil {
 		t.Fatalf("create bare domain route: %v", err)
@@ -93,7 +93,7 @@ func TestBareAndSchemedDomainConflictOnSameRelay(t *testing.T) {
 		RelayNodeID:   relay.ID,
 		ExitNodeID:    exitB.ID,
 		TransportType: TransportRawWS,
-		Transport:     []byte(`{"server_url":"wss://call2.kakaobaobab.casa","room":"room-b"}`),
+		Transport:     []byte(`{"server_url":"wss://relay.example.com","room":"room-b"}`),
 		Enabled:       true,
 	})
 	if !errors.Is(err, ErrConflict) {

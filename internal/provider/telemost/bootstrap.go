@@ -12,12 +12,15 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Esteviredzu/shampoore/internal/net/stealth"
 	"github.com/Esteviredzu/shampoore/internal/net/utlsdial"
 )
 
 const (
 	pageOrigin  = "https://telemost.yandex.ru"
 	httpTimeout = 20 * time.Second
+
+	telemostAcceptLanguage = "ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7"
 
 	maxBootstrapResponseBytes = 4 << 20
 )
@@ -48,6 +51,19 @@ type bootstrapResult struct {
 	jar    http.CookieJar
 	http   *http.Client
 	instID string
+	fp     utlsdial.Fingerprint
+	ua     string
+	sess   *stealth.Session
+}
+
+func desktopProfile(raw string) utlsdial.Profile {
+	profile := utlsdial.NormalizeProfile(utlsdial.Profile(raw))
+	switch profile {
+	case utlsdial.ProfileEdge, utlsdial.ProfileFirefox, utlsdial.ProfileSafari, utlsdial.ProfileChrome:
+		return profile
+	default:
+		return utlsdial.ProfileChrome
+	}
 }
 
 func bootstrap(ctx context.Context, cfg *Config) (*bootstrapResult, error) {
@@ -64,13 +80,10 @@ func bootstrap(ctx context.Context, cfg *Config) (*bootstrapResult, error) {
 	if err != nil {
 		return nil, err
 	}
-	profile := utlsdial.Profile(cfg.UTLSProfile)
-	ua := utlsdial.UserAgent(profile)
-	httpClient := &http.Client{
-		Timeout:   httpTimeout,
-		Jar:       jar,
-		Transport: utlsdial.NewHTTPTransport(profile),
-	}
+	sess := stealth.NewSession(stealth.SessionConfig{Profile: desktopProfile(cfg.UTLSProfile), AcceptLanguage: telemostAcceptLanguage})
+	fp := sess.Fingerprint()
+	ua := sess.Meta().UserAgent
+	httpClient := sess.HTTPClient(stealth.HTTPClientOptions{Timeout: httpTimeout, Jar: jar})
 
 	instID := newUUID()
 
@@ -78,8 +91,14 @@ func bootstrap(ctx context.Context, cfg *Config) (*bootstrapResult, error) {
 	if err := fetchPage(ctx, httpClient, pageURL, ua); err != nil {
 		return nil, fmt.Errorf("telemost: get page: %w", err)
 	}
+	if err := stealth.SleepCtx(ctx, stealth.Jitter(stealth.JitterSpec{Base: 375 * time.Millisecond, Spread: 0.6, Min: 150 * time.Millisecond, Max: 600 * time.Millisecond})); err != nil {
+		return nil, err
+	}
+	if err := stealth.SleepCtx(ctx, stealth.Jitter(stealth.JitterSpec{Base: 375 * time.Millisecond, Spread: 0.6, Min: 150 * time.Millisecond, Max: 600 * time.Millisecond})); err != nil {
+		return nil, err
+	}
 
-	info, err := fetchConnection(ctx, httpClient, instID, cfg, conferenceLink)
+	info, err := fetchConnectionWithUA(ctx, httpClient, instID, cfg, conferenceLink, ua)
 	if err != nil {
 		return nil, err
 	}
@@ -89,6 +108,9 @@ func bootstrap(ctx context.Context, cfg *Config) (*bootstrapResult, error) {
 		jar:    jar,
 		http:   httpClient,
 		instID: instID,
+		fp:     fp,
+		ua:     ua,
+		sess:   sess,
 	}, nil
 }
 
@@ -106,6 +128,9 @@ func fakeBootstrap(url string) *bootstrapResult {
 			StateCheckPeriod: 30 * time.Second,
 		},
 		instID: newUUID(),
+		fp:     utlsdial.Resolve(utlsdial.ProfileChrome),
+		ua:     utlsdial.Resolve(utlsdial.ProfileChrome).UA,
+		sess:   stealth.NewSession(stealth.SessionConfig{Profile: utlsdial.ProfileChrome, AcceptLanguage: telemostAcceptLanguage}),
 	}
 }
 
@@ -116,7 +141,7 @@ func fetchPage(ctx context.Context, c *http.Client, pageURL, ua string) error {
 	}
 	req.Header.Set("User-Agent", ua)
 	req.Header.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
-	req.Header.Set("Accept-Language", "ru,en-US;q=0.7,en;q=0.3")
+	req.Header.Set("Accept-Language", telemostAcceptLanguage)
 
 	resp, err := c.Do(req)
 	if err != nil {
@@ -138,6 +163,17 @@ func fetchConnection(
 	cfg *Config,
 	conferenceLink string,
 ) (*ConferenceInfo, error) {
+	return fetchConnectionWithUA(ctx, c, instID, cfg, conferenceLink, utlsdial.Resolve(desktopProfile(cfg.UTLSProfile)).UA)
+}
+
+func fetchConnectionWithUA(
+	ctx context.Context,
+	c *http.Client,
+	instID string,
+	cfg *Config,
+	conferenceLink string,
+	ua string,
+) (*ConferenceInfo, error) {
 	q := url.Values{}
 	q.Set("next_gen_media_platform_allowed", "true")
 	q.Set("display_name", cfg.EffectiveDisplayName())
@@ -151,12 +187,11 @@ func fetchConnection(
 		return nil, err
 	}
 
-	req.Header.Set("User-Agent", utlsdial.UserAgent(utlsdial.Profile(cfg.UTLSProfile)))
+	req.Header.Set("User-Agent", ua)
 	req.Header.Set("Accept", "*/*")
-	req.Header.Set("Accept-Language", "en")
+	req.Header.Set("Accept-Language", telemostAcceptLanguage)
 	req.Header.Set("Referer", pageOrigin+"/")
 	req.Header.Set("Origin", pageOrigin)
-	req.Header.Set("content-type", "application/json")
 	req.Header.Set("Client-Instance-Id", instID)
 	req.Header.Set("X-Telemost-Client-Version", cfg.AppVersion)
 	req.Header.Set("idempotency-key", newUUID())

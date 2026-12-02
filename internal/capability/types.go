@@ -53,4 +53,7 @@ type RelayAsset struct {
 	Files         []Asset
 	Steps         []NodeStep
 	Domains       []string
+
+	MinIO     bool
+	AccessKey string
 }

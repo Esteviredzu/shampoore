@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	mrand "math/rand/v2"
 	"net/http"
 	"strconv"
 	"strings"
@@ -13,10 +14,18 @@ import (
 	"time"
 
 	"github.com/Esteviredzu/shampoore/internal/logging"
+	"github.com/Esteviredzu/shampoore/internal/net/stealth"
 	"github.com/Esteviredzu/shampoore/internal/transport"
 )
 
 const serverRecvQueueCap = 4096
+
+func jitterInterval(d time.Duration) time.Duration {
+	if d <= 0 {
+		return d
+	}
+	return d + time.Duration(mrand.Int64N(int64(d/4)+1))
+}
 
 const (
 	sparseFlushFrames = 8
@@ -31,6 +40,7 @@ type Handler struct {
 	logger    logging.ContextLogger
 	onSession SessionHandler
 	fallback  http.Handler
+	guard     *stealth.ServerGuard
 
 	mu       sync.Mutex
 	sessions map[string]*Session
@@ -51,7 +61,10 @@ func NewHandler(profile MimicProfile, cfg ServerConfig, onSession SessionHandler
 		profile:   p,
 		onSession: onSession,
 		fallback:  cfg.FallbackHandler,
-		sessions:  make(map[string]*Session),
+		guard: stealth.NewServerGuard(stealth.ServerGuardConfig{
+			AllowedMethods: []string{http.MethodGet, http.MethodHead, http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete, http.MethodOptions},
+		}),
+		sessions: make(map[string]*Session),
 	}
 	if err := p.Validate(); err != nil {
 		h.initErr = err
@@ -100,13 +113,13 @@ func (h *Handler) Close() error {
 
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if h.initErr != nil {
-		http.Error(w, "httpstream: not configured", http.StatusInternalServerError)
+		h.guard.ServeDecoy(w, r, http.StatusServiceUnavailable)
 		return
 	}
 	switch r.Method {
 	case http.MethodGet, http.MethodPost, http.MethodPut:
 	default:
-		h.serveFallback(w, r)
+		h.guard.ServeDecoy(w, r, http.StatusMethodNotAllowed)
 		return
 	}
 
@@ -139,14 +152,14 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			if h.logger != nil {
 				h.logger.Warn("httpstream: session authorization failed for ", info.UserID, ": ", err)
 			}
-			http.Error(w, "forbidden", http.StatusForbidden)
+			h.guard.ServeDecoy(w, r, http.StatusNotFound)
 			return
 		}
 	}
 
 	session, err := h.getOrCreate(info)
 	if err != nil {
-		http.Error(w, "session unavailable", http.StatusServiceUnavailable)
+		h.guard.ServeDecoy(w, r, http.StatusServiceUnavailable)
 		return
 	}
 	session.touch()
@@ -186,7 +199,7 @@ func (h *Handler) serveFallback(w http.ResponseWriter, r *http.Request) {
 		h.fallback.ServeHTTP(w, r)
 		return
 	}
-	http.NotFound(w, r)
+	h.guard.ServeDecoy(w, r, http.StatusNotFound)
 }
 
 func (h *Handler) getOrCreate(info SessionInfo) (*Session, error) {
@@ -699,31 +712,31 @@ func (h *Handler) handleUplink(w http.ResponseWriter, r *http.Request, session *
 	limit := int64(h.cfg.MaxUplinkBodyBytes)
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, limit))
 	if err != nil {
-		http.Error(w, "payload too large", http.StatusRequestEntityTooLarge)
+		h.guard.ServeDecoy(w, r, http.StatusRequestEntityTooLarge)
 		return
 	}
 	session.ctr.NetworkRecv.Add(int64(len(body)))
 
 	raw, err := h.profile.UnwrapUplinkBody(r.Header.Get("Content-Type"), body)
 	if err != nil {
-		http.Error(w, "bad request", http.StatusBadRequest)
+		h.guard.ServeDecoy(w, r, http.StatusBadRequest)
 		return
 	}
 	frame, err := decodeFrame(raw, h.profile.maxWireFrame())
 	if err != nil {
-		http.Error(w, "bad frame", http.StatusBadRequest)
+		h.guard.ServeDecoy(w, r, http.StatusBadRequest)
 		return
 	}
 	if frame.SessionID != session.sid {
-		http.Error(w, "session mismatch", http.StatusBadRequest)
+		h.guard.ServeDecoy(w, r, http.StatusBadRequest)
 		return
 	}
 	if err := session.handleFrame(frame); err != nil {
 		if errors.Is(err, transport.ErrTransportReset) {
-			http.Error(w, "reset", http.StatusConflict)
+			h.guard.ServeDecoy(w, r, http.StatusConflict)
 			return
 		}
-		http.Error(w, "bad frame", http.StatusBadRequest)
+		h.guard.ServeDecoy(w, r, http.StatusBadRequest)
 		return
 	}
 
@@ -749,12 +762,15 @@ func (h *Handler) handleDownlink(w http.ResponseWriter, r *http.Request, session
 
 func (h *Handler) downlinkStream(w http.ResponseWriter, r *http.Request, session *Session, cursor uint64) {
 	setStreamHeaders(w)
-	w.WriteHeader(http.StatusOK)
+	if h.profile.RangeSupport {
+		writeDownlinkStatus(w, r, int64(h.profile.MaxStreamBytes))
+	} else {
+		w.WriteHeader(http.StatusOK)
+	}
 	flushResponse(w)
-
 	budget := h.profile.MaxStreamBytes
 	initial := encodeFrame(frameKeepAlive, session.sid, session.generation.Load(), 0,
-		session.uplinkCursor.Load(), nil, 0)
+		session.uplinkCursor.Load(), nil, keepAlivePad(h.profile.Padding))
 	if err := writeFrame(w, initial); err != nil {
 		return
 	}
@@ -765,7 +781,7 @@ func (h *Handler) downlinkStream(w http.ResponseWriter, r *http.Request, session
 	}
 	duration := time.NewTimer(h.profile.MaxStreamDuration)
 	defer duration.Stop()
-	keepalive := time.NewTicker(h.cfg.KeepAliveInterval)
+	keepalive := time.NewTimer(jitterInterval(h.cfg.KeepAliveInterval))
 	defer keepalive.Stop()
 	watch := time.NewTicker(500 * time.Millisecond)
 	defer watch.Stop()
@@ -816,7 +832,7 @@ func (h *Handler) downlinkStream(w http.ResponseWriter, r *http.Request, session
 			session.touch()
 		case <-keepalive.C:
 			frame := encodeFrame(frameKeepAlive, session.sid, session.generation.Load(), 0,
-				session.uplinkCursor.Load(), nil, 0)
+				session.uplinkCursor.Load(), nil, keepAlivePad(h.profile.Padding))
 			if err := writeFrame(w, frame); err != nil {
 				return
 			}
@@ -825,13 +841,14 @@ func (h *Handler) downlinkStream(w http.ResponseWriter, r *http.Request, session
 			if budget <= 0 {
 				return
 			}
+			keepalive.Reset(jitterInterval(h.cfg.KeepAliveInterval))
 		case <-session.dlWait:
 		}
 	}
 }
 
 func (h *Handler) downlinkPoll(w http.ResponseWriter, r *http.Request, session *Session, cursor uint64) {
-	deadline := time.NewTimer(h.cfg.PollHold)
+	deadline := time.NewTimer(jitterInterval(h.cfg.PollHold))
 	defer deadline.Stop()
 	watch := time.NewTicker(500 * time.Millisecond)
 	defer watch.Stop()
@@ -853,7 +870,11 @@ func (h *Handler) downlinkPoll(w http.ResponseWriter, r *http.Request, session *
 		}
 		if len(frames) > 0 {
 			setStreamHeaders(w)
-			w.WriteHeader(http.StatusOK)
+			if h.profile.RangeSupport {
+				writeDownlinkStatus(w, r, int64(h.profile.MaxStreamBytes))
+			} else {
+				w.WriteHeader(http.StatusOK)
+			}
 			for _, frame := range frames {
 				if err := writeFrame(w, frame.wire); err != nil {
 					return
@@ -872,9 +893,13 @@ func (h *Handler) downlinkPoll(w http.ResponseWriter, r *http.Request, session *
 		case <-deadline.C:
 
 			setStreamHeaders(w)
-			w.WriteHeader(http.StatusOK)
+			if h.profile.RangeSupport {
+				writeDownlinkStatus(w, r, int64(h.profile.MaxStreamBytes))
+			} else {
+				w.WriteHeader(http.StatusOK)
+			}
 			frame := encodeFrame(frameKeepAlive, session.sid, session.generation.Load(), 0,
-				session.uplinkCursor.Load(), nil, 0)
+				session.uplinkCursor.Load(), nil, keepAlivePad(h.profile.Padding))
 			if err := writeFrame(w, frame); err != nil {
 				return
 			}

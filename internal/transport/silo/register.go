@@ -31,7 +31,7 @@ func init() {
 		DisplayName: "Silo S3",
 		Description: "Tunnel over Silo object storage",
 		Fields: []app.Field{
-			{Key: "endpoint", Label: "Домен / Endpoint", Type: app.FieldTypeText, Required: true, Placeholder: "s3.kakaobaobab.casa"},
+			{Key: "endpoint", Label: "Домен / Endpoint", Type: app.FieldTypeText, Required: true, Placeholder: "s3.example.com"},
 			{Key: "bucket", Label: "Bucket Name", Type: app.FieldTypeText, Required: true},
 			{Key: "access_key", Label: "Access Key", Type: app.FieldTypeText, Required: true},
 			{Key: "secret_key", Label: "Secret Key", Type: app.FieldTypePassword, Required: true},

@@ -82,6 +82,13 @@ func encodeFrame(kind frameKind, sid [16]byte, epoch uint32, seq, ack uint64, me
 	return out
 }
 
+func keepAlivePad(p Padding) int {
+	if pad := p.PadLen(frameHeaderSize); pad > 0 {
+		return pad
+	}
+	return 1 + mrand.IntN(64)
+}
+
 func decodeFrame(data []byte, maxSize int) (decodedFrame, error) {
 	var out decodedFrame
 	if len(data) < frameHeaderSize {

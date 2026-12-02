@@ -115,9 +115,9 @@ func Default() Config {
 			SmallExtraBytes: 32,
 		},
 		Pulse: Pulse{
-			PingIntervalMs: 5000,
+			PingIntervalMs: 10000,
 			PingTimeoutMs:  5000,
-			ReadIdleMs:     15000,
+			ReadIdleMs:     60000,
 			WriteTimeoutMs: 10000,
 		},
 		Lifecycle: Lifecycle{
@@ -191,6 +191,9 @@ func normalizePulse(c, d Pulse) Pulse {
 	c.PingIntervalMs = clampMin(c.PingIntervalMs, d.PingIntervalMs, 1)
 	c.PingTimeoutMs = clampMin(c.PingTimeoutMs, d.PingTimeoutMs, 1)
 	c.ReadIdleMs = clampMin(c.ReadIdleMs, d.ReadIdleMs, 1)
+	if c.ReadIdleMs < 3*c.PingIntervalMs {
+		c.ReadIdleMs = 3 * c.PingIntervalMs
+	}
 	c.WriteTimeoutMs = clampMin(c.WriteTimeoutMs, d.WriteTimeoutMs, 1)
 	return c
 }

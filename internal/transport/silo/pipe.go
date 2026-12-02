@@ -19,6 +19,7 @@ import (
 	"github.com/minio/minio-go/v7/pkg/credentials"
 
 	"github.com/Esteviredzu/shampoore/internal/logging"
+	"github.com/Esteviredzu/shampoore/internal/net/stealth"
 	"github.com/Esteviredzu/shampoore/internal/net/utlsdial"
 	"github.com/Esteviredzu/shampoore/internal/transport"
 )
@@ -33,7 +34,8 @@ type objectStore interface {
 }
 
 type minioStore struct {
-	client *minio.Client
+	client    *minio.Client
+	transport interface{ CloseIdleConnections() }
 }
 
 func (s *minioStore) BucketExists(ctx context.Context, bucket string) (bool, error) {
@@ -60,9 +62,18 @@ func (s *minioStore) ListObjects(ctx context.Context, bucket string, opts minio.
 	return s.client.ListObjects(ctx, bucket, opts)
 }
 
+func (s *minioStore) CloseIdleConnections() {
+	if s != nil && s.transport != nil {
+		s.transport.CloseIdleConnections()
+	}
+}
+
 func newMinioStore(cfg *Config) (objectStore, error) {
 
-	tr := utlsdial.NewHTTP1Transport(utlsdial.Profile(strings.TrimSpace(cfg.UTLSProfile)))
+	sess := stealth.NewSession(stealth.SessionConfig{Profile: utlsdial.Profile(strings.TrimSpace(cfg.UTLSProfile))})
+	base := utlsdial.NewHTTP1TransportFP(sess.Fingerprint())
+	base.DisableCompression = true
+	tr := sess.SDKTransport(base, stealth.SDKTransportOptions{UserAgent: sess.Meta().UserAgent, DisableCompression: true})
 
 	cl, err := minio.New(cfg.Endpoint, &minio.Options{
 		Creds:     credentials.NewStaticV4(cfg.AccessKey, cfg.SecretKey, ""),
@@ -72,7 +83,7 @@ func newMinioStore(cfg *Config) (objectStore, error) {
 	if err != nil {
 		return nil, fmt.Errorf("silo: create client: %w", err)
 	}
-	return &minioStore{client: cl}, nil
+	return &minioStore{client: cl, transport: tr.(interface{ CloseIdleConnections() })}, nil
 }
 
 type Pipe struct {
@@ -110,10 +121,14 @@ type Pipe struct {
 
 	lastWrite atomic.Int64
 
-	deadOnce sync.Once
-	deadCh   chan struct{}
-	deadMu   sync.Mutex
-	deadErr  error
+	deadOnce      sync.Once
+	deadCh        chan struct{}
+	deadMu        sync.Mutex
+	deadErr       error
+	activeMu      sync.Mutex
+	activeObjects map[string]struct{}
+	epoch         atomic.Uint64
+	pollWake      chan struct{}
 }
 
 type listedObject struct {
@@ -243,6 +258,8 @@ func newPipeWithStore(cfg *Config, role string, logger logging.ContextLogger, st
 		deferred:      make(map[string]*deferredBatch),
 		pendingDelete: make(map[string]struct{}),
 		deadCh:        make(chan struct{}),
+		activeObjects: make(map[string]struct{}),
+		pollWake:      make(chan struct{}, 1),
 	}, nil
 }
 
@@ -308,6 +325,15 @@ func (p *Pipe) Start(ctx context.Context) error {
 	pipeCtx, cancel := context.WithCancel(ctx)
 	p.ctx, p.cancel = pipeCtx, cancel
 	p.started = true
+	p.deadCh = make(chan struct{})
+	p.deadOnce = sync.Once{}
+	p.deadMu.Lock()
+	p.deadErr = nil
+	p.deadMu.Unlock()
+	p.epoch.Add(1)
+	p.activeMu.Lock()
+	p.activeObjects = make(map[string]struct{})
+	p.activeMu.Unlock()
 
 	p.wg.Add(1)
 	p.mu.Unlock()
@@ -324,7 +350,7 @@ func (p *Pipe) Start(ctx context.Context) error {
 	cancelInit()
 
 	p.mu.Lock()
-	if pipeCtx.Err() != nil {
+	if pipeCtx.Err() != nil || !p.started {
 		p.started = false
 		p.mu.Unlock()
 		p.wg.Done()
@@ -342,7 +368,9 @@ func (p *Pipe) Start(ctx context.Context) error {
 	p.wg.Done()
 	p.mu.Unlock()
 
-	p.logger.Info("silo: pipe started (write=", p.writePrefix, ", read=", p.readPrefix, ")")
+	if p.logger != nil {
+		p.logger.Info("silo: pipe started (write=", p.writePrefix, ", read=", p.readPrefix, ")")
+	}
 	return nil
 }
 
@@ -367,10 +395,14 @@ func (p *Pipe) rewindReadHead(_ bool) {
 	case p.wake <- struct{}{}:
 	default:
 	}
+	select {
+	case p.pollWake <- struct{}{}:
+	default:
+	}
 }
 
 func (p *Pipe) PurgeWritePrefix(ctx context.Context) {
-	if err := p.purgeWritePrefix(ctx); err != nil && ctx.Err() == nil {
+	if err := p.purgeWritePrefix(ctx); err != nil && ctx.Err() == nil && p.logger != nil {
 		p.logger.Debug("silo: purge ", p.writePrefix, ": ", err)
 	}
 }
@@ -381,6 +413,12 @@ func (p *Pipe) purgeWritePrefix(ctx context.Context) error {
 		Recursive: true,
 	})
 	var keys []string
+	p.activeMu.Lock()
+	active := make(map[string]struct{}, len(p.activeObjects))
+	for key := range p.activeObjects {
+		active[key] = struct{}{}
+	}
+	p.activeMu.Unlock()
 	for object := range objectCh {
 		if object.Err != nil {
 			if ctx.Err() == nil {
@@ -388,12 +426,16 @@ func (p *Pipe) purgeWritePrefix(ctx context.Context) error {
 			}
 			continue
 		}
-		keys = append(keys, object.Key)
+		if _, protected := active[object.Key]; !protected {
+			keys = append(keys, object.Key)
+		}
 	}
 	for _, key := range keys {
 		if err := p.store.RemoveObject(ctx, p.cfg.Bucket, key, minio.RemoveObjectOptions{}); err != nil &&
 			!isMissingObject(err) {
-			p.logger.Warn("silo: purge object ", key, ": ", err)
+			if p.logger != nil {
+				p.logger.Warn("silo: purge object ", key, ": ", err)
+			}
 		}
 	}
 	return nil
@@ -411,23 +453,15 @@ func (p *Pipe) purgeStale(ctx context.Context) {
 func (p *Pipe) deleteLoop(ctx context.Context) {
 	defer p.wg.Done()
 
-	interval := pendingDeleteInterval
-	if interval <= 0 {
-		interval = 500 * time.Millisecond
-	}
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
-
-	for {
+	stealth.RunJitterLoop(ctx, stealth.JitterSpec{Base: pendingDeleteInterval, Spread: 0.2, Min: 400 * time.Millisecond, Max: time.Second}, func(ctx context.Context) bool {
 		select {
-		case <-ctx.Done():
-			return
 		case <-p.deadCh:
-			return
-		case <-ticker.C:
+			return false
+		default:
 		}
 		p.retryPendingDeletes(ctx)
-	}
+		return true
+	})
 }
 
 func (p *Pipe) flushDeletes(ctx context.Context) {
@@ -469,6 +503,9 @@ func (p *Pipe) Stop(ctx context.Context) error {
 		cancel()
 	}
 	p.wg.Wait()
+	if closer, ok := p.store.(interface{ CloseIdleConnections() }); ok {
+		closer.CloseIdleConnections()
+	}
 	return nil
 }
 
@@ -496,6 +533,10 @@ func (p *Pipe) SendMessage(ctx context.Context, data []byte, _ string) error {
 	select {
 	case p.sendCh <- msg:
 		p.lastWrite.Store(time.Now().UnixNano())
+		select {
+		case p.pollWake <- struct{}{}:
+		default:
+		}
 	case <-ctx.Done():
 		return ctx.Err()
 	case <-pipeCtx.Done():
@@ -542,7 +583,8 @@ func (p *Pipe) sendLoop(ctx context.Context) {
 
 	minB := p.cfg.MinFileSizeKB * 1024
 	maxB := p.cfg.MaxFileSizeKB * 1024
-	flushDur := time.Duration(p.cfg.FlushMs) * time.Millisecond
+	flushBase := time.Duration(p.cfg.FlushMs) * time.Millisecond
+	flushDur := stealth.Jitter(stealth.JitterSpec{Base: flushBase, Spread: 0.2, Min: flushBase, Max: flushBase + flushBase/4})
 
 	targetSize := rand.Intn(maxB-minB+1) + minB
 
@@ -566,6 +608,7 @@ func (p *Pipe) sendLoop(ctx context.Context) {
 		pending = nil
 		buffer = buffer[:0]
 		targetSize = rand.Intn(maxB-minB+1) + minB
+		flushDur = stealth.Jitter(stealth.JitterSpec{Base: flushBase, Spread: 0.2, Min: flushBase, Max: flushBase + flushBase/4})
 	}
 
 	defer func() {
@@ -630,6 +673,18 @@ func (p *Pipe) sendLoop(ctx context.Context) {
 func (p *Pipe) upload(ctx context.Context, buf []byte) error {
 	objName := fmt.Sprintf("msg_%d_%d", time.Now().UnixNano(), rand.Int63())
 	fullKey := p.writePrefix + objName
+	epoch := p.epoch.Load()
+	p.activeMu.Lock()
+	p.activeObjects[fullKey] = struct{}{}
+	p.activeMu.Unlock()
+	uploaded := false
+	defer func() {
+		if !uploaded && p.epoch.Load() == epoch {
+			p.activeMu.Lock()
+			delete(p.activeObjects, fullKey)
+			p.activeMu.Unlock()
+		}
+	}()
 
 	reqCtx, cancel := context.WithTimeout(ctx, s3RequestTimeout)
 	defer cancel()
@@ -637,9 +692,12 @@ func (p *Pipe) upload(ctx context.Context, buf []byte) error {
 		ContentType: "application/octet-stream",
 	})
 	if err != nil {
-		p.logger.Warn("silo: put object failed: ", err)
+		if p.logger != nil {
+			p.logger.Warn("silo: put object failed: ", err)
+		}
 		return fmt.Errorf("silo: put object: %w", err)
 	}
+	uploaded = true
 
 	p.ctr.NetworkSent.Add(int64(len(buf)))
 	p.ctr.MessagesSent.Add(1)
@@ -647,11 +705,7 @@ func (p *Pipe) upload(ctx context.Context, buf []byte) error {
 	return nil
 }
 
-const (
-	maxPollBackoff = 150 * time.Millisecond
-
-	maxIdlePollInterval = 150 * time.Millisecond
-)
+const maxPollBackoff = 3 * time.Second
 
 var idleRescanInterval = 2 * time.Second
 
@@ -676,15 +730,10 @@ func (p *Pipe) receiveLoop(ctx context.Context) {
 	defer p.wg.Done()
 
 	base := time.Duration(p.cfg.PollIntervalMs) * time.Millisecond
-	if base < 10*time.Millisecond {
-		base = 10 * time.Millisecond
-	}
-	if base > maxIdlePollInterval {
-		base = maxIdlePollInterval
+	if base <= 0 {
+		base = 800 * time.Millisecond
 	}
 	delay := base
-	timer := time.NewTimer(delay)
-	defer timer.Stop()
 	lastProgress := time.Now()
 	sawTraffic := p.sawTraffic.Load()
 
@@ -695,12 +744,16 @@ func (p *Pipe) receiveLoop(ctx context.Context) {
 		delivered := p.pollOnce(ctx)
 		if delivered > 0 {
 			sawTraffic = true
-
-			delay = 0
+			delay = base
 			lastProgress = time.Now()
 			return true
 		}
-		delay = nextPollDelay(delay, base, maxPollBackoff)
+		next := nextPollDelay(delay, base, maxPollBackoff)
+		if base >= 800*time.Millisecond {
+			delay = stealth.Jitter(stealth.JitterSpec{Base: next, Spread: 0.2, Min: base, Max: 3 * time.Second})
+		} else {
+			delay = base
+		}
 		if sawTraffic && downloadSilenceLimit > 0 && time.Since(lastProgress) >= downloadSilenceLimit {
 			p.failSession(fmt.Errorf("silo: downlink silent for %s", downloadSilenceLimit))
 			return false
@@ -708,30 +761,22 @@ func (p *Pipe) receiveLoop(ctx context.Context) {
 		return true
 	}
 
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-p.deadCh:
-			return
-		case <-p.wake:
-			if !poll() {
-				return
-			}
-			if !timer.Stop() {
-				select {
-				case <-timer.C:
-				default:
-				}
-			}
-			timer.Reset(delay)
-		case <-timer.C:
-			if !poll() {
-				return
-			}
-			timer.Reset(delay)
+	stealth.RunJitterLoopWakeDynamic(ctx, func() stealth.JitterSpec {
+		if base >= 800*time.Millisecond {
+			return stealth.JitterSpec{Base: delay, Spread: 0.2, Min: base, Max: 3 * time.Second}
 		}
-	}
+		return stealth.JitterSpec{Base: base, Min: base, Max: base}
+	}, p.pollWake, func(ctx context.Context) bool {
+		select {
+		case <-p.deadCh:
+			return false
+		default:
+		}
+		if !poll() {
+			return false
+		}
+		return true
+	})
 }
 
 func (p *Pipe) idleHead(lastProgress time.Time) bool {
@@ -781,7 +826,7 @@ func (p *Pipe) pollOnce(ctx context.Context) int {
 
 	for object := range objectCh {
 		if object.Err != nil {
-			if listCtx.Err() == nil && ctx.Err() == nil {
+			if listCtx.Err() == nil && ctx.Err() == nil && p.logger != nil {
 				p.logger.Warn("silo: list objects under ", p.readPrefix, ": ", object.Err)
 			}
 			continue
@@ -876,7 +921,9 @@ func (p *Pipe) initializeReadCursor(ctx context.Context) bool {
 			p.scheduleDelete(key)
 		}
 	}
-	p.logger.Info("silo: skipped ", len(history), " existing objects up to ", last)
+	if p.logger != nil {
+		p.logger.Info("silo: skipped ", len(history), " existing objects up to ", last)
+	}
 	return true
 }
 
@@ -893,7 +940,7 @@ func (p *Pipe) initReadHead(ctx context.Context) (string, []listedObject, bool) 
 	for object := range objectCh {
 		if object.Err != nil {
 			failed = true
-			if listCtx.Err() == nil && ctx.Err() == nil {
+			if listCtx.Err() == nil && ctx.Err() == nil && p.logger != nil {
 				p.logger.Warn("silo: list objects under ", p.readPrefix, ": ", object.Err)
 			}
 			continue
@@ -904,7 +951,7 @@ func (p *Pipe) initReadHead(ctx context.Context) (string, []listedObject, bool) 
 			modified: object.LastModified,
 		})
 	}
-	if listCtx.Err() != nil && ctx.Err() == nil {
+	if listCtx.Err() != nil && ctx.Err() == nil && p.logger != nil {
 		p.logger.Warn("silo: initial list under ", p.readPrefix, " timed out")
 	}
 	if failed {
@@ -973,10 +1020,14 @@ func (p *Pipe) pruneDeferred(keep map[string]struct{}) {
 
 func (p *Pipe) deferOrDrop(obj listedObject, reason string) bool {
 	if p.noteDeferred(obj.key, obj.modified) {
-		p.logger.Warn("silo: dropping undeliverable object ", obj.key, " (", reason, ")")
+		if p.logger != nil {
+			p.logger.Warn("silo: dropping undeliverable object ", obj.key, " (", reason, ")")
+		}
 		return true
 	}
-	p.logger.Debug("silo: deferring object ", obj.key, " (", reason, ")")
+	if p.logger != nil {
+		p.logger.Debug("silo: deferring object ", obj.key, " (", reason, ")")
+	}
 	return false
 }
 
@@ -995,7 +1046,9 @@ func (p *Pipe) removeObject(ctx context.Context, key string) bool {
 			}
 			continue
 		}
-		p.logger.Warn("silo: remove object ", key, ": ", err)
+		if p.logger != nil {
+			p.logger.Warn("silo: remove object ", key, ": ", err)
+		}
 	}
 	return false
 }

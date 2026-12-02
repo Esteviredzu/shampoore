@@ -19,6 +19,7 @@ import (
 	"golang.org/x/time/rate"
 
 	"github.com/Esteviredzu/shampoore/internal/logging"
+	"github.com/Esteviredzu/shampoore/internal/net/stealth"
 	"github.com/Esteviredzu/shampoore/internal/net/utlsdial"
 	"github.com/Esteviredzu/shampoore/internal/netdial"
 	"github.com/Esteviredzu/shampoore/internal/relay"
@@ -129,8 +130,10 @@ type wsTransport struct {
 	reconnectDelay time.Duration
 
 	profile        utlsdial.Profile
+	fp             utlsdial.Fingerprint
 	warmupClient   *http.Client
 	wsDialer       *websocket.Dialer
+	stealthSession *stealth.Session
 	warmupPaths    []string
 	warmupMinDelay time.Duration
 	warmupMaxDelay time.Duration
@@ -275,6 +278,8 @@ func newTransport(cfg Config, logger logging.ContextLogger) *wsTransport {
 	shape := wsshape.Normalize(cfg.Shape)
 
 	ctx, cancel := context.WithCancel(context.Background())
+	stealthSession := stealth.NewSession(stealth.SessionConfig{Profile: utlsdial.Profile(strings.TrimSpace(cfg.UTLSProfile))})
+	fp := stealthSession.Fingerprint()
 	t := &wsTransport{
 		cfg:             cfg,
 		logger:          logger,
@@ -283,7 +288,9 @@ func newTransport(cfg Config, logger logging.ContextLogger) *wsTransport {
 		batchEnabled:    cfg.Batch,
 		paddingEnabled:  cfg.Padding,
 		reconnectDelay:  durationMs(shape.Lifecycle.ReconnectBaseMs),
-		profile:         utlsdial.Profile(strings.TrimSpace(cfg.UTLSProfile)),
+		profile:         fp.Profile,
+		fp:              fp,
+		stealthSession:  stealthSession,
 		warmupPaths:     append([]string(nil), warmupAssetPaths...),
 		warmupMinDelay:  durationMs(shape.Lifecycle.WarmupMinMs),
 		warmupMaxDelay:  durationMs(shape.Lifecycle.WarmupMaxMs),
@@ -310,11 +317,8 @@ func newTransport(cfg Config, logger logging.ContextLogger) *wsTransport {
 	}
 	t.lastMuxActivity.Store(time.Now().UnixNano())
 
-	t.warmupClient = &http.Client{
-		Transport: utlsdial.NewHTTPTransport(t.profile),
-		Timeout:   defaultWarmupTimeout,
-	}
-	t.wsDialer = utlsdial.NewWebSocketDialer(t.profile)
+	t.warmupClient = stealthSession.HTTPClient(stealth.HTTPClientOptions{Timeout: defaultWarmupTimeout, HTTP1Only: true})
+	t.wsDialer = stealthSession.WSDialer(stealth.WSOptions{HandshakeTimeout: defaultDialTimeout})
 	return t
 }
 
@@ -409,6 +413,8 @@ func nextBackoffDelay(delay time.Duration) time.Duration {
 }
 
 func (t *wsTransport) connectAndServe(parent context.Context, reconnect bool) (bool, time.Duration, error) {
+	var rotatedSessions sync.WaitGroup
+	defer rotatedSessions.Wait()
 	if err := validateSecureServerURL(t.cfg.ServerURL, t.cfg.AllowInsecureWS); err != nil {
 		return false, 0, err
 	}
@@ -426,7 +432,11 @@ func (t *wsTransport) connectAndServe(parent context.Context, reconnect bool) (b
 	}
 
 	t.logger.Info("raw_ws: connected (room=", t.cfg.Room, ")")
-	t.runSession(sess)
+	rotatedSessions.Add(1)
+	go func() {
+		defer rotatedSessions.Done()
+		t.runSession(sess)
+	}()
 
 	rotate := time.NewTimer(t.nextRotationDelay())
 	defer rotate.Stop()
@@ -466,7 +476,11 @@ func (t *wsTransport) connectAndServe(parent context.Context, reconnect bool) (b
 			cur = next
 
 			t.attachSession(next)
-			t.runSession(next)
+			rotatedSessions.Add(1)
+			go func() {
+				defer rotatedSessions.Done()
+				t.runSession(next)
+			}()
 
 			t.drainAndCloseSession(old, 500*time.Millisecond)
 			sessionStart = time.Now()
@@ -502,13 +516,14 @@ func (t *wsTransport) dialSession(parent context.Context) (*wsSession, error) {
 	defer cancelDial()
 
 	if t.warmupDone.CompareAndSwap(false, true) {
-
-		go t.warmup(t.transportCtx(), wsURL)
+		t.wg.Add(1)
+		go func() { defer t.wg.Done(); t.warmup(t.transportCtx(), wsURL) }()
 	}
 
 	dialer := t.newDialer()
 	dialer.Subprotocols = relay.AuthProtocols(room, t.cfg.Password, time.Now())
-	conn, resp, err := dialer.DialContext(dialCtx, wsURL, nil)
+	header := t.handshakeHeader(wsURL)
+	conn, resp, err := dialer.DialContext(dialCtx, wsURL, header)
 	if err != nil {
 		if resp != nil {
 			if resp.Body != nil {
@@ -592,6 +607,10 @@ func (t *wsTransport) newDialer() *websocket.Dialer {
 	}
 }
 
+func (t *wsTransport) handshakeHeader(wsURL string) http.Header {
+	return t.stealthSession.WSHeaders(wsURL, nil)
+}
+
 func (t *wsTransport) warmup(ctx context.Context, wsURL string) {
 	base, err := httpBaseURL(wsURL)
 	if err != nil {
@@ -621,9 +640,9 @@ func (t *wsTransport) warmup(ctx context.Context, wsURL string) {
 		if err != nil {
 			return
 		}
-		req.Header.Set("User-Agent", utlsdial.UserAgent(t.profile))
-		req.Header.Set("Accept", chromeAccept)
-		req.Header.Set("Accept-Language", chromeAcceptLanguage)
+		if err := t.stealthSession.ApplyHeaders(req, stealth.NavDocument); err != nil {
+			return
+		}
 		resp, err := t.warmupClient.Do(req)
 		if err != nil {
 			return
@@ -634,11 +653,19 @@ func (t *wsTransport) warmup(ctx context.Context, wsURL string) {
 }
 
 func (t *wsTransport) runSession(sess *wsSession) {
-	go t.readLoop(sess.ctx, sess)
-	go t.pingLoop(sess.ctx, sess)
-	go t.watchSession(sess)
+	var sessionWG sync.WaitGroup
+	launch := func(fn func()) { sessionWG.Add(1); go func() { defer sessionWG.Done(); fn() }() }
+	launch(func() { t.readLoop(sess.ctx, sess) })
+	launch(func() { t.watchSession(sess) })
 	if sess.queue != nil {
-		go t.sendLoop(sess.ctx, sess)
+		launch(func() { t.sendLoop(sess.ctx, sess) })
+	}
+	launch(func() { t.pingLoop(sess.ctx, sess) })
+	defer sessionWG.Wait()
+	select {
+	case <-sess.done:
+	case <-sess.ctx.Done():
+		sess.close()
 	}
 }
 
@@ -743,21 +770,19 @@ func (t *wsTransport) drainAndCloseSession(sess *wsSession, timeout time.Duratio
 		t.closeSession(sess)
 		return
 	}
-	go func() {
-		deadline := time.NewTimer(timeout)
-		defer deadline.Stop()
-		tick := time.NewTicker(10 * time.Millisecond)
-		defer tick.Stop()
-		for sess.queueLen() > 0 {
-			select {
-			case <-deadline.C:
-				t.closeSession(sess)
-				return
-			case <-tick.C:
-			}
+	deadline := time.NewTimer(timeout)
+	defer deadline.Stop()
+	tick := time.NewTicker(10 * time.Millisecond)
+	defer tick.Stop()
+	for sess.queueLen() > 0 {
+		select {
+		case <-deadline.C:
+			t.closeSession(sess)
+			return
+		case <-tick.C:
 		}
-		t.closeSession(sess)
-	}()
+	}
+	t.closeSession(sess)
 }
 
 func (t *wsTransport) closeSession(sess *wsSession) {
@@ -912,7 +937,9 @@ func (t *wsTransport) Stop(ctx context.Context) error {
 	if t.warmupClient != nil {
 		t.warmupClient.CloseIdleConnections()
 	}
-	t.logger.Info("raw_ws: stopped")
+	if t.logger != nil {
+		t.logger.Info("raw_ws: stopped")
+	}
 	return nil
 }
 
@@ -1225,22 +1252,18 @@ func (t *wsTransport) readLoop(ctx context.Context, sess *wsSession) {
 
 func (t *wsTransport) pingLoop(ctx context.Context, sess *wsSession) {
 	conn := sess.conn
-	ticker := time.NewTicker(t.pingEvery())
-	defer ticker.Stop()
-
-	for {
+	stealth.RunJitterLoop(ctx, stealth.JitterSpec{Base: t.pingEvery(), Spread: 0.2, Min: t.pingEvery()}, func(ctx context.Context) bool {
 		select {
-		case <-ctx.Done():
-			return
 		case <-sess.done:
-			return
-		case <-ticker.C:
-			if err := conn.WriteControl(websocket.PingMessage, nil, time.Now().Add(t.pingTimeout())); err != nil {
-				sess.fail(fmt.Errorf("%w: raw_ws: ping: %v", transport.ErrTransportReset, err))
-				return
-			}
+			return false
+		default:
 		}
-	}
+		if err := conn.WriteControl(websocket.PingMessage, nil, time.Now().Add(t.pingTimeout())); err != nil {
+			sess.fail(fmt.Errorf("%w: raw_ws: ping: %v", transport.ErrTransportReset, err))
+			return false
+		}
+		return true
+	})
 }
 
 func validateSecureServerURL(raw string, allowInsecure bool) error {

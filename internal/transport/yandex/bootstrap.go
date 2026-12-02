@@ -9,12 +9,14 @@ import (
 	"net/http"
 	"net/http/cookiejar"
 	"net/url"
+	"regexp"
 	"strings"
 	"time"
 
 	"github.com/google/uuid"
 
 	"github.com/Esteviredzu/shampoore/internal/names"
+	"github.com/Esteviredzu/shampoore/internal/net/stealth"
 	"github.com/Esteviredzu/shampoore/internal/net/utlsdial"
 )
 
@@ -24,7 +26,72 @@ var (
 
 const (
 	httpTimeout = 20 * time.Second
+
+	yandexAcceptLanguage = "ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7"
 )
+
+var (
+	browserVersionRE = regexp.MustCompile(`(?i)(?:Chrome|Firefox|Version|Edg|OPR)/([0-9][0-9._]*)`)
+	yandexOS         = []struct {
+		needle string
+		name   string
+	}{
+		{"iphone", "iOS"},
+		{"ipad", "iPadOS"},
+		{"android", "Android"},
+		{"windows", "Windows"},
+		{"mac", "macOS"},
+		{"linux", "Linux"},
+	}
+)
+
+func browserName(fp utlsdial.Fingerprint) string {
+	return browserNameForUA(fp.UA)
+}
+
+func browserNameForUA(ua string) string {
+	ua = strings.ToLower(ua)
+	switch {
+	case strings.Contains(ua, "edg/"):
+		return "Edge"
+	case strings.Contains(ua, "firefox/"):
+		return "Firefox"
+	case strings.Contains(ua, "chrome/") || strings.Contains(ua, "crios/"):
+		return "Chrome"
+	case strings.Contains(ua, "safari/"):
+		return "Safari"
+	default:
+		return "Chrome"
+	}
+}
+
+func browserVersion(fp utlsdial.Fingerprint) string {
+	return browserVersionForUA(fp.UA, fp.Hello.Version)
+}
+
+func browserVersionForUA(ua, helloVersion string) string {
+	if versions := browserVersionRE.FindStringSubmatch(ua); len(versions) == 2 {
+		return strings.ReplaceAll(versions[1], "_", ".")
+	}
+	if helloVersion != "" {
+		return helloVersion
+	}
+	return "133.0.0.0"
+}
+
+func browserOS(fp utlsdial.Fingerprint) string {
+	return browserOSForUA(fp.UA)
+}
+
+func browserOSForUA(ua string) string {
+	ua = strings.ToLower(ua)
+	for _, entry := range yandexOS {
+		if strings.Contains(ua, entry.needle) {
+			return entry.name
+		}
+	}
+	return "Windows"
+}
 
 type Credentials struct {
 	Cookie          string
@@ -35,6 +102,12 @@ type Credentials struct {
 	UserHash        string
 	Intermediate    string
 	ParticipantName string
+
+	UserAgent      string
+	Browser        string
+	BrowserVersion string
+	OS             string
+	session        *stealth.Session
 }
 
 func Bootstrap(ctx context.Context, hash, utlsProfile string) (*Credentials, error) {
@@ -44,17 +117,13 @@ func Bootstrap(ctx context.Context, hash, utlsProfile string) (*Credentials, err
 	}
 
 	chosenName := names.Random()
-	profile := utlsdial.Profile(utlsProfile)
-	ua := utlsdial.UserAgent(profile)
-
+	sess := stealth.NewSession(stealth.SessionConfig{Profile: utlsdial.Profile(utlsProfile), AcceptLanguage: yandexAcceptLanguage})
+	fp := sess.Fingerprint()
+	ua := sess.Meta().UserAgent
 	guestURL := boardOrigin + "/guest/?hash=" + hash
 
 	jar, _ := cookiejar.New(nil)
-	client := &http.Client{
-		Timeout:   httpTimeout,
-		Jar:       jar,
-		Transport: utlsdial.NewHTTPTransport(profile),
-	}
+	client := sess.HTTPClient(stealth.HTTPClientOptions{Timeout: httpTimeout, Jar: jar, HTTP1Only: true})
 
 	cookieHeader, tokenValue, err := requestGuestToken(
 		ctx, client, guestURL, hash, chosenName, ua,
@@ -88,6 +157,11 @@ func Bootstrap(ctx context.Context, hash, utlsProfile string) (*Credentials, err
 		UserHash:        userHash,
 		Intermediate:    uuid.NewString(),
 		ParticipantName: participantName,
+		UserAgent:       ua,
+		Browser:         browserName(fp),
+		BrowserVersion:  browserVersion(fp),
+		OS:              browserOS(fp),
+		session:         sess,
 	}, nil
 }
 
@@ -104,7 +178,15 @@ func requestGuestToken(
 		return "", "", err
 	}
 	getReq.Header.Set("User-Agent", ua)
-	getReq.Header.Set("Accept-Language", "ru,en-US;q=0.7,en;q=0.3")
+	getReq.Header.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8")
+	getReq.Header.Set("Accept-Language", yandexAcceptLanguage)
+	getReq.Header.Set("Cache-Control", "no-cache")
+	getReq.Header.Set("Pragma", "no-cache")
+	getReq.Header.Set("Sec-Fetch-Site", "none")
+	getReq.Header.Set("Sec-Fetch-Mode", "navigate")
+	getReq.Header.Set("Sec-Fetch-Dest", "document")
+	getReq.Header.Set("Sec-Fetch-User", "?1")
+	getReq.Header.Set("Upgrade-Insecure-Requests", "1")
 
 	getResp, err := client.Do(getReq)
 	if err != nil {
@@ -115,6 +197,9 @@ func requestGuestToken(
 
 	if getResp.StatusCode >= 400 {
 		return "", "", fmt.Errorf("GET %s -> %d", guestURL, getResp.StatusCode)
+	}
+	if err := stealth.SleepCtx(ctx, stealth.Jitter(stealth.JitterSpec{Base: 375 * time.Millisecond, Spread: 0.6, Min: 150 * time.Millisecond, Max: 600 * time.Millisecond})); err != nil {
+		return "", "", err
 	}
 
 	inner := map[string]string{"name": name, "hash": presentation}
@@ -148,6 +233,12 @@ func requestGuestToken(
 	postReq.Header.Set("Origin", boardOrigin)
 	postReq.Header.Set("Referer", guestURL)
 	postReq.Header.Set("Accept", "application/json, text/javascript, */*; q=0.01")
+	postReq.Header.Set("Accept-Language", yandexAcceptLanguage)
+	postReq.Header.Set("Cache-Control", "no-cache")
+	postReq.Header.Set("Pragma", "no-cache")
+	postReq.Header.Set("Sec-Fetch-Site", "same-origin")
+	postReq.Header.Set("Sec-Fetch-Mode", "cors")
+	postReq.Header.Set("Sec-Fetch-Dest", "empty")
 
 	postResp, err := client.Do(postReq)
 	if err != nil {

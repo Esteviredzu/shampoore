@@ -37,7 +37,7 @@ type Config struct {
 
 func DefaultConfig() Config {
 	return Config{
-		Endpoint:       "s3.kakaobaobab.casa",
+		Endpoint:       "s3.example.com",
 		Bucket:         "shampoore-tunnel",
 		UseSSL:         true,
 		TunnelID:       "default",

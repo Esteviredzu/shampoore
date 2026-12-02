@@ -274,6 +274,13 @@ func (c *BoardClient) dashboardHeartbeat(ctx context.Context, packetID int) erro
 }
 
 func (c *BoardClient) makeDashboardOptions() map[string]any {
+	screen := map[string]any{"width": 1920, "height": 1080}
+	if c.cfg.Session != nil {
+		meta := c.cfg.Session.Meta()
+		if meta.Screen.Width > 0 && meta.Screen.Height > 0 {
+			screen = map[string]any{"width": meta.Screen.Width, "height": meta.Screen.Height}
+		}
+	}
 	return map[string]any{
 		"type": "landing",
 		"participant": map[string]any{
@@ -297,11 +304,32 @@ func (c *BoardClient) makeDashboardOptions() map[string]any {
 		},
 		"intermediate": c.creds.Intermediate,
 		"device": map[string]any{
-			"screen":         map[string]any{"width": 1920, "height": 1080},
-			"browser":        "Firefox",
-			"browserVersion": "155",
-			"os":             "Linux",
+			"screen":         screen,
+			"browser":        browserOrDefault(c.creds.Browser, c.creds.UserAgent),
+			"browserVersion": browserVersionOrDefault(c.creds.BrowserVersion, c.creds.UserAgent),
+			"os":             osOrDefault(c.creds.OS, c.creds.UserAgent),
 			"cookies":        true,
 		},
 	}
+}
+
+func browserOrDefault(browser, ua string) string {
+	if strings.TrimSpace(browser) != "" {
+		return browser
+	}
+	return browserNameForUA(ua)
+}
+
+func browserVersionOrDefault(version, ua string) string {
+	if strings.TrimSpace(version) != "" {
+		return version
+	}
+	return browserVersionForUA(ua, "")
+}
+
+func osOrDefault(osName, ua string) string {
+	if strings.TrimSpace(osName) != "" {
+		return osName
+	}
+	return browserOSForUA(ua)
 }

@@ -194,6 +194,7 @@ func build(
 		muxCfg := tunnel.Config{
 			FlushThreshold: eff.Int("mux_flush_threshold", 12000),
 			FlushInterval:  time.Duration(eff.Int("mux_flush_ms", 5)) * time.Millisecond,
+			FlushJitter:    time.Duration(eff.Int("mux_flush_jitter_ms", 10)) * time.Millisecond,
 			Registry:       registry,
 		}
 		srv := lk.NewMultiServer(cfg, logger, registry, muxCfg, s.EncryptionPassword)

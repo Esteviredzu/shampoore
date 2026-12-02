@@ -259,24 +259,18 @@ func TestProfileMatchesHAR(t *testing.T) {
 	if profile.DownlinkMode != httpstream.DownlinkStream {
 		t.Fatalf("downlink mode = %q", profile.DownlinkMode)
 	}
-	if profile.MaxStreamBytes != 256<<20 || profile.MaxStreamDuration != 30*time.Minute {
+	if profile.MaxStreamBytes != 288<<20 || profile.MaxStreamDuration != 36*time.Minute {
 		t.Fatalf("stream limits = %d/%s", profile.MaxStreamBytes, profile.MaxStreamDuration)
 	}
 	if profile.UplinkBatchWindow != 15*time.Millisecond || profile.MaxUplinkBatchBytes != 32<<10 {
 		t.Fatalf("uplink batch = %s/%d", profile.UplinkBatchWindow, profile.MaxUplinkBatchBytes)
 	}
-	if profile.DownlinkReplayBytes != 16<<20 || profile.AckInterval != 500*time.Millisecond || profile.MaxUplinkInflight != 2 {
-		t.Fatalf("replay/ack/inflight = %d/%s/%d, want 16MiB/500ms/2 (stable tuning)",
+	if profile.DownlinkReplayBytes != 16<<20 || profile.AckInterval != 12*time.Second || profile.MaxUplinkInflight != 2 {
+		t.Fatalf("replay/ack/inflight = %d/%s/%d, want 16MiB/12s/2 (stable tuning)",
 			profile.DownlinkReplayBytes, profile.AckInterval, profile.MaxUplinkInflight)
 	}
-	wantBuckets := []int{560, 1536, 4096, 16384, 65536}
-	if len(profile.Padding.TargetBuckets) != len(wantBuckets) {
-		t.Fatalf("buckets = %v", profile.Padding.TargetBuckets)
-	}
-	for i := range wantBuckets {
-		if profile.Padding.TargetBuckets[i] != wantBuckets[i] {
-			t.Fatalf("buckets = %v", profile.Padding.TargetBuckets)
-		}
+	if len(profile.Padding.TargetBuckets) != 0 {
+		t.Fatalf("fixed target buckets remain configured: %v", profile.Padding.TargetBuckets)
 	}
 	if profile.Padding.MinPad != 64 || profile.Padding.MaxPad != 512 {
 		t.Fatalf("padding = %+v", profile.Padding)
@@ -309,7 +303,7 @@ func TestProfileMatchesHAR(t *testing.T) {
 		t.Fatalf("decoys = %+v", profile.DecoyRequests)
 	}
 	decoy := profile.DecoyRequests[0]
-	if decoy.IntervalMin != 12*time.Second || decoy.IntervalMax != 25*time.Second {
+	if decoy.IntervalMin != 30*time.Second || decoy.IntervalMax != 90*time.Second {
 		t.Fatalf("decoy interval = %s..%s", decoy.IntervalMin, decoy.IntervalMax)
 	}
 }

@@ -692,7 +692,7 @@ func build(ctx context.Context, s *app.Settings, role string,
 ## 5. Чек-лист перед коммитом
 
 ```bash
-cd /home/archer/mans/projects/shampoore-core
+cd /path/to/shampoore-core
 
 gofmt -w internal/transport/<my_transport>
 go build ./...
