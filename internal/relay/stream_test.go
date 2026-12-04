@@ -1,8 +1,6 @@
 package relay
 
 import (
-	"context"
-	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -99,12 +97,6 @@ func TestStreamLegacyPathRejectsBadPassword(t *testing.T) {
 
 func TestStreamDecoyTelemetryForStrangers(t *testing.T) {
 	s := New("secret")
-	feed := NewFeed(FeedOptions{
-		Offline: true,
-		Now:     func() time.Time { return fixedNow() },
-	})
-	feed.Refresh(context.Background())
-	s.SetFeed(feed)
 	s.SetDecoyDir(writeDecoySite(t, map[string]string{"index.html": "<html>decoy</html>"}))
 	s.tickDelay = func() time.Duration { return 5 * time.Millisecond }
 
@@ -119,30 +111,16 @@ func TestStreamDecoyTelemetryForStrangers(t *testing.T) {
 		t.Fatalf("decoy subprotocol = %q", got)
 	}
 
-	ticks := readTicks(t, conn, 2)
-	for _, tick := range ticks {
-		if tick.Type != "tick" {
-			t.Fatalf("tick type = %q", tick.Type)
-		}
-		if len(tick.Quotes) == 0 {
-			t.Fatalf("tick has no quotes: %+v", tick)
-		}
-		for _, q := range tick.Quotes {
-			if q.Price <= 0 || q.Symbol == "" {
-				t.Fatalf("invalid quote %+v", q)
-			}
-		}
-		if len(tick.News) != 1 || tick.News[0].Title == "" {
-			t.Fatalf("tick has no headline: %+v", tick)
+	lower, upper := frameSizeBounds(s.Shape())
+	for i, frame := range readFrames(t, conn, 4) {
+		if len(frame) < lower || len(frame) > upper {
+			t.Fatalf("frame %d = %d bytes outside %d..%d", i, len(frame), lower, upper)
 		}
 	}
 }
 
 func TestStreamWrongOrStaleTokenGetsDecoyFeed(t *testing.T) {
 	s := New("secret")
-	feed := NewFeed(FeedOptions{Offline: true})
-	feed.Refresh(context.Background())
-	s.SetFeed(feed)
 	s.tickDelay = func() time.Duration { return 5 * time.Millisecond }
 
 	srv := httptest.NewServer(s)
@@ -165,23 +143,4 @@ func TestStreamWrongOrStaleTokenGetsDecoyFeed(t *testing.T) {
 			}
 		})
 	}
-}
-
-func readTicks(t *testing.T, conn *websocket.Conn, want int) []Tick {
-	t.Helper()
-	var ticks []Tick
-	deadline := time.Now().Add(3 * time.Second)
-	for len(ticks) < want {
-		_ = conn.SetReadDeadline(deadline)
-		_, data, err := conn.ReadMessage()
-		if err != nil {
-			t.Fatalf("read tick: %v", err)
-		}
-		var tick Tick
-		if err := json.Unmarshal(data, &tick); err != nil {
-			t.Fatalf("decode tick %q: %v", data, err)
-		}
-		ticks = append(ticks, tick)
-	}
-	return ticks
 }

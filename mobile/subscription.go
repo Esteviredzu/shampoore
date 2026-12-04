@@ -20,7 +20,7 @@ func ConfigLinks(subscription string) (string, error) {
 		}
 		userID := strings.TrimSpace(setting.UserID)
 		if userID == "" {
-			userID = app.TransportUserID(setting.Transport)
+			userID = app.TransportUserIDForKind(setting.Type, setting.Transport)
 		}
 		if userID != "" && strings.TrimSpace(setting.EncryptionPassword) == "" {
 			return "", fmt.Errorf("mobile: config %d (%s) has user %q but no encryption_password", i, setting.Type, userID)

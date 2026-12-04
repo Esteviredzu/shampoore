@@ -1,32 +1,43 @@
 {{- range .Sites }}
 {{- $upstream := .Upstream }}
-{{- $minio := .MinIO }}
-{{- $key := .AccessKey }}
+{{- $guard := .Guard }}
+{{- $shape := .ShapeEndpoint }}
 {{- range .Domains }}
 {{ . }} {
-{{- if $minio }}
+{{- if $guard }}
 	header {
 		-Server
 		-X-Powered-By
 	}
-{{- if $key }}
-	@aws {
-		header Authorization "AWS4-HMAC-SHA256 Credential={{ $key }}/*"
-		not path /minio/* /minio
-	}
-	handle @aws {
+{{- if $shape }}
+	# The relay owns the shared traffic profile, so the decoy website and the
+	# raw_ws tunnel always read the same ws-shape.json.
+	handle /ws-shape.json {
 		reverse_proxy {{ $upstream }}
 	}
-	{{- end }}
+{{- end }}
+{{- if and $guard.AuthHeader $guard.AuthPattern }}
+	@guarded {
+		header {{ $guard.AuthHeader }} "{{ $guard.AuthPattern }}"
+{{- if $guard.BlockPaths }}
+		not path {{ range $i, $p := $guard.BlockPaths }}{{ if $i }} {{ end }}{{ $p }}{{ end }}
+{{- end }}
+	}
+	handle @guarded {
+		reverse_proxy {{ $upstream }}
+	}
+{{- end }}
+{{- $etag := $guard.ETag }}
+{{- if not $etag }}{{ $etag = "decoy-v1" }}{{ end }}
 	handle {
 		header {
 			-Server
 			-X-Powered-By
 			Content-Type "text/html; charset=utf-8"
 			Cache-Control "public, max-age=300"
-			ETag "\"silo-decoy-v1\""
+			ETag "\"{{ $etag }}\""
 		}
-		@decoy_cached header If-None-Match "\"silo-decoy-v1\""
+		@decoy_cached header If-None-Match "\"{{ $etag }}\""
 		respond @decoy_cached "" 304
 		respond <<HTML 404
 		<!doctype html>
@@ -42,6 +53,8 @@
 		-Server
 		-X-Powered-By
 	}
+	# Catch-all proxy: this upstream serves the decoy site, the /ws-shape.json
+	# profile and the tunnel itself.
 	reverse_proxy {{ $upstream }}
 {{- end }}
 }

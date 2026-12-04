@@ -16,12 +16,6 @@ func BaseSecretSpecs() []capability.SecretSpec {
 			Generator: capability.SecretGenerator{Kind: "hex", Bytes: 32},
 			Editable:  true,
 		},
-		{
-			Key:       "tunnel_id",
-			Label:     "Tunnel ID",
-			Generator: capability.SecretGenerator{Kind: "literal", Prefix: "shampoore"},
-			Editable:  false,
-		},
 	}
 }
 

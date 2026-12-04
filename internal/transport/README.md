@@ -97,8 +97,9 @@ type Pipe interface {
 }
 ```
 
-`app.BuildRuntime` сам оборачивает `Pipe` в транспортный адаптер.
-
+`BuildRuntime` работает только с `BuildResult.Transport`; адаптер
+`Pipe -> Transport` пишется внутри транспортного пакета (как в `silo` или
+`provider/livekit`).
 ### 2.3. `app.SessionServer` и `app.SingleSessionServer`
 
 Если транспорту нужен серверный режим, верните из `Build` один из вариантов:
@@ -148,11 +149,23 @@ type Descriptor struct {
 
     Fields []Field
 
+    DomainField   string   // JSON key holding the route domain
+    DefaultScheme string   // "wss" / "https"
+
     Caps Capabilities
 
     DecodeURL func(url.Values) (json.RawMessage, error)
     EncodeURL func(json.RawMessage, url.Values) error
     Validate  func(json.RawMessage) error
+
+    // Called with the merged route transport on both client and exit.
+    FinalizeRoute func(ctx RouteContext, raw json.RawMessage) (json.RawMessage, error)
+    // Called when the panel saves a route (normalizing user input).
+    NormalizeRouteTransport func(raw json.RawMessage) (json.RawMessage, error)
+    // Called when projecting the transport into shampoore:// / t64.
+    ClientTransport func(raw json.RawMessage) (json.RawMessage, error)
+    // Used to reject two subflows that share one upstream channel.
+    ChannelKey func(raw json.RawMessage) string
 
     Defaults Values
     Build    Builder
@@ -160,6 +173,7 @@ type Descriptor struct {
     Aliases      []string
     DefaultRelay bool
 
+    // Legacy fields, kept for compatibility; prefer Caps.
     BuildSubscriptionConfig RouteConfigBuilder
     BuildServerConfig       RouteConfigBuilder
     RelayUpstream           string
@@ -176,6 +190,17 @@ type Descriptor struct {
 
 `Build` вызывается на клиенте и на Exit с ролью `"client"` или `"server"`.
 Не хардкодьте роль по имени транспорта - используйте аргумент `role`.
+
+Ключевые хуки, которые легко пропустить:
+
+- `DomainField` обязателен для транспорта с `Caps.Relay`: панель и `routeplan`
+  берут из него домен маршрута и без него падают с «has no domain».
+- `FinalizeRoute` вызывается и для клиента, и для Exit (персональные
+  room/namespace/схема). `NormalizeRouteTransport` — только при сохранении
+  маршрута. `ClientTransport` — только при выдаче ссылки/`t64`.
+- `ChannelKey` нужен транспортам, где несколько subflow могут попасть в один
+  внешний канал (конференция, доска, бакет): `panelstore` отвергает дубликаты.
+
 
 ### 2.5. `app.Capabilities`: что включает поведение
 
@@ -248,15 +273,67 @@ type RelayProvider interface {
     RelayUpstream() string
     RelaySecrets() []string
     RelayAsset(capability.RelayContext) (capability.RelayAsset, error)
+    RelayPortSpan() int        // how many ports one instance needs
+    RelaySignalPortIndex() int // which port Caddy proxies to
     SupportsDecoy() bool
 }
 ```
 
 - `RelayAsset` возвращает docker-compose-фрагмент, файлы и post-deploy шаги.
-- `RelayContext` содержит `NodeID`, `NodeName`, `Domain`, `LocalRelay`,
-  `Secrets`, `RouteIDs`, `ExitNodeIDs`, `ExitDomains`.
-- `RelaySecrets()` - ключи, которые обязаны быть в секретах Relay-ноды.
+- `RelayUpstream()` обязан быть `host:port`; из порта выводится базовый порт
+  инстанса. Без `RelayPortSpan`/`RelaySignalPortIndex` multi-instance порты
+  наложатся друг на друга.
+- `RelaySecrets()` - ключи, которые обязаны быть в секретах Relay-ноды
+  (`provisioner` падает, если хотя бы одного нет).
 - `SupportsDecoy()` - можно ли включить сайт-приманку (`Caddy`).
+
+`RelayAsset`:
+
+```go
+type RelayAsset struct {
+    Name, Upstream, LocalUpstream string
+    Compose []byte
+    Files   []Asset
+    Steps   []NodeStep
+
+    // Optional: gate the upstream behind a header/path rule on the relay edge.
+    HTTP *RelayHTTPGuard
+}
+
+type RelayHTTPGuard struct {
+    AuthHeader  string   // e.g. "Authorization"
+    AuthPattern string   // e.g. "AWS4-HMAC-SHA256 Credential=<key>/*"
+    BlockPaths  []string // e.g. ["/minio/*", "/minio"]
+    ETag        string   // decoy cache validator
+}
+```
+
+`HTTP` заменил прежние вендор-специфичные `MinIO`/`AccessKey`: общий
+`Caddyfile.tmpl` рендерит `header <AuthHeader> "<AuthPattern>"`, `not path ...`
+и `ETag` из дескриптора, так что новый объектный транспорт не правит шаблон.
+
+#### `Caps.Relay` + sidecar-демоны
+
+Если транспорту нужен вспомогательный демон рядом с relay (брокер, прокси),
+реализуйте опциональный интерфейс:
+
+```go
+type RelaySidecarProvider interface {
+    RelaySidecars() []capability.RelaySidecar
+}
+
+type RelaySidecar struct {
+    Name    string
+    Options []string  // CLI flag / env keys, e.g. "mybroker-listen"
+    Enabled func(capability.SidecarEnv) bool
+    Start   func(ctx context.Context, env capability.SidecarEnv) (capability.SidecarStop, error)
+}
+```
+
+`cmd/shampoore-relay` импортирует только `_ "internal/transport/all"`, через
+`app.AllRelaySidecars()` регистрирует по одному флагу на каждый `Options`-ключ
+(и environment-переменную `SHAMPOORE_RELAY_<KEY>`) и запускает демоны. Имя
+транспорта в relay-бинаре не встречается.
 
 Если `Caps.Relay == nil`, панель автоматически считает транспорт внешним
 (SaaS): `supports_relay=false`, селект Relay скрыт, `relay_node_id` запрещён,
@@ -276,8 +353,9 @@ type MultiuserDescriptor interface {
 ```
 
 Готовый `app.MultiuserConfig{}` патчит поле `users` в JSON-транспорте, если там
-есть `"multiuser": true`. Node-agent вызывает `PatchUsers` каждые 2 секунды,
-поэтому лимиты, срок, трафик и `active_user_ids` применяются без redeploy.
+есть `"multiuser": true` (ключ берётся из `Field.Role == RoleMultiuser`).
+Node-agent вызывает `PatchUsers` каждые 2 секунды, поэтому лимиты, срок, трафик
+и `active_user_ids` применяются без redeploy.
 
 Серверный `Build` должен:
 
@@ -285,6 +363,55 @@ type MultiuserDescriptor interface {
 2. собрать `auth.UserRegistry`;
 3. вернуть `BuildResult.UserRegistry`;
 4. для `Caps.Multiuser` использовать этот registry в tunnel/session server.
+
+#### Обязательные подсистемы: `SecurePipe`, `idle`, `stealth`
+
+Это не `Caps`, но транспорт обязан их соблюдать, иначе он «тихо» не работает.
+
+**`SecurePipe` / SPV3.** Транспорт шифрует канал ровно один раз:
+
+```go
+// клиент
+secured, err := security.WrapClientTransport(tr, s.EncryptionPassword, userID, logger)
+// multiuser-сервер
+resolver := auth.NewRegistryPasswordResolver(registry, s.EncryptionPassword)
+secured, err := security.WrapServerTransport(tr, security.ServerWrapOptions{
+    Password:         s.EncryptionPassword,
+    UserID:           cfg.UserID,
+    ResolvePassword:  resolver,
+    RequireHandshake: len(cfg.Users) > 0, // SPV3: не слать SPV2 до handshake
+}, logger)
+```
+
+Для `transport.Pipe` есть `WrapClientPipe`/`WrapServerPipe`. `bond`/`flowmux`
+второй `SecurePipe` не добавляют. `BuildRuntime` отклоняет клиент с `user_id`
+без `encryption_password` ещё до bootstrap.
+
+**`internal/idle`.** Единый процесс-wide контроллер простоя; в транспорте:
+
+```go
+idle.Observe(sentBytes, recvBytes)            // в Send/Receive, lock-free
+switch idle.CurrentState() {                   // растянуть ping/poll/ACK
+case idle.Idle:     interval = idleInterval
+case idle.DeepIdle: interval = deepIdleInterval
+}
+changes := idle.Current().Changes()            // перезапустить таймер при смене
+```
+
+Без `Observe` и `Changes()` транспорт будет будить радио/CPU в `DeepIdle`;
+`idle.CurrentState()/Current()` всегда доступны, `Install` уже сделан клиентом.
+
+**`net/stealth`.** Для TLS/HTTP-фингерпринта:
+
+```go
+sess := stealth.NewSession(stealth.SessionConfig{Profile: profile, Screen: &screen})
+client := sess.HTTPClient(stealth.HTTPClientOptions{})
+dialer := sess.WSDialer(stealth.WSOptions{HandshakeTimeout: 10 * time.Second})
+tr := sess.SDKTransport(base, stealth.SDKTransportOptions{UserAgent: sess.Meta().UserAgent})
+```
+
+Для серверных HTTP-фасадов (active probing) — `stealth.NewServerGuard`:
+decoy HTML/JSON, `ETag`/`Last-Modified`, allow-list upgrade-путей.
 
 #### `Caps.Link` - `shampoore://`
 
@@ -364,15 +491,43 @@ type Field struct {
     Type        FieldType // text | password | number | bool
     Required    bool
     Advanced    bool
+    Internal    bool     // panel-managed, hidden from /api/templates
+    ServerOnly  bool     // never sent to the client
+    Role        FieldRole
+    Default     string   // fills a freshly created transport
     Options     []string
 }
+
+type FieldRole string
+const (
+    RoleNone       FieldRole = ""
+    RoleNamespace  FieldRole = "namespace"
+    RoleIdentity   FieldRole = "identity"
+    RoleMultiuser  FieldRole = "multiuser"
+    RoleDecoyRepo  FieldRole = "decoy_repo"
+    RoleServerOnly FieldRole = "server_only"
+)
 ```
+
+`Role` заменяет хардкод имён полей в ядре. Если поле несёт роль:
+
+- `RoleNamespace` - `routeplan` принудительно пишет
+  `RouteParams.Namespace()` (`route-<id>` / `route-<parent>-<child>`) и в
+  клиентскую ссылку, и в серверный конфиг; namespace солит `SecurePipe`.
+- `RoleIdentity` - `routeplan`/`app` подставляют реальный `user_id`
+  пользователя и требуют `encryption_password`.
+- `RoleMultiuser` - `app.TransportMultiuser`/`PatchUsers` читают именно это
+  поле; поле автоматически вычищается из клиентского `t64`.
+- `RoleDecoyRepo` - `panelstore` валидирует URL, `provisioner` скачивает сайт.
+  Поле считается server-only автоматически.
 
 Панель сама рисует поля узла/маршрута:
 
 - `Advanced` уходит в `<details>`;
 - `Options` рендерится как `<select>`;
 - `password` - как скрытый ввод;
+- `Internal` не попадает в `/api/templates`;
+- `ServerOnly` не попадает в клиентскую ссылку/`t64`;
 - `Required` показывается звёздочкой, финальную проверку делает
   `Descriptor.Validate`.
 
@@ -398,7 +553,7 @@ type Field struct {
 - `Default` — значение, которым заполняется только что созданный транспорт (например `room: "tunnel-1"`); уже сохранённые маршруты не переписываются.
 
 
-### 3.1. Конфиг и дескриптор
+### 3.2. Конфиг и дескриптор
 
 ```go
 // internal/transport/my_relay_transport/register.go
@@ -446,7 +601,7 @@ func init() {
 }
 ```
 
-### 3.2. Relay asset
+### 3.3. Relay asset
 
 ```go
 //go:embed relay_compose.yml.tmpl
@@ -495,7 +650,7 @@ type RelayAsset struct {
 - `Steps` выполняются после `compose up`;
 - `Upstream` используется Caddy (`reverse_proxy`).
 
-### 3.3. Клиентский и серверный конфиг
+### 3.4. Клиентский и серверный конфиг
 
 ```go
 func buildClientConfig(p app.RouteParams) (app.Settings, error) {
@@ -525,7 +680,7 @@ func buildServerConfig(p app.RouteParams) (app.Settings, error) {
 - `EncryptionPassword: p.EncryptionPassword`;
 - `UserID` только для клиента.
 
-### 3.4. `Build` и multiuser
+### 3.5. `Build` и multiuser
 
 ```go
 func build(ctx context.Context, s *app.Settings, role string,
@@ -694,14 +849,19 @@ func build(ctx context.Context, s *app.Settings, role string,
 ```bash
 cd /path/to/shampoore-core
 
-gofmt -w internal/transport/<my_transport>
+gofmt -w internal cmd mobile panel
 go build ./...
-go test ./internal/transport/... ./internal/architecture ./internal/app \
+go vet ./...
+go test -count=1 ./internal/transport/... ./internal/architecture ./internal/app \
   ./internal/panelstore ./internal/panelstore/apppolicy \
   ./internal/routeplan ./internal/provisioner ./panel
-go test -race ./internal/transport/<my_transport> ./internal/architecture
+# bond/flowmux тесты долгие — всегда с увеличенным таймаутом:
+go test -timeout 180s -count=1 ./internal/multipipe/...
+# если менялся клиент/мобильный слой:
+PATH="$HOME/go/bin:$PATH" ./build_aar.sh
 node --check panel/static/app.js
 node --check panel/static/route-standalone.js
+python3 -m json.tool panel/static/locales/ru.json > /dev/null
 ```
 
 Проверьте вручную:
@@ -721,13 +881,21 @@ node --check panel/static/route-standalone.js
    - транспорт появился в форме узла (если есть `Caps.Relay`) или маршрута
      (если есть `Caps.Client`);
    - `supports_relay` соответствует наличию `Caps.Relay`;
-   - поля `Advanced`/`Options` отрисовались;
-   - после изменения маршрута Exit/Relay переразвернулись.
-5. **Архитектура**
+   - поля `Advanced`/`Options`/`Internal` отрисовались верно;
+   - изменения маршрута помечают Exit/Relay баннером «Требуется деплой» —
+     деплой запускается кнопкой, а не автоматически.
+5. **Relay (если есть `Caps.Relay`)**
+   - `RelayUpstream()` содержит порт, `RelaySecrets()` реально есть в секретах
+     ноды, `RelayPortSpan`/`RelaySignalPortIndex` не пересекаются между
+     инстансами;
+   - если нужен sidecar — объявлен через `RelaySidecars()` и `-h`
+     `shampoore-relay` показывает его флаги.
+6. **Архитектура**
    - в `panel/`, `panelstore/`, `routeplan/`, `provisioner/`, `cmd/`, `mobile/`
      и фронтенде нет literals вашего `Kind`;
    - `internal/architecture` проходит: concrete-импортов нет, composition root
-     содержит ваш пакет.
+     содержит `register.go` вашего пакета, в non-transport коде нет
+     vendor-специфичных слов (`minio`/`jellyfin`/`livekit`).
 
 Если всё зелёное - транспорт готов: панель, провижинер и `multi` уже умеют с
 ним работать без единой правки в их коде.

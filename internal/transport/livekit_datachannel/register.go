@@ -73,6 +73,7 @@ func init() {
 				Type:     app.FieldTypeText,
 				Required: false,
 				Internal: true,
+				Role:     app.RoleIdentity,
 				Hint:     "Multiuser: joins the personal room <room_prefix>-<user_id>",
 			},
 			{
@@ -81,6 +82,7 @@ func init() {
 				Type:     app.FieldTypeBool,
 				Required: false,
 				Internal: true,
+				Role:     app.RoleMultiuser,
 				Hint:     "Server only: run one isolated room per active user",
 			},
 			{

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math/rand/v2"
+	"strings"
 	"sync"
 	"time"
 
@@ -190,8 +191,8 @@ func build(
 			s.ExitNodeID)
 	}
 
-	switch cfg.Strategy {
-	case "", "flowmux":
+	switch strategyOrFallback(cfg.Strategy) {
+	case "flowmux":
 		fmCfg := flowmux.DefaultConfig()
 		fmCfg.FlushThreshold = eff.Int("mux_flush_threshold", 12000)
 		fmCfg.FlushInterval = time.Duration(eff.Int("mux_flush_ms", 20)) * time.Millisecond
@@ -276,7 +277,7 @@ func buildServerMulti(
 		logger.Info("multipipe: server bond aggregator enabled, tubes=", len(tubeNames))
 		return result, nil
 
-	case "", "flowmux":
+	case "flowmux":
 
 		result.SessionServer = newCompositeSessionServer(sessions)
 		logger.Info("multipipe: server flowmux enabled, subflows=", len(tubeNames))
@@ -466,10 +467,8 @@ func validateTransport(raw json.RawMessage) error {
 	if len(cfg.Transports) == 0 {
 		return fmt.Errorf("multipipe: at least one transport required")
 	}
-	switch cfg.Strategy {
-	case "", "flowmux", "bond":
-	default:
-		return fmt.Errorf("multipipe: unknown strategy %q (want flowmux|bond)", cfg.Strategy)
+	if !strategyKnown(strings.TrimSpace(cfg.Strategy)) {
+		return fmt.Errorf("multipipe: unknown strategy %q (want %s)", cfg.Strategy, strings.Join(strategyIDs, "|"))
 	}
 	for i, spec := range cfg.Transports {
 		if spec.Type == "" {

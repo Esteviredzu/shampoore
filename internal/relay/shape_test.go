@@ -1,9 +1,12 @@
 package relay
 
 import (
-	"context"
 	"encoding/json"
+	"io"
+	"net/http"
 	"net/http/httptest"
+	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -26,9 +29,6 @@ func offlineServer(t *testing.T, shape string) *Server {
 		"ws-shape.json": shape,
 	})
 	s := New("secret")
-	feed := NewFeed(FeedOptions{Offline: true, Now: func() time.Time { return fixedNow() }})
-	feed.Refresh(context.Background())
-	s.SetFeed(feed)
 	s.SetDecoyDir(dir)
 	return s
 }
@@ -70,7 +70,17 @@ func TestShapeDefaultsWithoutProfile(t *testing.T) {
 	if got, want := s.Shape().Pulse.PingIntervalMs, wsshape.Default().Pulse.PingIntervalMs; got != want {
 		t.Fatalf("ping interval = %d, want %d", got, want)
 	}
-	if s.ShapeSource() != "default" {
+	if source := s.ShapeSource(); !strings.Contains(source, "embedded") {
+		t.Fatalf("shape source = %q, want the embedded profile", source)
+	}
+}
+
+func TestRelayUsesEmbeddedShapeByDefault(t *testing.T) {
+	s := New("")
+	if got, want := s.Shape(), wsshape.Default(); !reflect.DeepEqual(got, want) {
+		t.Fatalf("relay default shape = %+v, want %+v", got, want)
+	}
+	if s.ShapeSource() == "" || s.ShapeSource() == "default" {
 		t.Fatalf("shape source = %q", s.ShapeSource())
 	}
 }
@@ -88,10 +98,105 @@ func TestInvalidShapeFallsBackToDefaults(t *testing.T) {
 	}
 }
 
-func TestDecoyTickFramesMatchShape(t *testing.T) {
+func getShape(t *testing.T, srv *httptest.Server, extra map[string]string) (*http.Response, []byte) {
+	t.Helper()
+	req, err := http.NewRequest(http.MethodGet, srv.URL+shapePath, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for key, value := range extra {
+		req.Header.Set(key, value)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("GET %s: %v", shapePath, err)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("read %s: %v", shapePath, err)
+	}
+	return resp, body
+}
+
+func TestShapeEndpointAlwaysServed(t *testing.T) {
+	cases := map[string]*Server{
+		"without decoy site": New(""),
+		"with decoy site":    New("secret"),
+	}
+	dir := writeDecoySite(t, map[string]string{"index.html": "<html>decoy</html>"})
+	cases["with decoy site"].SetDecoyDir(dir)
+
+	for name, s := range cases {
+		t.Run(name, func(t *testing.T) {
+			srv := newTestServer(t, s)
+			resp, body := getShape(t, srv, nil)
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("status = %d", resp.StatusCode)
+			}
+			if got := resp.Header.Get("Content-Type"); !strings.HasPrefix(got, "application/json") {
+				t.Fatalf("content type = %q", got)
+			}
+			if resp.Header.Get("ETag") == "" {
+				t.Fatal("shape response has no ETag")
+			}
+			if resp.Header.Get("Cache-Control") == "" {
+				t.Fatal("shape response has no Cache-Control")
+			}
+			var served wsshape.Config
+			if err := json.Unmarshal(body, &served); err != nil {
+				t.Fatalf("served profile is not JSON: %v (%q)", err, body)
+			}
+			if !reflect.DeepEqual(served, s.Shape()) {
+				t.Fatalf("served profile = %+v, want %+v", served, s.Shape())
+			}
+			etag := resp.Header.Get("ETag")
+			cached, cachedBody := getShape(t, srv, map[string]string{"If-None-Match": etag})
+			if cached.StatusCode != http.StatusNotModified {
+				t.Fatalf("conditional status = %d, want 304", cached.StatusCode)
+			}
+			if len(cachedBody) != 0 {
+				t.Fatalf("304 response has a body: %q", cachedBody)
+			}
+		})
+	}
+}
+
+func TestShapeEndpointRejectsNonReadMethods(t *testing.T) {
+	srv := newTestServer(t, New(""))
+	resp, err := http.Post(srv.URL+shapePath, "application/json", strings.NewReader("{}"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusOK {
+		t.Fatalf("POST %s returned 200", shapePath)
+	}
+}
+
+func readFrames(t *testing.T, conn *websocket.Conn, want int) [][]byte {
+	t.Helper()
+	frames := make([][]byte, 0, want)
+	deadline := time.Now().Add(5 * time.Second)
+	for len(frames) < want {
+		_ = conn.SetReadDeadline(deadline)
+		kind, data, err := conn.ReadMessage()
+		if err != nil {
+			t.Fatalf("read frame: %v", err)
+		}
+		if kind != websocket.BinaryMessage {
+			t.Fatalf("frame type = %d, want binary", kind)
+		}
+		frames = append(frames, data)
+	}
+	return frames
+}
+
+func TestDecoyFramesFollowShapePadding(t *testing.T) {
 	s := offlineServer(t, `{
 		"padding": {"min_total_bytes": 4096, "max_extra_bytes": 64, "small_extra_bytes": 8},
-		"decoy": {"tick_interval_ms": 5, "tick_jitter_ms": 0}
+		"decoy": {"tick_interval_ms": 5, "tick_jitter_ms": 0, "burst_frames": 3,
+			"uplink_min_bytes": 128, "uplink_max_bytes": 256}
 	}`)
 	s.tickDelay = func() time.Duration { return 5 * time.Millisecond }
 	srv := newTestServer(t, s)
@@ -100,21 +205,69 @@ func TestDecoyTickFramesMatchShape(t *testing.T) {
 	if err != nil {
 		t.Fatalf("dial: %v", err)
 	}
-	for i := 0; i < 3; i++ {
-		_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))
-		_, data, err := conn.ReadMessage()
+	for i, frame := range readFrames(t, conn, 6) {
+		if len(frame) < 4096 || len(frame) > 4096+63 {
+			t.Fatalf("frame %d = %d bytes, want 4096..4159", i, len(frame))
+		}
+	}
+}
+
+func TestDecoyCadenceComesFromShape(t *testing.T) {
+	s := offlineServer(t, `{
+		"padding": {"enabled": false},
+		"decoy": {"tick_interval_ms": 100, "tick_jitter_ms": 10, "burst_frames": 1,
+			"idle_interval_ms": 60000, "uplink_min_bytes": 32, "uplink_max_bytes": 96},
+		"rate": {"max_rate_kbps": 0}
+	}`)
+	srv := newTestServer(t, s)
+
+	conn, _, err := dialWithProtocols(t, streamURL(srv, ""), nil)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	const want = 6
+	stamps := make([]time.Time, 0, want)
+	sizes := make([]int, 0, want)
+	for len(stamps) < want {
+		_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+		kind, data, err := conn.ReadMessage()
 		if err != nil {
-			t.Fatalf("read %d: %v", i, err)
+			t.Fatalf("read: %v", err)
 		}
-		if len(data) == 0 || len(data) >= 4096 {
-			t.Fatalf("frame %d = %d bytes; JSON tick should not have whitespace padding", i, len(data))
+		if kind != websocket.BinaryMessage {
+			t.Fatalf("frame type = %d, want binary", kind)
 		}
-		var tick Tick
-		if err := json.Unmarshal(data, &tick); err != nil {
-			t.Fatalf("frame %d is not valid JSON: %v", i, err)
+		stamps = append(stamps, time.Now())
+		sizes = append(sizes, len(data))
+	}
+	var total time.Duration
+	for i := 1; i < len(stamps); i++ {
+		gap := stamps[i].Sub(stamps[i-1])
+		if gap < 70*time.Millisecond || gap > 250*time.Millisecond {
+			t.Fatalf("gap %d = %s outside 70..250ms", i, gap)
 		}
-		if tick.Type != "tick" || len(tick.Quotes) == 0 {
-			t.Fatalf("frame %d payload = %+v", i, tick)
+		total += gap
+	}
+	average := total / time.Duration(len(stamps)-1)
+	if average < 90*time.Millisecond || average > 160*time.Millisecond {
+		t.Fatalf("average gap = %s, want about 100-110ms", average)
+	}
+	for i, size := range sizes {
+		if size < 32 || size > 96 {
+			t.Fatalf("frame %d = %d bytes, want 32..96", i, size)
+		}
+	}
+}
+
+func TestTickDelayUsesIdleInterval(t *testing.T) {
+	decoy := wsshape.Decoy{TickIntervalMs: 25, TickJitterMs: 10, IdleIntervalMs: 5000}
+	if got := tickDelayFor(decoy, true); got != 5*time.Second {
+		t.Fatalf("silent delay = %s, want 5s", got)
+	}
+	for i := 0; i < 100; i++ {
+		got := tickDelayFor(decoy, false)
+		if got < 25*time.Millisecond || got > 35*time.Millisecond {
+			t.Fatalf("active delay = %s outside 25..35ms", got)
 		}
 	}
 }
@@ -122,7 +275,8 @@ func TestDecoyTickFramesMatchShape(t *testing.T) {
 func TestDecoyFeedRespectsRateLimit(t *testing.T) {
 	s := offlineServer(t, `{
 		"padding": {"min_total_bytes": 512, "max_extra_bytes": 64, "small_extra_bytes": 8},
-		"decoy": {"tick_interval_ms": 1, "tick_jitter_ms": 0},
+		"decoy": {"tick_interval_ms": 1, "tick_jitter_ms": 0, "burst_frames": 2,
+			"uplink_min_bytes": 128, "uplink_max_bytes": 256},
 		"rate": {"max_rate_kbps": 8, "burst_bytes": 1024}
 	}`)
 	s.tickDelay = func() time.Duration { return time.Millisecond }
@@ -171,6 +325,26 @@ func TestDecoyReadLimitUsesShape(t *testing.T) {
 	for {
 		if _, _, err := conn.ReadMessage(); err != nil {
 			return
+		}
+	}
+}
+
+func TestDecoyFeedWorksWithoutDecoySite(t *testing.T) {
+	s := New("secret")
+	s.tickDelay = func() time.Duration { return 5 * time.Millisecond }
+	srv := newTestServer(t, s)
+	lower, upper := frameSizeBounds(s.Shape())
+
+	conn, resp, err := dialWithProtocols(t, streamURL(srv, ""), nil)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	if got := resp.Header.Get("Sec-WebSocket-Protocol"); got != SubprotocolTelemetry {
+		t.Fatalf("subprotocol = %q", got)
+	}
+	for i, frame := range readFrames(t, conn, 4) {
+		if len(frame) < lower || len(frame) > upper {
+			t.Fatalf("frame %d = %d bytes outside %d..%d", i, len(frame), lower, upper)
 		}
 	}
 }

@@ -37,6 +37,58 @@ type RelayProvider interface {
 	SupportsDecoy() bool
 }
 
+type RelaySidecarProvider interface {
+	RelaySidecars() []capability.RelaySidecar
+}
+
+func MultiKinds() []string {
+	var out []string
+	for _, d := range AllDescriptors() {
+		if d.Caps.Multi != nil {
+			out = append(out, d.Kind)
+		}
+	}
+	return out
+}
+
+func (d Descriptor) bindMultiuser() Descriptor {
+	if d.Caps.Multiuser == nil {
+		return d
+	}
+	if _, plain := d.Caps.Multiuser.(MultiuserConfig); !plain {
+		return d
+	}
+	d.Caps.Multiuser = multiuserAdapter{kind: d.Kind}
+	return d
+}
+
+func PrimaryMultiKind() string {
+	kinds := MultiKinds()
+	if len(kinds) == 0 {
+		return ""
+	}
+	return kinds[0]
+}
+
+func (d Descriptor) RelaySidecars() []capability.RelaySidecar {
+	if d.Caps.Relay == nil {
+		return nil
+	}
+	provider, ok := d.Caps.Relay.(RelaySidecarProvider)
+	if !ok {
+		return nil
+	}
+	return provider.RelaySidecars()
+}
+
+func AllRelaySidecars() []capability.RelaySidecar {
+	var out []capability.RelaySidecar
+	for _, d := range AllDescriptors() {
+		out = append(out, d.RelaySidecars()...)
+	}
+	return out
+}
+
 type MultiuserDescriptor interface {
 	SupportsMultiuser() bool
 	PatchUsers(json.RawMessage, []auth.UserSpec) (json.RawMessage, bool, error)

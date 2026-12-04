@@ -11,10 +11,7 @@ import (
 type composer struct{}
 
 func (composer) Strategies() []app.MultiStrategy {
-	return []app.MultiStrategy{
-		{ID: "flowmux", Label: "flowmux"},
-		{ID: "bond", Label: "bond"},
-	}
+	return Strategies()
 }
 
 func (composer) Validate(req app.MultiRequest) error {
@@ -79,10 +76,8 @@ func buildMultiSettings(req app.MultiRequest, server bool) (app.Settings, error)
 }
 
 func validateStrategy(strategy string) error {
-	switch strings.TrimSpace(strategy) {
-	case "", "flowmux", "bond":
-		return nil
-	default:
-		return fmt.Errorf("multipipe: unknown strategy %q (want flowmux|bond)", strategy)
+	if !strategyKnown(strings.TrimSpace(strategy)) {
+		return fmt.Errorf("multipipe: unknown strategy %q (want %s)", strategy, strings.Join(strategyIDs, "|"))
 	}
+	return nil
 }

@@ -1,5 +1,11 @@
 package capability
 
+import (
+	"context"
+
+	"github.com/Esteviredzu/shampoore/internal/logging"
+)
+
 type SecretGenerator struct {
 	Kind   string `json:"kind"`
 	Bytes  int    `json:"bytes,omitempty"`
@@ -44,6 +50,16 @@ type RelayContext struct {
 	ExitDomains []string
 }
 
+type RelayHTTPGuard struct {
+	AuthHeader string
+
+	AuthPattern string
+
+	BlockPaths []string
+
+	ETag string
+}
+
 type RelayAsset struct {
 	Name          string
 	Upstream      string
@@ -54,6 +70,25 @@ type RelayAsset struct {
 	Steps         []NodeStep
 	Domains       []string
 
-	MinIO     bool
-	AccessKey string
+	ShapeEndpoint bool
+
+	HTTP *RelayHTTPGuard
+}
+
+type SidecarEnv struct {
+	Get func(key string) string
+
+	Logger logging.ContextLogger
+}
+
+type SidecarStop func(context.Context) error
+
+type RelaySidecar struct {
+	Name string
+
+	Options []string
+
+	Enabled func(SidecarEnv) bool
+
+	Start func(ctx context.Context, env SidecarEnv) (SidecarStop, error)
 }

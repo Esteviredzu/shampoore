@@ -69,8 +69,12 @@ func (relayProvider) RelayAsset(ctx capability.RelayContext) (capability.RelayAs
 		Upstream:      name + ":9000",
 		LocalUpstream: fmt.Sprintf("127.0.0.1:%d", port),
 		Compose:       buf.Bytes(),
-		MinIO:         true,
-		AccessKey:     strings.TrimSpace(ctx.Secrets["minio_root_user"]),
+		HTTP: &capability.RelayHTTPGuard{
+			AuthHeader:  "Authorization",
+			AuthPattern: "AWS4-HMAC-SHA256 Credential=" + strings.TrimSpace(ctx.Secrets["minio_root_user"]) + "/*",
+			BlockPaths:  []string{"/minio/*", "/minio"},
+			ETag:        "silo-decoy-v1",
+		},
 		Steps: []capability.NodeStep{{
 			Name:    "create silo bucket",
 			Command: "docker exec shampoore-" + name + " mkdir -p " + capability.ShellQuote("/data/"+bucket),

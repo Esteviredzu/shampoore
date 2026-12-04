@@ -35,9 +35,9 @@ type relaySite struct {
 	Upstream string
 	Domains  []string
 
-	MinIO bool
+	ShapeEndpoint bool
 
-	AccessKey string
+	Guard *capability.RelayHTTPGuard
 }
 
 type relayService struct {
@@ -152,9 +152,11 @@ func RenderRelayPlan(node panelstore.Node, opts RenderOptions) (RenderResult, er
 			data.Sites = append(data.Sites, relaySite{Upstream: upstream})
 		}
 		data.Sites[idx].Domains = append(data.Sites[idx].Domains, instance.Domain)
-		if asset.MinIO {
-			data.Sites[idx].MinIO = true
-			data.Sites[idx].AccessKey = asset.AccessKey
+		if asset.ShapeEndpoint {
+			data.Sites[idx].ShapeEndpoint = true
+		}
+		if asset.HTTP != nil {
+			data.Sites[idx].Guard = asset.HTTP
 		}
 	}
 	if len(data.Sites) == 0 {

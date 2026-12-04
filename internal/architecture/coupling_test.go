@@ -18,8 +18,8 @@ import (
 const modulePath = "github.com/Esteviredzu/shampoore"
 
 func TestCorePackagesDoNotImportConcreteTransports(t *testing.T) {
-	packages := []string{
-		modulePath + "/panel",
+
+	transitive := []string{
 		modulePath + "/internal/panelstore",
 		modulePath + "/internal/panelstore/apppolicy",
 		modulePath + "/internal/routeplan",
@@ -31,21 +31,51 @@ func TestCorePackagesDoNotImportConcreteTransports(t *testing.T) {
 		modulePath + "/internal/app",
 	}
 	transportPrefix := modulePath + "/internal/transport/"
-	for _, pkg := range packages {
-		out, err := exec.Command("go", "list", "-deps", pkg).Output()
-		if err != nil {
-			t.Fatalf("go list -deps %s: %v", pkg, err)
-		}
-		for _, dep := range strings.Split(strings.TrimSpace(string(out)), "\n") {
-			if !strings.HasPrefix(dep, transportPrefix) {
-				continue
-			}
-			if dep == modulePath+"/internal/transport" {
+	for _, pkg := range transitive {
+		for _, dep := range listDeps(t, pkg, true) {
+			if !strings.HasPrefix(dep, transportPrefix) || dep == modulePath+"/internal/transport" {
 				continue
 			}
 			t.Errorf("%s must not import concrete transport %s", pkg, dep)
 		}
 	}
+
+	direct := []string{
+		modulePath + "/panel/...",
+		modulePath + "/cmd/...",
+		modulePath + "/mobile",
+	}
+	allowed := map[string]struct{}{
+		modulePath + "/internal/transport":     {},
+		modulePath + "/internal/transport/all": {},
+	}
+	for _, pkg := range direct {
+		for _, dep := range listDeps(t, pkg, false) {
+			if !strings.HasPrefix(dep, transportPrefix) {
+				continue
+			}
+			if _, ok := allowed[dep]; ok {
+				continue
+			}
+			t.Errorf("%s must not import concrete transport %s (use internal/transport/all)", pkg, dep)
+		}
+	}
+}
+
+func listDeps(t *testing.T, pattern string, transitive bool) []string {
+	t.Helper()
+	format := `{{join .Imports "\n"}}`
+	if transitive {
+		format = `{{join .Deps "\n"}}`
+	}
+	out, err := exec.Command("go", "list", "-f", format, pattern).Output()
+	if err != nil {
+		if strings.Contains(string(out)+err.Error(), "matched no packages") {
+			return nil
+		}
+		t.Fatalf("go list %s: %v", pattern, err)
+	}
+	return strings.Split(strings.TrimSpace(string(out)), "\n")
 }
 
 func TestNoConcreteTransportLiteralsOutsideTransportPackages(t *testing.T) {
@@ -208,17 +238,83 @@ func TestCompositionRootCoversEveryTransport(t *testing.T) {
 		t.Fatal(err)
 	}
 	all := string(allSource)
+
+	sharedEngines := map[string]struct{}{"httpstream": {}}
 	for _, entry := range entries {
 		name := entry.Name()
 		if !entry.IsDir() || name == "all" {
 			continue
 		}
+		if _, ok := sharedEngines[name]; ok {
+			continue
+		}
 		if _, err := os.Stat("../transport/" + name + "/register.go"); err != nil {
+			t.Errorf("internal/transport/%s is a transport package without register.go", name)
 			continue
 		}
 		importPath := modulePath + "/internal/transport/" + name
 		if !strings.Contains(all, importPath) {
 			t.Errorf("internal/transport/all does not import %s", importPath)
 		}
+	}
+}
+
+func TestNoVendorNamesInCore(t *testing.T) {
+	root, err := filepath.Abs("../..")
+	if err != nil {
+		t.Fatal(err)
+	}
+	vendors := []*regexp.Regexp{
+		regexp.MustCompile(`(?i)\bminio\b`),
+		regexp.MustCompile(`(?i)\bjellyfin\b`),
+		regexp.MustCompile(`(?i)\blivekit\b`),
+		regexp.MustCompile(`(?i)AWS4-HMAC-SHA256`),
+	}
+	allowedDirs := map[string]struct{}{
+		"transport": {}, "provider": {}, "docs": {}, "examples": {}, "configs": {},
+		"testutil": {}, "relay": {}, "architecture": {},
+	}
+	ext := map[string]struct{}{".go": {}, ".tmpl": {}, ".js": {}, ".json": {}, ".yaml": {}, ".yml": {}}
+	walkErr := filepath.Walk(root, func(path string, info os.FileInfo, err error) error {
+		if err != nil {
+			return err
+		}
+		if info.IsDir() {
+			name := info.Name()
+			if strings.HasPrefix(name, ".") && path != root {
+				return filepath.SkipDir
+			}
+			switch name {
+			case "bin", "dist", "vendor", "third_party", "node_modules":
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		rel, _ := filepath.Rel(root, path)
+		if strings.HasSuffix(path, "_test.go") {
+			return nil
+		}
+		if _, ok := ext[strings.ToLower(filepath.Ext(path))]; !ok {
+			return nil
+		}
+		for _, dir := range strings.Split(rel, string(filepath.Separator)) {
+			if _, ok := allowedDirs[dir]; ok {
+				return nil
+			}
+		}
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		for _, re := range vendors {
+			if re.Match(data) {
+				t.Errorf("%s names a vendor-specific transport; move the rule into its transport package", rel)
+				break
+			}
+		}
+		return nil
+	})
+	if walkErr != nil {
+		t.Fatal(walkErr)
 	}
 }

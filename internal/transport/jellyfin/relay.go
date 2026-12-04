@@ -24,6 +24,10 @@ func (relayProvider) RelaySignalPortIndex() int { return 1 }
 
 func (relayProvider) SupportsDecoy() bool { return false }
 
+func (relayProvider) RelaySidecars() []capability.RelaySidecar {
+	return []capability.RelaySidecar{brokerSidecar()}
+}
+
 func (relayProvider) RelayAsset(ctx capability.RelayContext) (capability.RelayAsset, error) {
 	secret := strings.TrimSpace(ctx.Secrets["jellyfin_secret"])
 	if secret == "" {

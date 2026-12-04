@@ -33,6 +33,11 @@ type Template struct {
 	Capabilities  TemplateCapabilities `json:"capabilities"`
 }
 
+type TemplateCatalog struct {
+	Templates []Template `json:"templates"`
+	MultiKind string     `json:"multi_kind"`
+}
+
 func LoadTemplates() []Template {
 	out := make([]Template, 0)
 	for _, d := range app.AllDescriptors() {
@@ -53,6 +58,13 @@ func LoadTemplates() []Template {
 		return out[i].ID < out[j].ID
 	})
 	return out
+}
+
+func LoadTemplateCatalog() TemplateCatalog {
+	return TemplateCatalog{
+		Templates: LoadTemplates(),
+		MultiKind: app.PrimaryMultiKind(),
+	}
 }
 
 func publicFields(fields []app.Field) []app.Field {

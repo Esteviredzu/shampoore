@@ -114,7 +114,7 @@ func ParseURL(raw string) (*Settings, error) {
 		data = mergeTransportPayload(data, decoded)
 	}
 
-	data = SanitizeClientTransport(data)
+	data = SanitizeClientTransportForKind(kind, data)
 	s.SetTransportData(kind, data)
 	if err := s.Advanced.ValidateAgainstDefaults(d.Defaults); err != nil {
 		return nil, fmt.Errorf("app: advanced: %w", err)
@@ -152,7 +152,7 @@ func EncodeURL(s *Settings) (string, error) {
 		q.Set("exit_node_id", s.ExitNodeID)
 	}
 
-	transport := SanitizeClientTransport(s.Transport)
+	transport := SanitizeClientTransportForKind(kind, s.Transport)
 	if err := d.EncodeLink(transport, q); err != nil {
 		return "", fmt.Errorf("app: encode transport %q: %w", kind, err)
 	}

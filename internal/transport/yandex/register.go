@@ -44,6 +44,7 @@ func init() {
 				Type:     app.FieldTypeText,
 				Required: false,
 				Internal: true,
+				Role:     app.RoleNamespace,
 				Hint:     "Server-managed channel namespace (route-<id> / route-<parent>-<child>)",
 			},
 			{
@@ -62,6 +63,7 @@ func init() {
 				Type:     app.FieldTypeBool,
 				Required: false,
 				Internal: true,
+				Role:     app.RoleMultiuser,
 				Hint:     "Server only: authorize every user through the registry (set by the panel)",
 			},
 		},

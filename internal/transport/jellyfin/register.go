@@ -197,6 +197,7 @@ func init() {
 				Type:     app.FieldTypeText,
 				Required: false,
 				Internal: true,
+				Role:     app.RoleIdentity,
 				Hint:     "Multiuser mode: personal tunnel identity",
 			},
 			{
@@ -205,6 +206,7 @@ func init() {
 				Type:     app.FieldTypeBool,
 				Required: false,
 				Internal: true,
+				Role:     app.RoleMultiuser,
 				Hint:     "Server only: authorize every request through the user registry",
 			},
 		},

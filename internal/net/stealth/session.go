@@ -71,6 +71,8 @@ type SDKTransportOptions struct {
 	SuppressHeaders    []string
 	UserAgent          string
 	DisableCompression bool
+
+	SuppressUserAgentSubstrings []string
 }
 
 type Session struct {
@@ -301,9 +303,10 @@ func (s *Session) SDKTransport(base http.RoundTripper, opts SDKTransportOptions)
 		}
 	}
 	blocked := map[string]struct{}{}
-	for _, name := range append([]string{"X-Powered-By", "X-Go-Version", "X-Minio-User-Agent", "X-SDK-Version"}, opts.SuppressHeaders...) {
+	for _, name := range append([]string{"X-Powered-By", "X-Go-Version", "X-SDK-Version"}, opts.SuppressHeaders...) {
 		blocked[http.CanonicalHeaderKey(strings.TrimSpace(name))] = struct{}{}
 	}
+	suppressedUA := append([]string{"go-http-client"}, opts.SuppressUserAgentSubstrings...)
 	return &sdkRoundTripper{base: base, roundTrip: func(req *http.Request) (*http.Response, error) {
 		clone := req.Clone(req.Context())
 		clone.Header = req.Header.Clone()
@@ -313,7 +316,7 @@ func (s *Session) SDKTransport(base http.RoundTripper, opts SDKTransportOptions)
 		}
 		if ua := strings.TrimSpace(opts.UserAgent); ua != "" {
 			clone.Header.Set("User-Agent", ua)
-		} else if originalUA != "" && !strings.Contains(strings.ToLower(originalUA), "minio-go") && !strings.Contains(strings.ToLower(originalUA), "go-http-client") {
+		} else if originalUA != "" && !containsAnyFold(originalUA, suppressedUA) {
 			clone.Header.Set("User-Agent", originalUA)
 		}
 		for name := range blocked {
@@ -321,6 +324,19 @@ func (s *Session) SDKTransport(base http.RoundTripper, opts SDKTransportOptions)
 		}
 		return base.RoundTrip(clone)
 	}}
+}
+
+func containsAnyFold(value string, needles []string) bool {
+	lower := strings.ToLower(value)
+	for _, needle := range needles {
+		if needle = strings.ToLower(strings.TrimSpace(needle)); needle == "" {
+			continue
+		}
+		if strings.Contains(lower, needle) {
+			return true
+		}
+	}
+	return false
 }
 
 type sdkRoundTripper struct {

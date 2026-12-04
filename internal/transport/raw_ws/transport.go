@@ -39,8 +39,6 @@ const (
 
 	sessionDialTimeout = 2 * defaultDialTimeout
 
-	defaultRateBurstBytes = 64 << 10
-
 	chromeAcceptLanguage = "en-US,en;q=0.9"
 	chromeAccept         = "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8"
 )
@@ -320,7 +318,7 @@ func newTransport(cfg Config, logger logging.ContextLogger) *wsTransport {
 			burst = max
 		}
 		if burst <= 0 {
-			burst = defaultRateBurstBytes
+			burst = shapeDefaults.Rate.BurstBytes
 		}
 		t.lim = rate.NewLimiter(rate.Limit(kbps*1024), burst)
 		t.burst = burst

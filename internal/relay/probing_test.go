@@ -1,12 +1,10 @@
 package relay
 
 import (
-	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
-	"time"
 )
 
 func TestDecoyResponseCarriesValidators(t *testing.T) {
@@ -67,18 +65,5 @@ func TestDecoyETagReturnsNotModified(t *testing.T) {
 	s.ServeHTTP(rec, req)
 	if rec.Code != http.StatusNotModified {
 		t.Fatalf("status = %d, want 304", rec.Code)
-	}
-}
-
-func TestFeedTickHasNoSimulatedField(t *testing.T) {
-	f := NewFeed(FeedOptions{Offline: true, Now: func() time.Time { return fixedNow() }})
-	f.Refresh(nil)
-	tick := f.Tick()
-	raw, err := json.Marshal(tick)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if strings.Contains(string(raw), "simulated") {
-		t.Fatalf("tick still exposes simulated: %s", raw)
 	}
 }

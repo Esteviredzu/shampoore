@@ -100,16 +100,37 @@ func decodeSubscriptionSettings(raw json.RawMessage) (*Settings, error) {
 }
 
 func TransportUserID(raw json.RawMessage) string {
+	return TransportUserIDForKind("", raw)
+}
+
+func TransportUserIDForKind(kind string, raw json.RawMessage) string {
+	if d, ok := DescriptorFor(kind); ok {
+		if field, ok := d.FieldByRole(RoleIdentity); ok {
+			if value, ok := transportField(raw, field.Key).(string); ok {
+				return strings.TrimSpace(value)
+			}
+		}
+	}
 	value := transportField(raw, "user_id")
 	text, _ := value.(string)
 	return strings.TrimSpace(text)
 }
 
 func TransportMultiuser(raw json.RawMessage) bool {
-	return transportMultiuserValue(raw)
+	return TransportMultiuserForKind("", raw)
 }
 
-func transportMultiuserValue(raw json.RawMessage) bool {
+func TransportMultiuserForKind(kind string, raw json.RawMessage) bool {
+	key := "multiuser"
+	if d, ok := DescriptorFor(kind); ok {
+		if field, ok := d.FieldByRole(RoleMultiuser); ok {
+			key = field.Key
+		}
+	}
+	return transportMultiuserValue(raw, key)
+}
+
+func transportMultiuserValue(raw json.RawMessage, key string) bool {
 	if len(raw) == 0 {
 		return false
 	}
@@ -117,23 +138,23 @@ func transportMultiuserValue(raw json.RawMessage) bool {
 	if err := json.Unmarshal(raw, &value); err != nil {
 		return false
 	}
-	return multiuserInValue(value)
+	return multiuserInValue(value, key)
 }
 
-func multiuserInValue(value any) bool {
+func multiuserInValue(value any, key string) bool {
 	switch v := value.(type) {
 	case map[string]any:
-		if enabled, ok := v["multiuser"].(bool); ok && enabled {
+		if enabled, ok := v[key].(bool); ok && enabled {
 			return true
 		}
 		for _, item := range v {
-			if multiuserInValue(item) {
+			if multiuserInValue(item, key) {
 				return true
 			}
 		}
 	case []any:
 		for _, item := range v {
-			if multiuserInValue(item) {
+			if multiuserInValue(item, key) {
 				return true
 			}
 		}

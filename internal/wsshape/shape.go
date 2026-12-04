@@ -1,6 +1,7 @@
 package wsshape
 
 import (
+	_ "embed"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -9,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 )
 
 const (
@@ -17,6 +19,14 @@ const (
 	SupportedVersion = 1
 
 	MaxFileBytes = 256 << 10
+)
+
+//go:embed ws-shape.json
+var embeddedShape []byte
+
+var (
+	embeddedOnce    sync.Once
+	embeddedDefault Config
 )
 
 type Frame struct {
@@ -92,57 +102,97 @@ type Config struct {
 	Rate        Rate      `json:"rate"`
 }
 
-func Default() Config {
-	return Config{
-		Version:     SupportedVersion,
-		Description: "Traffic shape shared by the raw_ws tunnel and the decoy website.",
-		Frame: Frame{
-			HeaderBytes:     12,
-			FrameVersion:    1,
-			MaxFrameBytes:   16384,
-			MaxMessageBytes: 4 << 20,
-		},
-		Batch: Batch{
-			WindowMs:      5,
-			JitterMs:      10,
-			MaxBytes:      32768,
-			QueueCapacity: 4096,
-			AckTimeoutMs:  15000,
-		},
-		Padding: Padding{
-			MinTotalBytes:   64,
-			MaxExtraBytes:   320,
-			SmallExtraBytes: 32,
-		},
-		Pulse: Pulse{
-			PingIntervalMs: 10000,
-			PingTimeoutMs:  5000,
-			ReadIdleMs:     60000,
-			WriteTimeoutMs: 10000,
-		},
-		Lifecycle: Lifecycle{
-			WarmupMinMs:   60,
-			WarmupMaxMs:   250,
-			RotationMinMs: 15 * 60 * 1000,
-			RotationMaxMs: 35 * 60 * 1000,
+func Embedded() []byte {
+	out := make([]byte, len(embeddedShape))
+	copy(out, embeddedShape)
+	return out
+}
 
-			ReconnectBaseMs: 250,
-			ReconnectMaxMs:  700,
-			RotateIdleMs:    2000,
-		},
-		Decoy: Decoy{
-			TickIntervalMs: 300,
-			TickJitterMs:   300,
-			BurstFrames:    2,
-			IdleIntervalMs: 5000,
-			UplinkMinBytes: 64,
-			UplinkMaxBytes: 1024,
-		},
-		Rate: Rate{
-			MaxRateKBps: 0,
-			BurstBytes:  65536,
-		},
+func Default() Config {
+	embeddedOnce.Do(func() {
+		cfg, err := parseEmbedded(embeddedShape)
+		if err != nil {
+			panic("wsshape: embedded " + FileName + ": " + err.Error())
+		}
+		embeddedDefault = cfg
+	})
+	return cloneConfig(embeddedDefault)
+}
+
+func cloneConfig(c Config) Config {
+	if c.Padding.Enabled != nil {
+		on := *c.Padding.Enabled
+		c.Padding.Enabled = &on
 	}
+	return c
+}
+
+func parseEmbedded(data []byte) (Config, error) {
+	if err := checkSize(data); err != nil {
+		return Config{}, err
+	}
+	var c Config
+	if err := json.Unmarshal(data, &c); err != nil {
+		return Config{}, fmt.Errorf("parse: %w", err)
+	}
+	if c.Version <= 0 || c.Version > SupportedVersion {
+		return Config{}, fmt.Errorf("unsupported version %d (want 1..%d)", c.Version, SupportedVersion)
+	}
+	if err := validateBaseline(c); err != nil {
+		return Config{}, err
+	}
+	return c, nil
+}
+
+func validateBaseline(c Config) error {
+	switch {
+	case c.Frame.HeaderBytes <= 0:
+		return errors.New("frame.header_bytes must be positive")
+	case c.Frame.MaxFrameBytes < c.Frame.HeaderBytes:
+		return errors.New("frame.max_frame_bytes must cover the header")
+	case c.Frame.MaxMessageBytes < c.Frame.MaxFrameBytes:
+		return errors.New("frame.max_message_bytes must cover a frame")
+	case c.Batch.WindowMs <= 0 || c.Batch.MaxBytes <= 0 || c.Batch.QueueCapacity <= 0:
+		return errors.New("batch.* must be positive")
+	case c.Pulse.PingIntervalMs <= 0 || c.Pulse.ReadIdleMs <= 0 || c.Pulse.WriteTimeoutMs <= 0:
+		return errors.New("pulse.* must be positive")
+	case c.Decoy.TickIntervalMs <= 0 || c.Decoy.BurstFrames <= 0:
+		return errors.New("decoy.* must be positive")
+	case c.Decoy.UplinkMaxBytes < c.Decoy.UplinkMinBytes:
+		return errors.New("decoy.uplink_max_bytes must cover uplink_min_bytes")
+	case c.Rate.MaxRateKBps < 0 || c.Rate.BurstBytes <= 0:
+		return errors.New("rate.* out of range")
+	}
+	return nil
+}
+
+func checkSize(data []byte) error {
+	if len(data) > MaxFileBytes {
+		return fmt.Errorf("profile exceeds %d bytes", MaxFileBytes)
+	}
+	return nil
+}
+
+func ParseBytes(data []byte) (Config, error) {
+	if err := checkSize(data); err != nil {
+		return Config{}, fmt.Errorf("wsshape: %w", err)
+	}
+	var c Config
+	if err := json.Unmarshal(data, &c); err != nil {
+		return Config{}, fmt.Errorf("wsshape: parse: %w", err)
+	}
+	if c.Version > SupportedVersion {
+		return Config{}, fmt.Errorf("wsshape: unsupported version %d (max %d)", c.Version, SupportedVersion)
+	}
+	return Normalize(c), nil
+}
+
+func Marshal(c Config) ([]byte, error) {
+	out, err := json.MarshalIndent(c, "", "  ")
+	if err != nil {
+		return nil, err
+	}
+	return append(out, '\n'), nil
 }
 
 func Normalize(c Config) Config {
@@ -244,14 +294,11 @@ func Load(path string) (Config, error) {
 	if err != nil {
 		return Default(), fmt.Errorf("wsshape: read %s: %w", path, err)
 	}
-	var c Config
-	if err := json.Unmarshal(data, &c); err != nil {
-		return Default(), fmt.Errorf("wsshape: parse %s: %w", path, err)
+	cfg, err := ParseBytes(data)
+	if err != nil {
+		return Default(), fmt.Errorf("wsshape: %s: %w", path, err)
 	}
-	if c.Version > SupportedVersion {
-		return Default(), fmt.Errorf("wsshape: %s: unsupported version %d (max %d)", path, c.Version, SupportedVersion)
-	}
-	return Normalize(c), nil
+	return cfg, nil
 }
 
 func LoadDir(dir string) (Config, bool, error) {

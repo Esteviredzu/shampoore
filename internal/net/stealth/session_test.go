@@ -59,7 +59,9 @@ func TestApplyHeadersAndSDKTransport(t *testing.T) {
 		gotSDK = r.Header.Get("X-SDK-Version")
 		return &http.Response{StatusCode: http.StatusNoContent, Header: make(http.Header), Body: http.NoBody, Request: r}, nil
 	})
-	wrapped := s.SDKTransport(base, SDKTransportOptions{})
+	wrapped := s.SDKTransport(base, SDKTransportOptions{
+		SuppressUserAgentSubstrings: []string{"minio-go"},
+	})
 	sdkReq := httptest.NewRequest(http.MethodGet, "https://example.test/api", nil)
 	sdkReq.Header.Set("User-Agent", "MinIO (linux; amd64) minio-go/test")
 	sdkReq.Header.Set("X-SDK-Version", "test")

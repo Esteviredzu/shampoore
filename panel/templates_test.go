@@ -7,6 +7,59 @@ import (
 	"github.com/Esteviredzu/shampoore/internal/app"
 )
 
+func TestTemplateCatalogExposesMultiKind(t *testing.T) {
+	catalog := LoadTemplateCatalog()
+	if catalog.MultiKind == "" {
+		t.Fatal("catalog multi_kind is empty")
+	}
+	if len(catalog.Templates) == 0 {
+		t.Fatal("catalog has no templates")
+	}
+	found := false
+	for _, tpl := range catalog.Templates {
+		if tpl.Kind == catalog.MultiKind {
+			found = true
+			if !tpl.Capabilities.Multi {
+				t.Fatalf("%s is multi_kind but caps.multi=false", tpl.Kind)
+			}
+			if len(tpl.Capabilities.Strategies) == 0 {
+				t.Fatalf("%s exposes no multi strategies", tpl.Kind)
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("multi_kind %q is not in the template list", catalog.MultiKind)
+	}
+}
+
+func TestFieldRolesSurviveTemplateProjection(t *testing.T) {
+	templates := LoadTemplates()
+	for _, tpl := range templates {
+		if tpl.Kind != "raw_ws" {
+			continue
+		}
+		roles := map[app.FieldRole]bool{}
+		for _, f := range tpl.Fields {
+			if f.Role != app.RoleNone {
+				roles[f.Role] = true
+			}
+		}
+		want := map[app.FieldRole]bool{app.RoleDecoyRepo: true}
+		for role := range want {
+			if !roles[role] {
+				t.Fatalf("raw_ws public roles = %v, want %v", roles, role)
+			}
+		}
+		for _, role := range []app.FieldRole{app.RoleIdentity, app.RoleMultiuser} {
+			if roles[role] {
+				t.Fatalf("%s role leaked into /api/templates (Internal fields must be hidden)", role)
+			}
+		}
+		return
+	}
+	t.Fatal("raw_ws template is missing")
+}
+
 func TestLoadTemplatesExposesCapabilities(t *testing.T) {
 	templates := LoadTemplates()
 	byKind := make(map[string]Template, len(templates))

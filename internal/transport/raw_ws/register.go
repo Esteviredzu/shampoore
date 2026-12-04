@@ -21,24 +21,25 @@ import (
 )
 
 const (
-	defaultMaxRateKBps = 20480
-
 	defaultRoom = "tunnel-1"
 )
 
-var defaults = app.Values{
-	"mux_flush_ms":              10,
-	"mux_flush_threshold":       12000,
-	"shape_batch_window_ms":     5,
-	"shape_batch_jitter_ms":     10,
-	"shape_batch_max_bytes":     32768,
-	"shape_pad_min_total_bytes": 64,
-	"shape_pad_max_extra_bytes": 320,
-	"shape_ping_interval_ms":    5000,
-	"shape_ping_timeout_ms":     5000,
-	"shape_read_idle_ms":        15000,
-	"shape_max_rate_kbps":       0,
-}
+var defaults = func() app.Values {
+	d := wsshape.Default()
+	return app.Values{
+		"mux_flush_ms":              10,
+		"mux_flush_threshold":       12000,
+		"shape_batch_window_ms":     d.Batch.WindowMs,
+		"shape_batch_jitter_ms":     d.Batch.JitterMs,
+		"shape_batch_max_bytes":     d.Batch.MaxBytes,
+		"shape_pad_min_total_bytes": d.Padding.MinTotalBytes,
+		"shape_pad_max_extra_bytes": d.Padding.MaxExtraBytes,
+		"shape_ping_interval_ms":    d.Pulse.PingIntervalMs,
+		"shape_ping_timeout_ms":     d.Pulse.PingTimeoutMs,
+		"shape_read_idle_ms":        d.Pulse.ReadIdleMs,
+		"shape_max_rate_kbps":       d.Rate.MaxRateKBps,
+	}
+}()
 
 func init() {
 	err := app.RegisterDescriptor(app.Descriptor{
@@ -60,6 +61,7 @@ func init() {
 				Type:        app.FieldTypeText,
 				Required:    false,
 				ServerOnly:  true,
+				Role:        app.RoleDecoyRepo,
 				Placeholder: "https://github.com/owner/site",
 				Hint:        "GitHub repository or .zip archive served as the decoy site on the relay",
 			},
@@ -120,6 +122,7 @@ func init() {
 				Type:     app.FieldTypeText,
 				Required: false,
 				Internal: true,
+				Role:     app.RoleIdentity,
 				Hint:     "Multiuser mode: joins the room <room>-<user_id>",
 			},
 			{
@@ -128,6 +131,7 @@ func init() {
 				Type:     app.FieldTypeBool,
 				Required: false,
 				Internal: true,
+				Role:     app.RoleMultiuser,
 				Hint:     "Server only: run one isolated room session per active user",
 			},
 			{
@@ -136,7 +140,7 @@ func init() {
 				Type:     app.FieldTypeNumber,
 				Required: false,
 				Advanced: true,
-				Hint:     "Flush window for batched frames (default 5 ms, mirrors ws-shape.json batch.window_ms)",
+				Hint:     fmt.Sprintf("Flush window for batched frames (default %d ms, mirrors ws-shape.json batch.window_ms)", shapeDefaults.Batch.WindowMs),
 			},
 			{
 				Key:      "shape_batch_jitter_ms",
@@ -144,7 +148,7 @@ func init() {
 				Type:     app.FieldTypeNumber,
 				Required: false,
 				Advanced: true,
-				Hint:     "Random extra delay added to the batch window (default 10 ms)",
+				Hint:     fmt.Sprintf("Random extra delay added to the batch window (default %d ms)", shapeDefaults.Batch.JitterMs),
 			},
 			{
 				Key:      "shape_batch_max_bytes",
@@ -152,7 +156,7 @@ func init() {
 				Type:     app.FieldTypeNumber,
 				Required: false,
 				Advanced: true,
-				Hint:     "Flush the batch once this many payload bytes are queued (default 32768)",
+				Hint:     fmt.Sprintf("Flush the batch once this many payload bytes are queued (default %d)", shapeDefaults.Batch.MaxBytes),
 			},
 			{
 				Key:      "shape_pad_min_total_bytes",
@@ -160,7 +164,7 @@ func init() {
 				Type:     app.FieldTypeNumber,
 				Required: false,
 				Advanced: true,
-				Hint:     "Small frames are padded up to this size plus jitter (default 64)",
+				Hint:     fmt.Sprintf("Small frames are padded up to this size plus jitter (default %d)", shapeDefaults.Padding.MinTotalBytes),
 			},
 			{
 				Key:      "shape_pad_max_extra_bytes",
@@ -168,7 +172,7 @@ func init() {
 				Type:     app.FieldTypeNumber,
 				Required: false,
 				Advanced: true,
-				Hint:     "Random padding range above the target (default 320)",
+				Hint:     fmt.Sprintf("Random padding range above the target (default %d)", shapeDefaults.Padding.MaxExtraBytes),
 			},
 			{
 				Key:      "shape_ping_interval_ms",
@@ -176,7 +180,7 @@ func init() {
 				Type:     app.FieldTypeNumber,
 				Required: false,
 				Advanced: true,
-				Hint:     "WebSocket heartbeat interval (default 5000 ms, use the same value in ws-shape.json)",
+				Hint:     fmt.Sprintf("WebSocket heartbeat interval (default %d ms, use the same value in ws-shape.json)", shapeDefaults.Pulse.PingIntervalMs),
 			},
 			{
 				Key:      "shape_ping_timeout_ms",
@@ -184,7 +188,7 @@ func init() {
 				Type:     app.FieldTypeNumber,
 				Required: false,
 				Advanced: true,
-				Hint:     "Control-frame write deadline for pings (default 5000 ms)",
+				Hint:     fmt.Sprintf("Control-frame write deadline for pings (default %d ms)", shapeDefaults.Pulse.PingTimeoutMs),
 			},
 			{
 				Key:      "shape_read_idle_ms",
@@ -192,7 +196,7 @@ func init() {
 				Type:     app.FieldTypeNumber,
 				Required: false,
 				Advanced: true,
-				Hint:     "Close the socket when nothing (including pongs) arrives for this long (default 15000 ms)",
+				Hint:     fmt.Sprintf("Close the socket when nothing (including pongs) arrives for this long (default %d ms)", shapeDefaults.Pulse.ReadIdleMs),
 			},
 			{
 				Key:      "shape_max_rate_kbps",
@@ -200,7 +204,7 @@ func init() {
 				Type:     app.FieldTypeNumber,
 				Required: false,
 				Advanced: true,
-				Hint:     "Uplink bandwidth ceiling; 0 disables it (default 0, new routes use 20480)",
+				Hint:     fmt.Sprintf("Uplink bandwidth ceiling; 0 disables it (new routes carry the ws-shape.json value: %d)", shapeDefaults.Rate.MaxRateKBps),
 			},
 		},
 		Defaults:      defaults,
@@ -510,7 +514,7 @@ func applyShapeOverrides(cfg *Config, adv app.Values) {
 }
 
 func defaultShape() ShapeConfig {
-	return wsshape.Config{Rate: wsshape.Rate{MaxRateKBps: defaultMaxRateKBps}}
+	return wsshape.Config{Rate: wsshape.Rate{MaxRateKBps: shapeDefaults.Rate.MaxRateKBps}}
 }
 
 func routeRoom(p app.RouteParams) string {

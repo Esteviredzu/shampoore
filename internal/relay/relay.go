@@ -3,13 +3,13 @@ package relay
 import (
 	"context"
 	"crypto/subtle"
-	"encoding/json"
 	"errors"
 	"math/rand/v2"
 	"net"
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -25,6 +25,7 @@ const (
 	defaultWriteTimeout   = 10 * time.Second
 
 	streamPath    = "/ws/stream"
+	shapePath     = "/ws-shape.json"
 	minTickDelay  = 300 * time.Millisecond
 	maxTickJitter = 300 * time.Millisecond
 	telemetryRead = 16 << 10
@@ -110,7 +111,7 @@ func New(password string) *Server {
 		rooms:          make(map[string]map[*client]struct{}),
 	}
 	s.shape.config = wsshape.Default()
-	s.shape.source = "default"
+	s.shape.source = "embedded " + wsshape.FileName
 	s.guard = stealth.NewServerGuard(stealth.ServerGuardConfig{
 		AllowedMethods: []string{http.MethodGet, http.MethodHead, http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete, http.MethodOptions},
 	})
@@ -127,15 +128,6 @@ func New(password string) *Server {
 	s.decoyUpgrader.Error = s.wsUpgradeError
 	return s
 }
-
-func (s *Server) SetFeed(f *Feed) {
-	if f == nil {
-		return
-	}
-	s.feed = f
-}
-
-func (s *Server) Feed() *Feed { return s.feed }
 
 func (s *Server) SetMaxMessageSize(n int64) {
 	if n > 0 {
@@ -170,7 +162,11 @@ func roomFromPath(path string) string {
 }
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if r.URL.Path == streamPath {
+	switch r.URL.Path {
+	case shapePath:
+		s.serveShape(w, r)
+		return
+	case streamPath:
 		s.serveStream(w, r)
 		return
 	}
@@ -214,10 +210,6 @@ func (s *Server) serveStream(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if !s.hasDecoySite() {
-		s.serveDecoy(w, r)
-		return
-	}
 	s.serveTelemetry(w, r)
 }
 
@@ -292,12 +284,15 @@ func (s *Server) serveTelemetry(w http.ResponseWriter, r *http.Request) {
 	defer func() { c.close() }()
 
 	closed := make(chan struct{})
+	var lastUplink atomic.Int64
+	lastUplink.Store(time.Now().UnixNano())
 	go func() {
 		defer close(closed)
 		for {
 			if _, _, err := conn.ReadMessage(); err != nil {
 				return
 			}
+			lastUplink.Store(time.Now().UnixNano())
 		}
 	}()
 
@@ -308,7 +303,12 @@ func (s *Server) serveTelemetry(w http.ResponseWriter, r *http.Request) {
 	limiter := decoyLimiter(shape.Rate)
 	ctx := r.Context()
 	for {
-		timer := time.NewTimer(s.nextTickDelay())
+		shape = s.Shape()
+		silent := false
+		if idle := durationMs(shape.Decoy.IdleIntervalMs); idle > 0 {
+			silent = time.Since(time.Unix(0, lastUplink.Load())) >= idle
+		}
+		timer := time.NewTimer(s.nextTickDelayFor(silent))
 		select {
 		case <-ctx.Done():
 			timer.Stop()
@@ -319,29 +319,26 @@ func (s *Server) serveTelemetry(w http.ResponseWriter, r *http.Request) {
 		case <-timer.C:
 		}
 
-		shape = s.Shape()
-		payload, err := json.Marshal(s.feed.Tick())
-		if err != nil {
-			return
-		}
-		if maxFrame := shape.Frame.MaxFrameBytes; maxFrame > 0 && len(payload) > maxFrame {
-			continue
-		}
-		frame := payload
-		if limiter != nil {
-			waitCtx, cancel := context.WithTimeout(ctx, decoyRateWait)
-			err := limiter.WaitN(waitCtx, len(frame))
-			cancel()
-			if err != nil {
-				if ctx.Err() != nil {
-					return
-				}
+		for _, payload := range s.feed.Frames(shape) {
+			data := payload
+			if maxFrame := shape.Frame.MaxFrameBytes; maxFrame > 0 && len(data) > maxFrame {
 
-				continue
+				data = data[:maxFrame]
 			}
-		}
-		if !c.enqueue(clientMessage{typ: websocket.TextMessage, data: frame}) {
-			return
+			if limiter != nil {
+				waitCtx, cancel := context.WithTimeout(ctx, decoyRateWait)
+				err := limiter.WaitN(waitCtx, len(data))
+				cancel()
+				if err != nil {
+					if ctx.Err() != nil {
+						return
+					}
+					continue
+				}
+			}
+			if !c.enqueue(clientMessage{typ: websocket.BinaryMessage, data: data}) {
+				return
+			}
 		}
 	}
 }
@@ -449,9 +446,6 @@ func (s *Server) CloseAll() {
 }
 
 func (s *Server) Run(ctx context.Context, addr string) error {
-	if s.feed != nil {
-		s.feed.Start(ctx)
-	}
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
 		return err

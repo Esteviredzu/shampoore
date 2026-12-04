@@ -1,8 +1,13 @@
 package relay
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"math/rand/v2"
+	"net/http"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -59,8 +64,50 @@ func (s *Server) reloadShape() {
 		s.shape.source = filepath.Join(dir, wsshape.FileName)
 	default:
 		s.shape.config = wsshape.Default()
-		s.shape.source = "default"
+		s.shape.source = "embedded " + wsshape.FileName
 	}
+}
+
+func (s *Server) serveShape(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		s.serveDecoy(w, r)
+		return
+	}
+	body, err := wsshape.Marshal(s.Shape())
+	if err != nil {
+		s.serveDecoy(w, r)
+		return
+	}
+	etag := formatShapeETag(body)
+	header := w.Header()
+	header.Set("Content-Type", "application/json; charset=utf-8")
+	header.Set("Cache-Control", "public, max-age=300")
+	header.Set("ETag", etag)
+	if matchShapeETag(r.Header.Get("If-None-Match"), etag) {
+		w.WriteHeader(http.StatusNotModified)
+		return
+	}
+	header.Set("Content-Length", strconv.Itoa(len(body)))
+	w.WriteHeader(http.StatusOK)
+	if r.Method == http.MethodHead {
+		return
+	}
+	_, _ = w.Write(body)
+}
+
+func formatShapeETag(body []byte) string {
+	sum := sha256.Sum256(body)
+	return `"` + hex.EncodeToString(sum[:12]) + `"`
+}
+
+func matchShapeETag(raw, etag string) bool {
+	for _, candidate := range strings.Split(raw, ",") {
+		candidate = strings.TrimSpace(candidate)
+		if candidate == "*" || candidate == etag {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Server) pingEvery() time.Duration {
@@ -84,10 +131,22 @@ func (s *Server) pongWaitDuration() time.Duration {
 }
 
 func (s *Server) nextTickDelay() time.Duration {
+	return s.nextTickDelayFor(false)
+}
+
+func (s *Server) nextTickDelayFor(silent bool) time.Duration {
 	if s.tickDelay != nil {
 		return s.tickDelay()
 	}
-	decoy := s.Shape().Decoy
+	return tickDelayFor(s.Shape().Decoy, silent)
+}
+
+func tickDelayFor(decoy wsshape.Decoy, silent bool) time.Duration {
+	if silent {
+		if idle := durationMs(decoy.IdleIntervalMs); idle > 0 {
+			return idle
+		}
+	}
 	base := durationMs(decoy.TickIntervalMs)
 	if base <= 0 {
 		base = minTickDelay
@@ -105,7 +164,7 @@ func decoyLimiter(r wsshape.Rate) *rate.Limiter {
 	}
 	burst := r.BurstBytes
 	if burst <= 0 {
-		burst = 64 << 10
+		burst = wsshape.Default().Rate.BurstBytes
 	}
 	return rate.NewLimiter(rate.Limit(r.MaxRateKBps*1024), burst)
 }

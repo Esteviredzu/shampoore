@@ -90,11 +90,11 @@ func TestRenderRelayPlanUsesTransportCapability(t *testing.T) {
 	if len(result.Steps) != 1 || result.Steps[0].Name != "plugin step" {
 		t.Fatalf("steps = %+v", result.Steps)
 	}
-	if got := decoyRepoURL(route.Transport); got != "" {
+	if got := decoyRepoURL(route.TransportType, route.Transport); got != "" {
 		t.Fatalf("decoy without repo = %q", got)
 	}
 	route.Transport = []byte(`{"url":"https://plugin.example.com","decoy_repo_url":"https://github.com/owner/repo"}`)
-	if got := decoyRepoURL(route.Transport); got == "" {
+	if got := decoyRepoURL(route.TransportType, route.Transport); got == "" {
 		t.Fatal("decoy repo was not picked from the route transport")
 	}
 }

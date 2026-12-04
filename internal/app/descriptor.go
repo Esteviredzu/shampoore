@@ -23,6 +23,22 @@ const (
 	FieldTypeBool     FieldType = "bool"
 )
 
+type FieldRole string
+
+const (
+	RoleNone FieldRole = ""
+
+	RoleNamespace FieldRole = "namespace"
+
+	RoleIdentity FieldRole = "identity"
+
+	RoleMultiuser FieldRole = "multiuser"
+
+	RoleDecoyRepo FieldRole = "decoy_repo"
+
+	RoleServerOnly FieldRole = "server_only"
+)
+
 type Field struct {
 	Key         string    `json:"key"`
 	Label       string    `json:"label"`
@@ -36,6 +52,8 @@ type Field struct {
 	Internal bool `json:"internal,omitempty"`
 
 	ServerOnly bool `json:"server_only,omitempty"`
+
+	Role FieldRole `json:"role,omitempty"`
 
 	Default string `json:"default,omitempty"`
 
@@ -172,6 +190,7 @@ func RegisterDescriptor(d Descriptor) error {
 		d.Defaults = NewValues()
 	}
 	d = d.adaptLegacyCapabilities()
+	d = d.bindMultiuser()
 
 	descriptorsMu.Lock()
 	defer descriptorsMu.Unlock()
@@ -238,6 +257,37 @@ func (d Descriptor) HasField(key string) bool {
 		}
 	}
 	return false
+}
+
+func (d Descriptor) FieldByRole(role FieldRole) (Field, bool) {
+	if role == RoleNone {
+		return Field{}, false
+	}
+	for _, f := range d.Fields {
+		if f.Role == role {
+			return f, true
+		}
+	}
+	return Field{}, false
+}
+
+func (d Descriptor) HasRole(role FieldRole) bool {
+	_, ok := d.FieldByRole(role)
+	return ok
+}
+
+func (d Descriptor) ProtocolKeys() map[FieldRole]string {
+	out := make(map[FieldRole]string, 4)
+	for _, f := range d.Fields {
+		if f.Role == RoleNone || f.Key == "" {
+			continue
+		}
+		if _, exists := out[f.Role]; exists {
+			continue
+		}
+		out[f.Role] = f.Key
+	}
+	return out
 }
 
 func TransportChannelKey(kind string, raw json.RawMessage) string {

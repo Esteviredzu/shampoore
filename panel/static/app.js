@@ -1,5 +1,7 @@
 const state = {
-  templates: []
+  templates: [],
+  /* Default multi (aggregator) kind reported by /api/templates. */
+  multiKind: ''
 };
 
 const fleet = {
@@ -441,10 +443,19 @@ async function logout() {
 
 async function loadTemplates() {
   try {
-    state.templates = (await api('/api/templates')) || [];
+    const catalog = (await api('/api/templates')) || {};
+    /* /api/templates returns { templates, multi_kind }. */
+    if (Array.isArray(catalog)) {
+      state.templates = catalog;
+      state.multiKind = '';
+    } else {
+      state.templates = Array.isArray(catalog.templates) ? catalog.templates : [];
+      state.multiKind = catalog.multi_kind || '';
+    }
     syncTransportCatalog();
   } catch (e) {
     state.templates = [];
+    state.multiKind = '';
     syncTransportCatalog();
     toast(e.message, 'error');
   }
@@ -937,8 +948,9 @@ function isMultiKind(kind) {
 }
 
 function primaryMultiKind() {
+  if (state.multiKind) return state.multiKind;
   const template = state.templates.find(t => templateCaps(t).multi);
-  return template ? template.kind : 'multi';
+  return template ? template.kind : '';
 }
 
 function multiStrategies(kind) {
@@ -948,7 +960,7 @@ function multiStrategies(kind) {
 
 function defaultMultiStrategy(kind) {
   const strategies = multiStrategies(kind);
-  return strategies.length ? strategies[0].id : 'bond';
+  return strategies.length ? strategies[0].id : '';
 }
 
 
@@ -1458,8 +1470,9 @@ function transportLabel(kind) {
 }
 
 function multiStrategyLabel(strategy) {
-  if (strategy === 'bond') return t('routes.strategyBondShort');
-  if (strategy === 'flowmux') return t('routes.strategyFlowmuxShort');
+  /* Labels come from /api/templates capabilities.strategies (transport-owned). */
+  const found = multiStrategies(primaryMultiKind()).find(s => s.id === strategy);
+  if (found) return found.label || found.id;
   return strategy || '';
 }
 

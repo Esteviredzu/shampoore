@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"reflect"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -13,8 +14,27 @@ import (
 	"github.com/gorilla/websocket"
 
 	"github.com/Esteviredzu/shampoore/internal/app"
+	"github.com/Esteviredzu/shampoore/internal/relay"
 	"github.com/Esteviredzu/shampoore/internal/wsshape"
 )
+
+func TestEmbeddedShapeIsSharedAcrossPackages(t *testing.T) {
+	parsed, err := wsshape.ParseBytes(wsshape.Embedded())
+	if err != nil {
+		t.Fatalf("ParseBytes(Embedded()): %v", err)
+	}
+	def := wsshape.Default()
+	if parsed.Frame != def.Frame || parsed.Batch != def.Batch || parsed.Pulse != def.Pulse ||
+		parsed.Lifecycle != def.Lifecycle || parsed.Decoy != def.Decoy {
+		t.Fatalf("embedded profile does not match Default(): %+v vs %+v", parsed, def)
+	}
+	if !reflect.DeepEqual(shapeDefaults, def) {
+		t.Fatalf("raw_ws defaults = %+v, want %+v", shapeDefaults, def)
+	}
+	if got := relay.New("").Shape(); !reflect.DeepEqual(got, def) {
+		t.Fatalf("relay default shape = %+v, want %+v", got, def)
+	}
+}
 
 func TestShapeDefaultsMatchLegacyConstants(t *testing.T) {
 	d := wsshape.Default()

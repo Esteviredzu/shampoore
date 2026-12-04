@@ -74,7 +74,11 @@ func newMinioStore(cfg *Config) (objectStore, error) {
 	sess := stealth.NewSession(stealth.SessionConfig{Profile: utlsdial.Profile(strings.TrimSpace(cfg.UTLSProfile))})
 	base := utlsdial.NewHTTP1TransportFP(sess.Fingerprint())
 	base.DisableCompression = true
-	tr := sess.SDKTransport(base, stealth.SDKTransportOptions{UserAgent: sess.Meta().UserAgent, DisableCompression: true})
+	tr := sess.SDKTransport(base, stealth.SDKTransportOptions{
+		UserAgent:                   sess.Meta().UserAgent,
+		DisableCompression:          true,
+		SuppressUserAgentSubstrings: []string{"minio-go", "minio"},
+	})
 
 	cl, err := minio.New(cfg.Endpoint, &minio.Options{
 		Creds:     credentials.NewStaticV4(cfg.AccessKey, cfg.SecretKey, ""),

@@ -462,7 +462,7 @@ func (a *API) statsStream(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *API) templates(w http.ResponseWriter, _ *http.Request) {
-	writeJSON(w, 200, LoadTemplates())
+	writeJSON(w, 200, LoadTemplateCatalog())
 }
 
 func sanitizeName(name string) string {

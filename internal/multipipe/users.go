@@ -30,7 +30,7 @@ func (multiuserCaps) PatchUsers(raw json.RawMessage, users []auth.UserSpec) (jso
 		if d, ok := app.DescriptorFor(child.Type); ok && d.Caps.Multiuser != nil {
 			updated, childChanged, err = d.Caps.Multiuser.PatchUsers(child.Transport, users)
 		} else {
-			updated, childChanged, err = app.PatchMultiuserUsers(child.Transport, users)
+			updated, childChanged, err = app.PatchUsersForKind(child.Type, child.Transport, users)
 		}
 		if err != nil {
 			return raw, false, err

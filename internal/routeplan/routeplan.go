@@ -256,7 +256,11 @@ func pinRouteNamespace(raw json.RawMessage, kind string, params app.RouteParams)
 		return raw, nil
 	}
 	descriptor, ok := app.DescriptorFor(kind)
-	if !ok || !descriptor.HasField("namespace") {
+	if !ok {
+		return raw, nil
+	}
+	field, ok := descriptor.FieldByRole(app.RoleNamespace)
+	if !ok || field.Key == "" {
 		return raw, nil
 	}
 	namespace := strings.TrimSpace(params.Namespace())
@@ -271,10 +275,10 @@ func pinRouteNamespace(raw json.RawMessage, kind string, params app.RouteParams)
 	if err != nil {
 		return nil, err
 	}
-	if current, ok := obj["namespace"]; ok && string(current) == string(encoded) {
+	if current, ok := obj[field.Key]; ok && string(current) == string(encoded) {
 		return raw, nil
 	}
-	obj["namespace"] = encoded
+	obj[field.Key] = encoded
 	out, err := json.Marshal(obj)
 	if err != nil {
 		return nil, fmt.Errorf("routeplan: encode transport namespace: %w", err)
@@ -366,7 +370,7 @@ func ClientSettings(route panelstore.Route, subflow panelstore.RouteSubflow, nod
 		return app.Settings{}, err
 	}
 
-	settings.Transport = app.SanitizeClientTransport(settings.Transport)
+	settings.Transport = app.SanitizeClientTransportForKind(subflow.Type, settings.Transport)
 
 	settings.Transport = pinTransportUserID(settings.Transport, userID, subflow.Type)
 	normalizeSettings(&settings, route, descriptor, userID, password)
@@ -379,7 +383,11 @@ func pinTransportUserID(raw json.RawMessage, userID, kind string) json.RawMessag
 		return raw
 	}
 	descriptor, ok := app.DescriptorFor(kind)
-	if !ok || !descriptor.HasField("user_id") {
+	if !ok {
+		return raw
+	}
+	field, ok := descriptor.FieldByRole(app.RoleIdentity)
+	if !ok || field.Key == "" {
 		return raw
 	}
 	var obj map[string]json.RawMessage
@@ -390,7 +398,7 @@ func pinTransportUserID(raw json.RawMessage, userID, kind string) json.RawMessag
 	if err != nil {
 		return raw
 	}
-	obj["user_id"] = encoded
+	obj[field.Key] = encoded
 	out, err := json.Marshal(obj)
 	if err != nil {
 		return raw
@@ -439,7 +447,7 @@ func ExitSettings(route panelstore.Route, subflow panelstore.RouteSubflow, nodes
 		return app.Settings{}, err
 	}
 	if descriptor.Caps.Multiuser != nil {
-		patched, changed, patchErr := app.ForceMultiuserUsers(settings.Transport, users)
+		patched, changed, patchErr := app.ForceMultiuserUsersForKind(subflow.Type, settings.Transport, users)
 		if patchErr != nil {
 			return app.Settings{}, patchErr
 		}

@@ -63,5 +63,6 @@ func (relayProvider) RelayAsset(ctx capability.RelayContext) (capability.RelayAs
 		Upstream:      name + ":8787",
 		LocalUpstream: fmt.Sprintf("127.0.0.1:%d", port),
 		Compose:       buf.Bytes(),
+		ShapeEndpoint: true,
 	}, nil
 }

@@ -30,15 +30,21 @@ const (
 	decoyExtractPrefix = "decoy/"
 )
 
-func decoyRepoURL(raw json.RawMessage) string {
+func decoyRepoURL(kind string, raw json.RawMessage) string {
 	if len(raw) == 0 {
 		return ""
+	}
+	key := "decoy_repo_url"
+	if descriptor, ok := app.DescriptorFor(kind); ok {
+		if field, ok := descriptor.FieldByRole(app.RoleDecoyRepo); ok && field.Key != "" {
+			key = field.Key
+		}
 	}
 	var obj map[string]any
 	if err := json.Unmarshal(raw, &obj); err != nil {
 		return ""
 	}
-	value, _ := obj["decoy_repo_url"].(string)
+	value, _ := obj[key].(string)
 	return strings.TrimSpace(value)
 }
 
@@ -60,7 +66,7 @@ func (p *Provisioner) decoyFiles(ctx context.Context, node panelstore.Node, rout
 		if !ok || !descriptor.SupportsDecoy() {
 			continue
 		}
-		repoURL := decoyRepoURL(instanceTransport(instance, routesByID))
+		repoURL := decoyRepoURL(instance.Kind, instanceTransport(instance, routesByID))
 		prefix := decoyExtractPrefix + instance.ServiceName + "/"
 		if repoURL == "" {
 			files = append(files, File{Name: prefix + ".keep", Mode: 0o644})

@@ -278,7 +278,7 @@ func TestRenderRelaySiloOnly(t *testing.T) {
 	if !strings.Contains(caddy, "<!doctype html>") || !strings.Contains(caddy, "Cache-Control \"public, max-age=300\"") || !strings.Contains(caddy, "ETag") {
 		t.Fatalf("Caddyfile does not return a cacheable HTML decoy:\n%s", caddy)
 	}
-	if !strings.Contains(caddy, `AWS4-HMAC-SHA256 Credential=minio-test/*`) {
+	if !strings.Contains(caddy, `header Authorization "AWS4-HMAC-SHA256 Credential=minio-test/*"`) {
 		t.Fatalf("Caddyfile does not gate S3 by access key:\n%s", caddy)
 	}
 	if !strings.Contains(caddy, "not path /minio/* /minio") {

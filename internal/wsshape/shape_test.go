@@ -1,67 +1,122 @@
 package wsshape
 
 import (
+	"bytes"
 	"encoding/json"
 	"os"
 	"path/filepath"
 	"testing"
 )
 
-func TestDefaultMatchesRawWSReference(t *testing.T) {
-	d := Default()
-	checks := []struct {
-		name string
-		got  int
-		want int
-	}{
-		{"frame.header_bytes", d.Frame.HeaderBytes, 12},
-		{"frame.frame_version", d.Frame.FrameVersion, 1},
-		{"frame.max_frame_bytes", d.Frame.MaxFrameBytes, 16384},
-		{"frame.max_message_bytes", d.Frame.MaxMessageBytes, 4 << 20},
-		{"batch.window_ms", d.Batch.WindowMs, 5},
-		{"batch.jitter_ms", d.Batch.JitterMs, 10},
-		{"batch.max_bytes", d.Batch.MaxBytes, 32768},
-		{"batch.queue_capacity", d.Batch.QueueCapacity, 4096},
-		{"batch.ack_timeout_ms", d.Batch.AckTimeoutMs, 15000},
-		{"padding.min_total_bytes", d.Padding.MinTotalBytes, 64},
-		{"padding.max_extra_bytes", d.Padding.MaxExtraBytes, 320},
-		{"padding.small_extra_bytes", d.Padding.SmallExtraBytes, 32},
-		{"pulse.ping_interval_ms", d.Pulse.PingIntervalMs, 10000},
-		{"pulse.ping_timeout_ms", d.Pulse.PingTimeoutMs, 5000},
-		{"pulse.read_idle_ms", d.Pulse.ReadIdleMs, 60000},
-		{"pulse.write_timeout_ms", d.Pulse.WriteTimeoutMs, 10000},
-		{"lifecycle.warmup_min_ms", d.Lifecycle.WarmupMinMs, 60},
-		{"lifecycle.warmup_max_ms", d.Lifecycle.WarmupMaxMs, 250},
-		{"lifecycle.rotation_min_ms", d.Lifecycle.RotationMinMs, 15 * 60 * 1000},
-		{"lifecycle.rotation_max_ms", d.Lifecycle.RotationMaxMs, 35 * 60 * 1000},
-		{"lifecycle.reconnect_base_ms", d.Lifecycle.ReconnectBaseMs, 250},
-		{"lifecycle.reconnect_max_ms", d.Lifecycle.ReconnectMaxMs, 700},
-		{"lifecycle.rotate_idle_ms", d.Lifecycle.RotateIdleMs, 2000},
-		{"decoy.tick_interval_ms", d.Decoy.TickIntervalMs, 300},
-		{"decoy.tick_jitter_ms", d.Decoy.TickJitterMs, 300},
-		{"decoy.idle_interval_ms", d.Decoy.IdleIntervalMs, 5000},
-		{"rate.max_rate_kbps", d.Rate.MaxRateKBps, 0},
-		{"rate.burst_bytes", d.Rate.BurstBytes, 65536},
+func TestEmbeddedProfileParsesIntoDefaults(t *testing.T) {
+	if len(Embedded()) == 0 {
+		t.Fatal("embedded ws-shape.json is empty")
 	}
-	for _, c := range checks {
-		if c.got != c.want {
-			t.Errorf("%s = %d, want %d", c.name, c.got, c.want)
-		}
+	parsed, err := ParseBytes(Embedded())
+	if err != nil {
+		t.Fatalf("ParseBytes(Embedded()): %v", err)
 	}
-	if !d.Padding.On() {
-		t.Error("default padding must be enabled")
+	def := Default()
+	if parsed.Version != def.Version || parsed.Version != SupportedVersion {
+		t.Fatalf("version = %d/%d", parsed.Version, def.Version)
+	}
+	if parsed.Frame != def.Frame {
+		t.Fatalf("frame = %+v, want %+v", def.Frame, parsed.Frame)
+	}
+	if parsed.Batch != def.Batch {
+		t.Fatalf("batch = %+v, want %+v", def.Batch, parsed.Batch)
+	}
+	if parsed.Pulse != def.Pulse {
+		t.Fatalf("pulse = %+v, want %+v", def.Pulse, parsed.Pulse)
+	}
+	if parsed.Lifecycle != def.Lifecycle {
+		t.Fatalf("lifecycle = %+v, want %+v", def.Lifecycle, parsed.Lifecycle)
+	}
+	if parsed.Decoy != def.Decoy {
+		t.Fatalf("decoy = %+v, want %+v", def.Decoy, parsed.Decoy)
+	}
+	if parsed.Rate != def.Rate {
+		t.Fatalf("rate = %+v, want %+v", parsed.Rate, def.Rate)
+	}
+	if !def.Padding.On() {
+		t.Fatal("embedded padding must be enabled")
+	}
+	if def.Padding.MinTotalBytes != parsed.Padding.MinTotalBytes ||
+		def.Padding.MaxExtraBytes != parsed.Padding.MaxExtraBytes ||
+		def.Padding.SmallExtraBytes != parsed.Padding.SmallExtraBytes {
+		t.Fatalf("padding = %+v, want %+v", def.Padding, parsed.Padding)
+	}
+	if def.Frame.MaxMessageBytes < def.Frame.MaxFrameBytes || def.Frame.MaxFrameBytes < def.Frame.HeaderBytes {
+		t.Fatalf("frame invariants broken: %+v", def.Frame)
+	}
+	if def.Decoy.UplinkMaxBytes < def.Decoy.UplinkMinBytes {
+		t.Fatalf("uplink range broken: %+v", def.Decoy)
+	}
+	if def.Rate.MaxRateKBps <= 0 || def.Rate.BurstBytes <= 0 {
+		t.Fatalf("rate = %+v", def.Rate)
+	}
+}
+
+func TestDefaultDoesNotAliasPaddingPointer(t *testing.T) {
+	first := Default()
+	first.Padding.SetEnabled(false)
+	second := Default()
+	if !second.Padding.On() {
+		t.Fatal("Default() shares its padding pointer between calls")
+	}
+}
+
+func TestMarshalRoundTrip(t *testing.T) {
+	body, err := Marshal(Default())
+	if err != nil {
+		t.Fatalf("Marshal: %v", err)
+	}
+	if !json.Valid(body) {
+		t.Fatalf("marshaled profile is not JSON: %q", body)
+	}
+	parsed, err := ParseBytes(body)
+	if err != nil {
+		t.Fatalf("ParseBytes: %v", err)
+	}
+	def := Default()
+	if parsed.Frame != def.Frame || parsed.Batch != def.Batch || parsed.Rate != def.Rate ||
+		parsed.Decoy != def.Decoy || parsed.Pulse != def.Pulse || parsed.Lifecycle != def.Lifecycle {
+		t.Fatalf("round trip changed the profile:\n got %+v\nwant %+v", parsed, def)
+	}
+	if !bytes.HasSuffix(body, []byte("\n")) {
+		t.Fatal("marshaled profile must end with a newline")
 	}
 }
 
 func TestNormalizeZeroValueUsesDefaults(t *testing.T) {
 	got := Normalize(Config{})
 	def := Default()
-	if got.Frame != def.Frame || got.Batch != def.Batch || got.Padding != def.Padding ||
-		got.Pulse != def.Pulse || got.Lifecycle != def.Lifecycle || got.Decoy != def.Decoy {
-		t.Fatalf("Normalize(zero) = %+v, want %+v", got, def)
-	}
 	if got.Version != SupportedVersion {
 		t.Fatalf("version = %d", got.Version)
+	}
+	if got.Frame != def.Frame {
+		t.Fatalf("frame = %+v, want %+v", got.Frame, def.Frame)
+	}
+	if got.Batch != def.Batch {
+		t.Fatalf("batch = %+v, want %+v", got.Batch, def.Batch)
+	}
+	if got.Pulse != def.Pulse {
+		t.Fatalf("pulse = %+v, want %+v", got.Pulse, def.Pulse)
+	}
+	if got.Lifecycle != def.Lifecycle {
+		t.Fatalf("lifecycle = %+v, want %+v", got.Lifecycle, def.Lifecycle)
+	}
+	if got.Decoy != def.Decoy {
+		t.Fatalf("decoy = %+v, want %+v", got.Decoy, def.Decoy)
+	}
+
+	if got.Rate.MaxRateKBps != 0 || got.Rate.BurstBytes != def.Rate.BurstBytes {
+		t.Fatalf("rate = %+v, want max 0 and burst %d", got.Rate, def.Rate.BurstBytes)
+	}
+	if got.Padding.MinTotalBytes != def.Padding.MinTotalBytes ||
+		got.Padding.MaxExtraBytes != def.Padding.MaxExtraBytes ||
+		got.Padding.SmallExtraBytes != def.Padding.SmallExtraBytes {
+		t.Fatalf("padding = %+v, want %+v", got.Padding, def.Padding)
 	}
 }
 

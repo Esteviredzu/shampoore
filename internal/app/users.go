@@ -15,7 +15,43 @@ func (m MultiuserConfig) PatchUsers(raw json.RawMessage, users []auth.UserSpec) 
 	return PatchMultiuserUsers(raw, users)
 }
 
+type multiuserAdapter struct {
+	kind string
+}
+
+func (a multiuserAdapter) SupportsMultiuser() bool { return true }
+
+func (a multiuserAdapter) PatchUsers(raw json.RawMessage, users []auth.UserSpec) (json.RawMessage, bool, error) {
+	return PatchUsersForKind(a.kind, raw, users)
+}
+
+func MultiuserKeys(kind string) (usersKey, flagKey string) {
+	usersKey, flagKey = "users", "multiuser"
+	d, ok := DescriptorFor(kind)
+	if !ok {
+		return usersKey, flagKey
+	}
+	if field, ok := d.FieldByRole(RoleMultiuser); ok && field.Key != "" {
+		flagKey = field.Key
+	}
+	return usersKey, flagKey
+}
+
+func PatchUsersForKind(kind string, raw json.RawMessage, users []auth.UserSpec) (json.RawMessage, bool, error) {
+	_, flagKey := MultiuserKeys(kind)
+	return patchMultiuserUsers(raw, users, flagKey, false)
+}
+
+func ForceMultiuserUsersForKind(kind string, raw json.RawMessage, users []auth.UserSpec) (json.RawMessage, bool, error) {
+	_, flagKey := MultiuserKeys(kind)
+	return patchMultiuserUsers(raw, users, flagKey, true)
+}
+
 func PatchMultiuserUsers(raw json.RawMessage, users []auth.UserSpec) (json.RawMessage, bool, error) {
+	return patchMultiuserUsers(raw, users, "multiuser", false)
+}
+
+func patchMultiuserUsers(raw json.RawMessage, users []auth.UserSpec, flagKey string, force bool) (json.RawMessage, bool, error) {
 	if len(raw) == 0 {
 		return raw, false, nil
 	}
@@ -23,24 +59,31 @@ func PatchMultiuserUsers(raw json.RawMessage, users []auth.UserSpec) (json.RawMe
 	if err := json.Unmarshal(raw, &obj); err != nil {
 		return raw, false, err
 	}
-	var multiuser bool
-	if value, ok := obj["multiuser"]; ok {
-		if err := json.Unmarshal(value, &multiuser); err != nil {
-			return raw, false, err
+	if !force {
+		var multiuser bool
+		if value, ok := obj[flagKey]; ok {
+			if err := json.Unmarshal(value, &multiuser); err != nil {
+				return raw, false, err
+			}
 		}
-	}
-	if !multiuser {
-		return raw, false, nil
+		if !multiuser {
+			return raw, false, nil
+		}
 	}
 	newUsers, err := json.Marshal(users)
 	if err != nil {
 		return raw, false, err
 	}
-	old, hadUsers := obj["users"]
-	if hadUsers && bytes.Equal(bytes.TrimSpace(old), newUsers) {
-		return raw, false, nil
+	changed := false
+	if force {
+		if old, ok := obj[flagKey]; !ok || !bytes.Equal(bytes.TrimSpace(old), []byte("true")) {
+			obj[flagKey] = json.RawMessage("true")
+			changed = true
+		}
 	}
-	if !hadUsers && len(users) == 0 {
+	if old, hadUsers := obj["users"]; hadUsers && bytes.Equal(bytes.TrimSpace(old), newUsers) && !changed {
+		return raw, false, nil
+	} else if !hadUsers && len(users) == 0 && !changed {
 		return raw, false, nil
 	}
 	obj["users"] = newUsers

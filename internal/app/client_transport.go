@@ -9,7 +9,7 @@ func (d Descriptor) ClientPayload(raw json.RawMessage) (json.RawMessage, error) 
 	if len(raw) == 0 {
 		return raw, nil
 	}
-	clean := SanitizeClientTransport(raw)
+	clean := SanitizeClientTransportForKind(d.Kind, raw)
 	if d.ClientTransport != nil {
 		return d.ClientTransport(clean)
 	}

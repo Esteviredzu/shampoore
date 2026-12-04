@@ -1,150 +1,117 @@
 package relay
 
 import (
-	"context"
-	"io"
-	"net/http"
-	"net/http/httptest"
+	"bytes"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"testing"
-	"time"
+
+	"github.com/Esteviredzu/shampoore/internal/wsshape"
 )
 
-func TestFeedOfflineSimulation(t *testing.T) {
-	now := fixedNow()
-	f := NewFeed(FeedOptions{
-		Offline: true,
-		Now:     func() time.Time { return now },
-	})
-	f.Refresh(context.Background())
-
-	snap := f.Snapshot()
-	if !snap.Simulated {
-		t.Fatal("offline feed was not marked as simulated")
+func frameSizeBounds(shape wsshape.Config) (int, int) {
+	payloadMin := shape.Decoy.UplinkMinBytes
+	if payloadMin <= 0 {
+		payloadMin = 1
 	}
-	if len(snap.Quotes) != len(defaultSymbols) {
-		t.Fatalf("quotes = %v", snap.Quotes)
+	payloadMax := shape.Decoy.UplinkMaxBytes
+	if payloadMax < payloadMin {
+		payloadMax = payloadMin
 	}
-	for _, q := range snap.Quotes {
-		if q.Price <= 0 {
-			t.Fatalf("quote %+v has no price", q)
+	padding := shape.Padding
+	if !padding.On() {
+		return payloadMin, payloadMax
+	}
+	lower := payloadMin
+	if padding.MinTotalBytes > lower {
+		lower = padding.MinTotalBytes
+	}
+	upper := payloadMax
+	if padding.SmallExtraBytes > 0 {
+		upper += padding.SmallExtraBytes - 1
+	}
+	if padding.MaxExtraBytes > 0 {
+		target := padding.MinTotalBytes + padding.MaxExtraBytes - 1
+		if target > upper {
+			upper = target
 		}
-		base := defaultBasePrices[q.Symbol]
-		if base > 0 && (q.Price < base*0.99 || q.Price > base*1.01) {
-			t.Fatalf("simulated price %f drifted away from base %f", q.Price, base)
+	}
+	return lower, upper
+}
+
+func shapeWithBurst(burst, min, max int) wsshape.Config {
+	return wsshape.Normalize(wsshape.Config{
+		Decoy:   wsshape.Decoy{BurstFrames: burst, UplinkMinBytes: min, UplinkMaxBytes: max},
+		Padding: wsshape.Padding{MinTotalBytes: 64, MaxExtraBytes: 320, SmallExtraBytes: 32},
+	})
+}
+
+func TestFeedFramesFollowShape(t *testing.T) {
+	shape := shapeWithBurst(3, 64, 1024)
+	lower, upper := frameSizeBounds(shape)
+	for i := 0; i < 50; i++ {
+		frames := NewFeed(FeedOptions{}).Frames(shape)
+		if len(frames) != shape.Decoy.BurstFrames {
+			t.Fatalf("burst = %d, want %d", len(frames), shape.Decoy.BurstFrames)
+		}
+		for j, frame := range frames {
+			if len(frame) < lower || len(frame) > upper {
+				t.Fatalf("frame %d size %d outside %d..%d", j, len(frame), lower, upper)
+			}
 		}
 	}
-	if len(snap.News) == 0 {
-		t.Fatal("offline feed has no headlines")
-	}
-
-	tick := f.Tick()
-	if tick.Type != "tick" || tick.TS != now.UTC().Unix() {
-		t.Fatalf("tick = %+v", tick)
-	}
-	if len(tick.Quotes) == 0 || len(tick.News) != 1 {
-		t.Fatalf("tick payload = %+v", tick)
-	}
-	next := f.Tick()
-	if next.News[0].Title == tick.News[0].Title {
-		t.Fatal("headlines are not rotating between ticks")
-	}
 }
 
-func TestFeedFetchesRemoteQuotesAndNews(t *testing.T) {
-	quotes := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = io.WriteString(w, `[
-			{"symbol":"BTCUSDT","lastPrice":"50000.5","priceChangePercent":"1.25"},
-			{"symbol":"ETHUSDT","lastPrice":"2000","priceChangePercent":"-2.5"},
-			{"symbol":"BROKEN","lastPrice":"oops","priceChangePercent":"0"}
-		]`)
-	}))
-	defer quotes.Close()
-
-	newsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/rss+xml")
-		_, _ = io.WriteString(w, `<?xml version="1.0"?>
-<rss><channel><title>Wire</title>
-<item><title>First headline</title><link>https://example.test/1</link><pubDate>Mon, 17 Nov 2025 10:00:00 +0000</pubDate></item>
-<item><title>Second headline</title><link>https://example.test/2</link><pubDate>Mon, 17 Nov 2025 09:00:00 +0000</pubDate></item>
-</channel></rss>`)
-	}))
-	defer newsSrv.Close()
-
-	now := fixedNow()
-	f := NewFeed(FeedOptions{
-		QuotesURL: quotes.URL,
-		NewsURL:   newsSrv.URL,
-		Symbols:   []string{"BTCUSDT", "ETHUSDT"},
-		Now:       func() time.Time { return now },
+func TestFeedPaddingCanBeDisabled(t *testing.T) {
+	shape := wsshape.Normalize(wsshape.Config{
+		Decoy:   wsshape.Decoy{BurstFrames: 2, UplinkMinBytes: 40, UplinkMaxBytes: 80},
+		Padding: wsshape.Padding{Enabled: boolPtr(false)},
 	})
-	f.Refresh(context.Background())
-
-	snap := f.Snapshot()
-	if snap.Simulated {
-		t.Fatal("remote feed was marked as simulated")
-	}
-	if len(snap.Quotes) != 2 {
-		t.Fatalf("quotes = %+v", snap.Quotes)
-	}
-	if snap.Quotes[0].Symbol != "BTCUSDT" || snap.Quotes[0].Price != 50000.5 {
-		t.Fatalf("btc quote = %+v", snap.Quotes[0])
-	}
-	if snap.Quotes[1].ChangePct != -2.5 {
-		t.Fatalf("eth change = %f", snap.Quotes[1].ChangePct)
-	}
-	if len(snap.News) != 2 || snap.News[0].Title != "First headline" || snap.News[0].Source != "Wire" {
-		t.Fatalf("news = %+v", snap.News)
-	}
-	if published := snap.News[0].Published; published != time.Date(2025, 11, 17, 10, 0, 0, 0, time.UTC).Unix() {
-		t.Fatalf("published = %d", published)
+	for i := 0; i < 20; i++ {
+		for _, frame := range NewFeed(FeedOptions{}).Frames(shape) {
+			if len(frame) < 40 || len(frame) > 80 {
+				t.Fatalf("unpadded frame size %d outside 40..80", len(frame))
+			}
+		}
 	}
 }
 
-func TestFeedFallsBackToSimulationOnUpstreamFailure(t *testing.T) {
-	broken := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		http.Error(w, "boom", http.StatusInternalServerError)
-	}))
-	defer broken.Close()
+func TestFeedFramesAreOpaqueAndVary(t *testing.T) {
+	shape := shapeWithBurst(2, 256, 256)
+	feed := NewFeed(FeedOptions{})
+	first := feed.Frames(shape)
+	second := feed.Frames(shape)
+	if len(first) != 2 || len(second) != 2 {
+		t.Fatalf("bursts = %d/%d", len(first), len(second))
+	}
+	if bytes.Equal(first[0], first[1]) || bytes.Equal(first[0], second[0]) {
+		t.Fatal("opaque frames repeat byte-for-byte")
+	}
+}
 
-	f := NewFeed(FeedOptions{
-		QuotesURL: broken.URL,
-		NewsURL:   broken.URL,
-		Symbols:   []string{"BTCUSDT"},
-		Now:       fixedNow,
+func boolPtr(v bool) *bool { return &v }
+
+func TestFeedSourceHasNoContentText(t *testing.T) {
+	file, err := parser.ParseFile(token.NewFileSet(), "feed.go", nil, 0)
+	if err != nil {
+		t.Fatalf("parse feed.go: %v", err)
+	}
+	imports := make(map[string]struct{}, len(file.Imports))
+	for _, imp := range file.Imports {
+		if imp.Path != nil {
+			imports[imp.Path.Value] = struct{}{}
+		}
+	}
+	ast.Inspect(file, func(node ast.Node) bool {
+		lit, ok := node.(*ast.BasicLit)
+		if !ok || lit.Kind != token.STRING {
+			return true
+		}
+		if _, isImport := imports[lit.Value]; isImport {
+			return true
+		}
+		t.Fatalf("feed.go contains a string literal %s; decoy content must stay in the website", lit.Value)
+		return true
 	})
-	f.Refresh(context.Background())
-
-	snap := f.Snapshot()
-	if !snap.Simulated {
-		t.Fatal("feed did not fall back to simulation")
-	}
-	if len(snap.Quotes) != 1 || snap.Quotes[0].Price <= 0 {
-		t.Fatalf("quotes = %+v", snap.Quotes)
-	}
-	if len(snap.News) == 0 {
-		t.Fatal("fallback headlines are missing")
-	}
-}
-
-func TestFeedStartStopsWithContext(t *testing.T) {
-	f := NewFeed(FeedOptions{Offline: true, Interval: 10 * time.Millisecond})
-	ctx, cancel := context.WithCancel(context.Background())
-	f.Start(ctx)
-	f.Start(ctx)
-	time.Sleep(30 * time.Millisecond)
-	cancel()
-	if snap := f.Snapshot(); len(snap.Quotes) == 0 {
-		t.Fatal("feed did not refresh on start")
-	}
-}
-
-func TestParseFeedTimeFallback(t *testing.T) {
-	now := fixedNow()
-	if got := parseFeedTime("not a date", now); got != now.Unix() {
-		t.Fatalf("fallback = %d", got)
-	}
-	if got := parseFeedTime("", now); got != now.Unix() {
-		t.Fatalf("empty fallback = %d", got)
-	}
 }

@@ -1,0 +1,50 @@
+{
+  "version": 1,
+  "description": "Traffic shape shared with shampoore. Every value mirrors internal/transport/raw_ws defaults; the decoy site and the relay feed use it to draw the same frame sizes, padding and pulse as the real tunnel.",
+  "frame": {
+    "header_bytes": 12,
+    "frame_version": 1,
+    "max_frame_bytes": 16384,
+    "max_message_bytes": 4194304
+  },
+  "batch": {
+    "window_ms": 5,
+    "jitter_ms": 10,
+    "max_bytes": 32768,
+    "queue_capacity": 4096,
+    "ack_timeout_ms": 15000
+  },
+  "padding": {
+    "enabled": true,
+    "min_total_bytes": 64,
+    "max_extra_bytes": 320,
+    "small_extra_bytes": 32
+  },
+  "pulse": {
+    "ping_interval_ms": 5000,
+    "ping_timeout_ms": 5000,
+    "read_idle_ms": 15000,
+    "write_timeout_ms": 10000
+  },
+  "lifecycle": {
+    "warmup_min_ms": 60,
+    "warmup_max_ms": 250,
+    "rotation_min_ms": 900000,
+    "rotation_max_ms": 2100000,
+    "reconnect_base_ms": 2000,
+    "reconnect_max_ms": 30000,
+    "rotate_idle_ms": 2000
+  },
+  "decoy": {
+    "tick_interval_ms": 300,
+    "tick_jitter_ms": 300,
+    "burst_frames": 2,
+    "idle_interval_ms": 5000,
+    "uplink_min_bytes": 64,
+    "uplink_max_bytes": 1024
+  },
+  "rate": {
+    "max_rate_kbps": 20480,
+    "burst_bytes": 65536
+  }
+}

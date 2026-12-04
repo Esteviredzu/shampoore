@@ -22,14 +22,14 @@ func BuildRuntime(
 	if role == "client" {
 		userID := strings.TrimSpace(s.UserID)
 		if userID == "" {
-			userID = TransportUserID(s.Transport)
+			userID = TransportUserIDForKind(s.TransportKind(), s.Transport)
 		}
 		if userID != "" && strings.TrimSpace(s.EncryptionPassword) == "" {
 			return nil, fmt.Errorf("app: client identity %q requires encryption_password (SecurePipe would be skipped)", userID)
 		}
 	}
 	if role == "server" && d.Caps.Multiuser != nil &&
-		TransportMultiuser(s.Transport) && strings.TrimSpace(s.EncryptionPassword) == "" {
+		TransportMultiuserForKind(s.TransportKind(), s.Transport) && strings.TrimSpace(s.EncryptionPassword) == "" {
 		return nil, fmt.Errorf("app: multiuser transport %q requires encryption_password", s.Type)
 	}
 

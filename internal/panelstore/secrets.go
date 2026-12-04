@@ -111,17 +111,25 @@ func prepareRouteTransport(kind string, raw, previous json.RawMessage, policy Tr
 			}
 		}
 	}
-	if decoyRaw, ok := obj["decoy_repo_url"]; ok {
+	if decoyKey := decoyRepoKey(kind); decoyKey != "" {
+		if decoyRaw, ok := obj[decoyKey]; ok {
+			decoy, _ := decoyRaw.(string)
+			if strings.TrimSpace(decoy) != "" {
+				if !policy.AllowsDecoy(kind) {
+					return nil, invalidf("decoy repo URL is not supported for transport %q", kind)
+				}
+				normalized, err := normalizeDecoyRepoURL(kind, decoy, policy)
+				if err != nil {
+					return nil, err
+				}
+				obj[decoyKey] = normalized
+			}
+		}
+	} else if decoyRaw, ok := obj["decoy_repo_url"]; ok {
+
 		decoy, _ := decoyRaw.(string)
-		if strings.TrimSpace(decoy) != "" {
-			if !policy.AllowsDecoy(kind) {
-				return nil, invalidf("decoy repo URL is not supported for transport %q", kind)
-			}
-			normalized, err := normalizeDecoyRepoURL(kind, decoy, policy)
-			if err != nil {
-				return nil, err
-			}
-			obj["decoy_repo_url"] = normalized
+		if strings.TrimSpace(decoy) != "" && !policy.AllowsDecoy(kind) {
+			return nil, invalidf("decoy repo URL is not supported for transport %q", kind)
 		}
 	}
 	if len(obj) == 0 {
@@ -166,4 +174,16 @@ func normalizeDomainField(kind string, obj map[string]any) {
 	if normalized != value {
 		obj[descriptor.DomainField] = normalized
 	}
+}
+
+func decoyRepoKey(kind string) string {
+	descriptor, ok := app.DescriptorFor(kind)
+	if !ok {
+		return ""
+	}
+	field, ok := descriptor.FieldByRole(app.RoleDecoyRepo)
+	if !ok {
+		return ""
+	}
+	return field.Key
 }
