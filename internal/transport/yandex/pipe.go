@@ -11,6 +11,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/Esteviredzu/shampoore/internal/idle"
 	"github.com/Esteviredzu/shampoore/internal/logging"
 	"github.com/Esteviredzu/shampoore/internal/net/stealth"
 	"github.com/Esteviredzu/shampoore/internal/transport"
@@ -20,6 +21,13 @@ const (
 	maxValueSize     = 15000
 	maxOutboundBatch = 8192
 	statsInterval    = 5 * time.Second
+)
+
+const (
+	idleSendFlush     = time.Second
+	deepIdleSendFlush = 2 * time.Second
+	idleDeleteFlush   = 10 * time.Second
+	deepDeleteFlush   = 30 * time.Second
 )
 
 type PipeConfig struct {
@@ -188,6 +196,8 @@ func (p *YandexPipe) SendMessage(ctx context.Context, data []byte, key string) e
 
 	p.ctr.UsefulSent.Add(int64(len(data)))
 	p.ctr.MessagesSent.Add(1)
+
+	idle.Observe(int64(len(data)), 0)
 	return nil
 }
 
@@ -204,6 +214,7 @@ func (p *YandexPipe) ReceiveMessage(ctx context.Context) ([]byte, error) {
 			}
 			return nil, io.EOF
 		}
+		idle.Observe(0, int64(len(data)))
 		return data, nil
 	}
 }
@@ -220,9 +231,27 @@ func (p *YandexPipe) DeleteMessage(ctx context.Context, key string) error {
 	return nil
 }
 
+func (p *YandexPipe) sendFlushEvery() time.Duration {
+	base := time.Duration(p.cfg.SendFlushMs) * time.Millisecond
+	switch idle.CurrentState() {
+	case idle.Idle:
+		if idleSendFlush > base {
+			return idleSendFlush
+		}
+	case idle.DeepIdle:
+		if deepIdleSendFlush > base {
+			return deepIdleSendFlush
+		}
+	}
+	return base
+}
+
 func (p *YandexPipe) outboundFlushLoop() {
 	defer p.outboundTicker.Stop()
-	stealth.RunJitterLoop(p.ctx, stealth.JitterSpec{Base: time.Duration(p.cfg.SendFlushMs) * time.Millisecond, Spread: 0.2, Min: time.Duration(p.cfg.SendFlushMs) * time.Millisecond}, func(ctx context.Context) bool {
+	stealth.RunJitterLoopDynamic(p.ctx, func() stealth.JitterSpec {
+		base := p.sendFlushEvery()
+		return stealth.JitterSpec{Base: base, Spread: 0.2, Min: base}
+	}, func(ctx context.Context) bool {
 		select {
 		case <-p.flushDone:
 			return false
@@ -382,7 +411,20 @@ func (p *YandexPipe) receiveLoop() {
 }
 
 func (p *YandexPipe) deleteFlushLoop() {
-	stealth.RunJitterLoop(p.ctx, stealth.JitterSpec{Base: time.Duration(p.cfg.DeleteFlushMs) * time.Millisecond, Spread: 0.2, Min: time.Duration(p.cfg.DeleteFlushMs) * time.Millisecond}, func(ctx context.Context) bool {
+	stealth.RunJitterLoopDynamic(p.ctx, func() stealth.JitterSpec {
+		base := time.Duration(p.cfg.DeleteFlushMs) * time.Millisecond
+		switch idle.CurrentState() {
+		case idle.Idle:
+			if idleDeleteFlush > base {
+				base = idleDeleteFlush
+			}
+		case idle.DeepIdle:
+			if deepDeleteFlush > base {
+				base = deepDeleteFlush
+			}
+		}
+		return stealth.JitterSpec{Base: base, Spread: 0.2, Min: base}
+	}, func(ctx context.Context) bool {
 		select {
 		case <-p.flushDone:
 			return false

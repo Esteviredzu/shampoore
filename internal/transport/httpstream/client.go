@@ -16,6 +16,7 @@ import (
 
 	mrand "math/rand/v2"
 
+	"github.com/Esteviredzu/shampoore/internal/idle"
 	"github.com/Esteviredzu/shampoore/internal/logging"
 	"github.com/Esteviredzu/shampoore/internal/net/utlsdial"
 	"github.com/Esteviredzu/shampoore/internal/transport"
@@ -40,6 +41,13 @@ const (
 )
 
 var downlinkAckMinInterval = 40 * time.Millisecond
+
+const (
+	idleKeepAliveInterval     = 30 * time.Second
+	deepIdleKeepAliveInterval = 60 * time.Second
+	idleDecoyMin              = 120 * time.Second
+	idleDecoyMax              = 300 * time.Second
+)
 
 type outboundMsg struct {
 	data []byte
@@ -254,6 +262,8 @@ func (c *Client) Send(ctx context.Context, data []byte) error {
 	cp := append([]byte(nil), data...)
 	msg := outboundMsg{data: cp, done: make(chan error, 1)}
 
+	idle.Observe(int64(len(cp)), 0)
+
 	c.pendingSends.Add(1)
 	defer c.pendingSends.Add(-1)
 	if c.profile.ImmediateOnUplink {
@@ -302,6 +312,7 @@ func (c *Client) Receive(ctx context.Context) ([]byte, error) {
 			return nil, item.err
 		}
 		c.bytesDelivered.Add(int64(len(item.data)))
+		idle.Observe(0, int64(len(item.data)))
 		return item.data, nil
 	}
 }
@@ -1038,9 +1049,23 @@ func jitterDuration(d time.Duration) time.Duration {
 	return d + time.Duration(mrand.Int64N(int64(d/4)+1))
 }
 
+func (c *Client) keepAliveEvery(base time.Duration) time.Duration {
+	switch idle.CurrentState() {
+	case idle.Idle:
+		if idleKeepAliveInterval > base {
+			return idleKeepAliveInterval
+		}
+	case idle.DeepIdle:
+		if deepIdleKeepAliveInterval > base {
+			return deepIdleKeepAliveInterval
+		}
+	}
+	return base
+}
+
 func (c *Client) ackLoop(ctx context.Context, _ context.Context) {
 	defer c.wg.Done()
-	timer := time.NewTimer(jitterDuration(c.cfg.AckInterval))
+	timer := time.NewTimer(jitterDuration(c.keepAliveEvery(c.cfg.AckInterval)))
 	defer timer.Stop()
 	resetTimer := func() {
 		if !timer.Stop() {
@@ -1049,12 +1074,17 @@ func (c *Client) ackLoop(ctx context.Context, _ context.Context) {
 			default:
 			}
 		}
-		timer.Reset(jitterDuration(c.cfg.AckInterval))
+		timer.Reset(jitterDuration(c.keepAliveEvery(c.cfg.AckInterval)))
 	}
+	changes := idle.Current().Changes()
 	for {
 		select {
 		case <-ctx.Done():
 			return
+		case <-changes:
+
+			changes = idle.Current().Changes()
+			resetTimer()
 		case <-c.ackUrgent:
 			if !c.waitUrgentAckGuard(ctx) {
 				return
@@ -1193,14 +1223,33 @@ func (c *Client) runDecoy(ctx context.Context, spec DecoySpec) {
 		if ctx.Err() != nil {
 			return
 		}
+		if idle.CurrentState() == idle.DeepIdle {
+
+			select {
+			case <-ctx.Done():
+				return
+			case <-idle.Current().Changes():
+			}
+			first = true
+			continue
+		}
 		if !first {
 			wait := minInterval
-			if maxInterval > minInterval {
-				wait += time.Duration(mrand.Int64N(int64(maxInterval - minInterval)))
+			span := maxInterval - minInterval
+			if idle.CurrentState() == idle.Idle {
+
+				wait = idleDecoyMin
+				span = idleDecoyMax - idleDecoyMin
+			}
+			if span > 0 {
+				wait += time.Duration(mrand.Int64N(int64(span)))
 			}
 			select {
 			case <-ctx.Done():
 				return
+			case <-idle.Current().Changes():
+				first = true
+				continue
 			case <-time.After(wait):
 			}
 		}

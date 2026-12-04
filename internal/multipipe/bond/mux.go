@@ -8,6 +8,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Esteviredzu/shampoore/internal/idle"
 	"github.com/Esteviredzu/shampoore/internal/logging"
 	"github.com/Esteviredzu/shampoore/internal/multiplexing"
 	"github.com/Esteviredzu/shampoore/internal/multiplexing/tunnel"
@@ -493,6 +494,7 @@ wait:
 		FlushJitter:    10 * time.Millisecond,
 		UserID:         userID,
 		ExitNodeID:     exitNodeID,
+		Idle:           idle.Current(),
 	}
 	inner := tunnel.New(ct, logger, cfg)
 	if err := inner.Start(runCtx); err != nil {
@@ -727,6 +729,40 @@ func (m *Mux) AcceptStream(ctx context.Context) (multiplexing.Stream, error) {
 		return nil, fmt.Errorf("bond: mux not started")
 	}
 	return inner.AcceptStream(ctx)
+}
+
+func (m *Mux) Metrics() Metrics {
+	m.mu.Lock()
+	session := m.session
+	m.mu.Unlock()
+	if session == nil {
+		return Metrics{}
+	}
+	conn := session.acquire()
+	if conn == nil {
+		return Metrics{}
+	}
+	return conn.Metrics()
+}
+
+func (m *Mux) ActiveStreams() int {
+	m.mu.Lock()
+	inner := m.inner
+	m.mu.Unlock()
+	if sc, ok := inner.(interface{ ActiveStreams() int }); ok {
+		return sc.ActiveStreams()
+	}
+	return 0
+}
+
+func (m *Mux) QueuedBytes() int64 {
+	m.mu.Lock()
+	inner := m.inner
+	m.mu.Unlock()
+	if qc, ok := inner.(interface{ QueuedBytes() int64 }); ok {
+		return qc.QueuedBytes()
+	}
+	return 0
 }
 
 func (m *Mux) WalkLayers() []transport.Layer {

@@ -115,8 +115,11 @@ func TestCandidatesSkipSubflowInCooldown(t *testing.T) {
 	}
 
 	m.subflows[1].failUntil.Store(time.Now().Add(time.Minute).UnixNano())
-	if got := len(m.candidates(time.Now().UnixNano())); got != 2 {
-		t.Fatalf("candidates = %d, want the full list when everything is cooling down", got)
+	if got := len(m.candidates(time.Now().UnixNano())); got != 0 {
+		t.Fatalf("candidates = %d, want none when every tube is cooling down", got)
+	}
+	if !m.allCoolingDown(time.Now().UnixNano()) {
+		t.Fatal("allCoolingDown = false when every tube is in cooldown")
 	}
 }
 
@@ -163,8 +166,8 @@ func TestLatencyAwareCandidatesNeverEmpty(t *testing.T) {
 		t.Fatal("pickSubflow returned nil before the first RTT measurement")
 	}
 
-	if got := m.latencyAwareCandidates(nil); len(got) != len(m.subflows) {
-		t.Fatalf("latencyAwareCandidates(nil) = %d, want %d", len(got), len(m.subflows))
+	if got := m.latencyAwareCandidates(nil); len(got) != 0 {
+		t.Fatalf("latencyAwareCandidates(nil) = %d, want 0 (empty input stays empty)", len(got))
 	}
 
 	setRTT(m.subflows[0], 20*time.Millisecond)
@@ -225,5 +228,25 @@ func TestCompositeScoreResistsRTTSpikesAndPenalizesLoadAndResets(t *testing.T) {
 	recovered := fast.compositeScore(1)
 	if recovered <= flaky*2.0 {
 		t.Fatalf("error penalty did not decay over time: flaky=%.1f recovered=%.1f", flaky, recovered)
+	}
+}
+
+func TestCandidatesNeverReturnACoolingDownTube(t *testing.T) {
+	m := testFlowMux(t, []transport.Transport{fakeTransport{}}, []string{"only"})
+	m.subflows[0].failUntil.Store(time.Now().Add(time.Minute).UnixNano())
+
+	if got := m.candidates(time.Now().UnixNano()); len(got) != 0 {
+		t.Fatalf("candidates = %d, want none while the only tube is cooling down", len(got))
+	}
+	if !m.allCoolingDown(time.Now().UnixNano()) {
+		t.Fatal("allCoolingDown = false with the only tube in cooldown")
+	}
+	if sf := m.pickSubflow(); sf != nil {
+		t.Fatalf("pickSubflow chose %q while every tube is cooling down", sf.name)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if _, err := m.OpenStream(ctx, map[string]any{}); err == nil {
+		t.Fatal("OpenStream succeeded on a cooling-down tube")
 	}
 }

@@ -58,12 +58,10 @@ type bootstrapResult struct {
 
 func desktopProfile(raw string) utlsdial.Profile {
 	profile := utlsdial.NormalizeProfile(utlsdial.Profile(raw))
-	switch profile {
-	case utlsdial.ProfileEdge, utlsdial.ProfileFirefox, utlsdial.ProfileSafari, utlsdial.ProfileChrome:
+	if _, ok := desktopProfiles[profile]; ok {
 		return profile
-	default:
-		return utlsdial.ProfileChrome
 	}
+	return utlsdial.ProfileChrome
 }
 
 func bootstrap(ctx context.Context, cfg *Config) (*bootstrapResult, error) {
@@ -80,7 +78,7 @@ func bootstrap(ctx context.Context, cfg *Config) (*bootstrapResult, error) {
 	if err != nil {
 		return nil, err
 	}
-	sess := stealth.NewSession(stealth.SessionConfig{Profile: desktopProfile(cfg.UTLSProfile), AcceptLanguage: telemostAcceptLanguage})
+	sess := desktopSession(cfg.UTLSProfile)
 	fp := sess.Fingerprint()
 	ua := sess.Meta().UserAgent
 	httpClient := sess.HTTPClient(stealth.HTTPClientOptions{Timeout: httpTimeout, Jar: jar})
@@ -130,7 +128,7 @@ func fakeBootstrap(url string) *bootstrapResult {
 		instID: newUUID(),
 		fp:     utlsdial.Resolve(utlsdial.ProfileChrome),
 		ua:     utlsdial.Resolve(utlsdial.ProfileChrome).UA,
-		sess:   stealth.NewSession(stealth.SessionConfig{Profile: utlsdial.ProfileChrome, AcceptLanguage: telemostAcceptLanguage}),
+		sess:   desktopSession("chrome"),
 	}
 }
 

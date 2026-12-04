@@ -18,6 +18,7 @@ import (
 	"github.com/gorilla/websocket"
 	"golang.org/x/time/rate"
 
+	"github.com/Esteviredzu/shampoore/internal/idle"
 	"github.com/Esteviredzu/shampoore/internal/logging"
 	"github.com/Esteviredzu/shampoore/internal/net/stealth"
 	"github.com/Esteviredzu/shampoore/internal/net/utlsdial"
@@ -74,6 +75,15 @@ var (
 	defaultWarmupMaxDelay = durationMs(shapeDefaults.Lifecycle.WarmupMaxMs)
 	defaultRotationMin    = durationMs(shapeDefaults.Lifecycle.RotationMinMs)
 	defaultRotationMax    = durationMs(shapeDefaults.Lifecycle.RotationMaxMs)
+)
+
+const (
+	idlePingInterval  = 30 * time.Second
+	deepPingInterval  = 60 * time.Second
+	idleFlushInterval = 100 * time.Millisecond
+	deepFlushInterval = 250 * time.Millisecond
+
+	idleReadIdleFactor = 3
 )
 
 func durationMs(ms int) time.Duration {
@@ -456,6 +466,11 @@ func (t *wsTransport) connectAndServe(parent context.Context, reconnect bool) (b
 			return true, time.Since(started), err
 		case <-rotate.C:
 			forced := hardLimit > 0 && time.Since(sessionStart) >= hardLimit
+			if !forced && idle.CurrentState() == idle.DeepIdle {
+
+				rotate.Reset(t.nextRotationDelay())
+				continue
+			}
 			if !forced && (!t.idle() || cur.queueLen() > 0) {
 				rotate.Reset(t.nextRotationDelay())
 				continue
@@ -573,17 +588,33 @@ func (t *wsTransport) batchLimit() int {
 }
 
 func (t *wsTransport) pingWait() time.Duration {
-	if t.readIdleTimeout > 0 {
-		return t.readIdleTimeout
+	limit := t.readIdleTimeout
+	if limit <= 0 {
+		limit = readIdleLimit
 	}
-	return readIdleLimit
+
+	if floor := t.pingEvery() * idleReadIdleFactor; floor > limit {
+		limit = floor
+	}
+	return limit
 }
 
 func (t *wsTransport) pingEvery() time.Duration {
-	if t.pingInterval > 0 {
-		return t.pingInterval
+	base := t.pingInterval
+	if base <= 0 {
+		base = pingInterval
 	}
-	return pingInterval
+	switch idle.CurrentState() {
+	case idle.Idle:
+		if idlePingInterval > base {
+			return idlePingInterval
+		}
+	case idle.DeepIdle:
+		if deepPingInterval > base {
+			return deepPingInterval
+		}
+	}
+	return base
 }
 
 func (t *wsTransport) pingTimeout() time.Duration {
@@ -670,16 +701,9 @@ func (t *wsTransport) runSession(sess *wsSession) {
 }
 
 func (t *wsTransport) watchSession(sess *wsSession) {
-	interval := t.pingEvery()
-	if interval <= 0 {
-		interval = pingInterval
-	}
-	limit := t.pingWait()
-	if limit <= 0 {
-		limit = readIdleLimit
-	}
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
+	timer := time.NewTimer(t.pingEvery())
+	defer timer.Stop()
+	changes := idle.Current().Changes()
 
 	for {
 		select {
@@ -687,7 +711,20 @@ func (t *wsTransport) watchSession(sess *wsSession) {
 			return
 		case <-sess.done:
 			return
-		case <-ticker.C:
+		case <-changes:
+
+			changes = idle.Current().Changes()
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			timer.Reset(t.pingEvery())
+			continue
+		case <-timer.C:
+			timer.Reset(t.pingEvery())
+			limit := t.pingWait()
 			last := sess.lastRecv.Load()
 			if last == 0 {
 				continue
@@ -945,6 +982,10 @@ func (t *wsTransport) Stop(ctx context.Context) error {
 
 func (t *wsTransport) Send(ctx context.Context, data []byte) error {
 	t.noteActivity()
+	if len(data) > 0 {
+
+		idle.Observe(int64(len(data)), 0)
+	}
 	if !t.batchEnabled {
 		if t.paddingEnabled {
 			frame := encodeFrame([][]byte{data}, false, true, t.shape.Padding)
@@ -1043,7 +1084,31 @@ func (t *wsTransport) sendLoop(ctx context.Context, sess *wsSession) {
 	}
 
 	timer := time.NewTimer(t.nextFlushDelay())
+	if !timer.Stop() {
+		<-timer.C
+	}
 	defer timer.Stop()
+	timerC := timer.C
+	armed := false
+	arm := func() {
+		if armed {
+			return
+		}
+		timer.Reset(t.nextFlushDelay())
+		armed = true
+	}
+	disarm := func() {
+		if !armed {
+			return
+		}
+		if !timer.Stop() {
+			select {
+			case <-timer.C:
+			default:
+			}
+		}
+		armed = false
+	}
 
 	for {
 		select {
@@ -1072,20 +1137,17 @@ func (t *wsTransport) sendLoop(ctx context.Context, sess *wsSession) {
 					sess.fail(fmt.Errorf("%w: raw_ws: flush: %v", transport.ErrTransportReset, err))
 					return
 				}
-				if !timer.Stop() {
-					select {
-					case <-timer.C:
-					default:
-					}
-				}
-				timer.Reset(t.nextFlushDelay())
+				disarm()
+				continue
 			}
-		case <-timer.C:
+
+			arm()
+		case <-timerC:
+			armed = false
 			if err := flush(); err != nil {
 				sess.fail(fmt.Errorf("%w: raw_ws: flush: %v", transport.ErrTransportReset, err))
 				return
 			}
-			timer.Reset(t.nextFlushDelay())
 		}
 	}
 }
@@ -1095,11 +1157,22 @@ func (t *wsTransport) nextFlushDelay() time.Duration {
 	if window <= 0 {
 		window = batchBaseDelay
 	}
-	jitter := durationMs(t.shape.Batch.JitterMs)
-	if jitter <= 0 {
-		return window
+	switch idle.CurrentState() {
+	case idle.Idle:
+		if idleFlushInterval > window {
+			window = idleFlushInterval
+		}
+	case idle.DeepIdle:
+		if deepFlushInterval > window {
+			window = deepFlushInterval
+		}
+	default:
+		jitter := durationMs(t.shape.Batch.JitterMs)
+		if jitter > 0 {
+			window += time.Duration(rand.IntN(int(jitter)))
+		}
 	}
-	return window + time.Duration(rand.IntN(int(jitter)))
+	return window
 }
 
 func (t *wsTransport) sendRaw(ctx context.Context, data []byte) error {
@@ -1183,6 +1256,9 @@ func (t *wsTransport) Receive(ctx context.Context) ([]byte, error) {
 			return nil, item.err
 		}
 		t.noteActivity()
+		if len(item.data) > 0 {
+			idle.Observe(0, int64(len(item.data)))
+		}
 		return item.data, nil
 	}
 }

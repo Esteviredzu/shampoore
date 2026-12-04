@@ -13,12 +13,16 @@ import (
 	"time"
 
 	"github.com/Esteviredzu/shampoore/internal/core/channel"
+	"github.com/Esteviredzu/shampoore/internal/idle"
 	"github.com/Esteviredzu/shampoore/internal/transport"
 )
 
 const (
 	sendQueueCap   = 1024
 	enqueueTimeout = 500 * time.Millisecond
+
+	idleFrameEvery     = 200 * time.Millisecond
+	deepIdleFrameEvery = time.Second
 )
 
 type Config struct {
@@ -57,6 +61,7 @@ type Pipe struct {
 	frameDur time.Duration
 
 	sendCh chan []byte
+	kickCh chan struct{}
 	carry  []byte
 	recvCh chan []byte
 
@@ -145,6 +150,7 @@ func NewPipe(ch channel.MediaChannel, cfg Config, palette *Palette) (*Pipe, erro
 		hdrCells:     palette.HdrCells(),
 		frameDur:     time.Second / time.Duration(cfg.FPS),
 		sendCh:       make(chan []byte, sendQueueCap),
+		kickCh:       make(chan struct{}, 1),
 		recvCh:       make(chan []byte, recvQueueSize(recvBufferSize)),
 	}, nil
 }
@@ -241,6 +247,11 @@ func (p *Pipe) SendMessage(ctx context.Context, data []byte, key string) error {
 	defer t.Stop()
 	select {
 	case p.sendCh <- cp:
+		idle.Observe(int64(len(cp)), 0)
+		select {
+		case p.kickCh <- struct{}{}:
+		default:
+		}
 		return nil
 	case <-t.C:
 		n := p.stFull.Add(1)
@@ -259,16 +270,48 @@ func (p *Pipe) SendMessage(ctx context.Context, data []byte, key string) error {
 
 func (p *Pipe) sendLoop() {
 	defer p.wg.Done()
-	ticker := time.NewTicker(p.frameDur)
-	defer ticker.Stop()
 
 	var repeat [][]byte
 	repeatLeft := 0
+	var lastIdle time.Time
+	var pending bool
+	timer := time.NewTimer(p.frameDur)
+	defer timer.Stop()
+	idleChanges := idle.Current().Changes()
+	nextDelay := func() time.Duration {
+		if pending || repeatLeft > 0 {
+			return p.frameDur
+		}
+		if every := idleFrameDelay(); every > p.frameDur {
+			return every
+		}
+		return p.frameDur
+	}
 	for {
 		select {
 		case <-p.ctx.Done():
 			return
-		case <-ticker.C:
+		case <-idleChanges:
+			idleChanges = idle.Current().Changes()
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			timer.Reset(nextDelay())
+			continue
+		case <-p.kickCh:
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			timer.Reset(p.frameDur)
+			continue
+		case <-timer.C:
+			timer.Reset(nextDelay())
 		}
 
 		var batch [][]byte
@@ -283,9 +326,12 @@ func (p *Pipe) sendLoop() {
 			}
 		}
 
+		pending = len(batch) > 0
 		var err error
 		if len(batch) == 0 {
-			err = p.sendIdle()
+			if p.shouldSendIdle(&lastIdle) {
+				err = p.sendIdle()
+			}
 		} else {
 			err = p.sendBatch(batch)
 		}
@@ -299,6 +345,29 @@ func (p *Pipe) sendLoop() {
 			}
 		}
 	}
+}
+
+func idleFrameDelay() time.Duration {
+	switch idle.CurrentState() {
+	case idle.Idle:
+		return idleFrameEvery
+	case idle.DeepIdle:
+		return deepIdleFrameEvery
+	}
+	return 0
+}
+
+func (p *Pipe) shouldSendIdle(lastIdle *time.Time) bool {
+	every := idleFrameDelay()
+	if every <= 0 || every <= p.frameDur {
+		return true
+	}
+	now := time.Now()
+	if !lastIdle.IsZero() && now.Sub(*lastIdle) < every {
+		return false
+	}
+	*lastIdle = now
+	return true
 }
 
 func (p *Pipe) takeBatch() [][]byte {
@@ -377,6 +446,7 @@ func (p *Pipe) ReceiveMessage(ctx context.Context) ([]byte, error) {
 		if !ok {
 			return nil, io.EOF
 		}
+		idle.Observe(0, int64(len(data)))
 		return data, nil
 	}
 }

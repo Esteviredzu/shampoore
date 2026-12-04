@@ -3,6 +3,7 @@ package bond
 import (
 	"context"
 	"math"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -28,6 +29,12 @@ const (
 	reorderGuardRatio = 0.55
 
 	slowArrivalSkew = 150 * time.Millisecond
+
+	stragglerRTTFactor = 3.0
+
+	stragglerLossLimit = 0.10
+
+	stragglerRTTFloor = 40 * time.Millisecond
 )
 
 type bwSample struct {
@@ -57,6 +64,35 @@ type tubeMetrics struct {
 
 	deliveredBytes int64
 	deliveredTime  time.Time
+
+	lossEWMA float64
+	lossOn   bool
+}
+
+func (m *tubeMetrics) recordLoss() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if !m.lossOn {
+		m.lossEWMA = 1.0
+		m.lossOn = true
+		return
+	}
+	m.lossEWMA += (1.0 - m.lossEWMA) / 8
+}
+
+func (m *tubeMetrics) recordSuccess() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if !m.lossOn {
+		return
+	}
+	m.lossEWMA -= m.lossEWMA / 8
+}
+
+func (m *tubeMetrics) lossRate() float64 {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.lossEWMA
 }
 
 func (m *tubeMetrics) recordRTT(now time.Time, rtt time.Duration) {
@@ -69,6 +105,16 @@ func (m *tubeMetrics) recordRTT(now time.Time, rtt time.Duration) {
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.recordRTTLocked(now, rtt)
+}
+
+func (m *tubeMetrics) recordRTTLocked(now time.Time, rtt time.Duration) {
+	if rtt < minSampleRTT {
+		rtt = minSampleRTT
+	}
+	if rtt > maxSampleRTT {
+		rtt = maxSampleRTT
+	}
 
 	if m.rttSamples == 0 {
 		m.srtt = rtt
@@ -151,6 +197,11 @@ func (m *tubeMetrics) recordDelivery(now time.Time, size int, sentAt time.Time, 
 	if dt < minSampleRTT {
 		dt = minSampleRTT
 	}
+
+	if dt <= maxSampleRTT {
+		m.recordRTTLocked(now, dt)
+	}
+
 	deltaBytes := m.deliveredBytes - delivered0
 	if deltaBytes < int64(size) {
 		deltaBytes = int64(size)
@@ -255,6 +306,11 @@ type subflow struct {
 
 	lastProbe    atomic.Int64
 	lastDataFail atomic.Int64
+
+	probeSentAt atomic.Int64
+	lastPong    atomic.Int64
+
+	quarantineUntil atomic.Int64
 
 	metrics tubeMetrics
 }
@@ -469,6 +525,7 @@ func newScheduler(names []string, tubes []tubeLike) *scheduler {
 
 func (s *scheduler) MarkDead(sf *subflow, _ error) {
 
+	sf.metrics.recordLoss()
 	n := sf.errorCount.Add(1)
 	shift := n - 1
 	if shift < 0 {
@@ -497,6 +554,46 @@ func (s *scheduler) MarkAlive(sf *subflow) {
 	sf.confirmed.Store(true)
 	sf.reviveBackoff.Store(0)
 	sf.reviveAt.Store(0)
+	sf.quarantineUntil.Store(0)
+}
+
+func (s *scheduler) NotePong(sf *subflow, at time.Time) {
+	if sf == nil {
+		return
+	}
+	if at.IsZero() {
+		at = time.Now()
+	}
+	sf.lastPong.Store(at.UnixNano())
+}
+
+func (s *scheduler) NoteProbeSent(sf *subflow, at time.Time) {
+	if sf == nil {
+		return
+	}
+	if at.IsZero() {
+		at = time.Now()
+	}
+	sf.probeSentAt.Store(at.UnixNano())
+}
+
+func (s *scheduler) LivenessExpired(sf *subflow, timeout time.Duration) bool {
+	if sf == nil || timeout <= 0 {
+		return false
+	}
+	now := time.Now()
+	sent := sf.probeSentAt.Load()
+	pong := sf.lastPong.Load()
+	if sent == 0 {
+		if pong == 0 {
+			return false
+		}
+		return now.Sub(time.Unix(0, pong)) > timeout
+	}
+	if now.Sub(time.Unix(0, sent)) <= timeout {
+		return false
+	}
+	return pong < sent
 }
 
 func (s *scheduler) markProbeAlive(sf *subflow, hold time.Duration) {
@@ -537,6 +634,9 @@ func (s *scheduler) resetHealth() {
 		sf.reviveBackoff.Store(0)
 		sf.lastProbe.Store(0)
 		sf.lastDataFail.Store(0)
+		sf.probeSentAt.Store(0)
+		sf.lastPong.Store(0)
+		sf.quarantineUntil.Store(0)
 		sf.metrics.resetBandwidth()
 	}
 }
@@ -623,6 +723,26 @@ func (s *scheduler) RecordDelivery(sf *subflow, size int, sentAt time.Time, deli
 		return
 	}
 	sf.metrics.recordDelivery(time.Now(), size, sentAt, delivered0, deliveredTime0, retransmitted)
+	if !retransmitted {
+		sf.metrics.recordSuccess()
+	}
+}
+
+func (s *scheduler) RecordLoss(sf *subflow) {
+	if sf == nil {
+		return
+	}
+	sf.metrics.recordLoss()
+}
+
+func (s *scheduler) Quarantine(sf *subflow, d time.Duration) {
+	if sf == nil || d <= 0 {
+		return
+	}
+	until := time.Now().Add(d).UnixNano()
+	if cur := sf.quarantineUntil.Load(); cur < until {
+		sf.quarantineUntil.Store(until)
+	}
 }
 
 func (s *scheduler) rtoFor(sf *subflow) time.Duration {
@@ -660,42 +780,75 @@ func (s *scheduler) expectedNackDelay(sf *subflow) (time.Duration, bool) {
 			fastSRTT = cSRTT
 		}
 	}
-	return srtt/2 + fastSRTT/2 + 2*rttvar + 120*time.Millisecond, true
+	delay := srtt/2 + fastSRTT/2 + 2*rttvar
+
+	if sf.metrics.lossRate() <= stragglerLossLimit {
+		delay += 120 * time.Millisecond
+	}
+	return delay, true
+}
+
+func (s *scheduler) activeRTTSamples(now time.Time, nowNs int64) []time.Duration {
+	out := make([]time.Duration, 0, 4)
+	for _, sf := range s.list() {
+		if sf.deadUntil.Load() > nowNs {
+			continue
+		}
+		srtt, rttvar, _, samples := sf.metrics.rttStats(now)
+		if samples == 0 {
+			continue
+		}
+		if sf.inflightBytes.Load() <= 0 && sf.queuedBytes.Load() <= 0 {
+			continue
+		}
+		out = append(out, srtt+2*rttvar)
+	}
+	return out
+}
+
+func medianDuration(values []time.Duration) (time.Duration, bool) {
+	if len(values) == 0 {
+		return 0, false
+	}
+	slices.Sort(values)
+	return values[len(values)/2], true
 }
 
 func (s *scheduler) totalBandwidthAndActiveMaxRTT() (totalBW float64, activeMaxRTT time.Duration, measured bool) {
 	now := time.Now()
 	nowNs := now.UnixNano()
-	var maxAllRTT time.Duration
+	active := s.activeRTTSamples(now, nowNs)
 	for _, sf := range s.list() {
 		if sf.deadUntil.Load() > nowNs {
 			continue
 		}
 		bw, bwSamples := sf.metrics.bandwidth(now)
-		srtt, rttvar, _, rttSamples := sf.metrics.rttStats(now)
-		if bwSamples > 0 {
-			measured = true
+		if bwSamples <= 0 {
+			continue
 		}
+		measured = true
 		totalBW += bw
-		effRTT := srtt + 2*rttvar
-		if rttSamples > 0 {
-			if effRTT > maxAllRTT {
-				maxAllRTT = effRTT
-			}
-			if sf.inflightBytes.Load() > 0 || sf.queuedBytes.Load() > 0 {
-				if effRTT > activeMaxRTT {
-					activeMaxRTT = effRTT
-				}
-			}
-		}
 	}
-	if activeMaxRTT == 0 {
-		activeMaxRTT = maxAllRTT
+	if rtt, ok := medianDuration(active); ok {
+		activeMaxRTT = rtt
 	}
 	if activeMaxRTT == 0 {
 		activeMaxRTT = defaultSRTT
 	}
 	return totalBW, activeMaxRTT, measured
+}
+
+func maxDuration(values []time.Duration) (time.Duration, bool) {
+	if len(values) == 0 {
+		return 0, false
+	}
+	best := values[0]
+	for _, v := range values[1:] {
+		if v > best {
+			best = v
+		}
+	}
+	return best, true
 }
 
 func (s *scheduler) pickDelayAware(chunkSize, maxReorder int, preferConfirmed bool) *subflow {
@@ -746,6 +899,7 @@ func (s *scheduler) pickDelayAwarePass(subs []*subflow, now time.Time, nowNs int
 		bw       float64
 		srtt     time.Duration
 		capped   bool
+		demoted  bool
 		measured bool
 	}
 
@@ -817,6 +971,15 @@ func (s *scheduler) pickDelayAwarePass(subs []*subflow, now time.Time, nowNs int
 			capped = false
 		}
 
+		demoted := false
+		if isStragglerRTT(srtt, fastSRTT) {
+			demoted = true
+		} else if sf.metrics.lossRate() > stragglerLossLimit {
+			demoted = true
+		} else if until := sf.quarantineUntil.Load(); until > nowNs {
+			demoted = true
+		}
+
 		wireBDP := bw * minRTT.Seconds()
 		inflightExcess := float64(inflight) - wireBDP
 		if inflightExcess < 0 {
@@ -834,6 +997,7 @@ func (s *scheduler) pickDelayAwarePass(subs []*subflow, now time.Time, nowNs int
 			bw:       bw,
 			srtt:     srtt,
 			capped:   capped,
+			demoted:  demoted,
 			measured: rttSamples > 0,
 		})
 	}
@@ -842,9 +1006,26 @@ func (s *scheduler) pickDelayAwarePass(subs []*subflow, now time.Time, nowNs int
 		return nil
 	}
 
+	anyOpen := false
+	for _, c := range cands {
+		if !c.capped && !c.demoted {
+			anyOpen = true
+			break
+		}
+	}
+	if !anyOpen {
+		best := cands[0]
+		for _, c := range cands[1:] {
+			if c.arrival < best.arrival {
+				best = c
+			}
+		}
+		return best.sf
+	}
+
 	fastestOpen := false
 	for _, c := range cands {
-		if !c.capped && c.arrival <= minArrival+1e-6 {
+		if !c.capped && !c.demoted && c.arrival <= minArrival+1e-6 {
 			fastestOpen = true
 			break
 		}
@@ -856,7 +1037,7 @@ func (s *scheduler) pickDelayAwarePass(subs []*subflow, now time.Time, nowNs int
 	for offset := 0; offset < len(cands); offset++ {
 		idx := (start + offset) % len(cands)
 		c := cands[idx]
-		if c.capped {
+		if c.capped || c.demoted {
 			continue
 		}
 		deltaT := c.arrival - minArrival
@@ -888,7 +1069,7 @@ func (s *scheduler) pickDelayAwarePass(subs []*subflow, now time.Time, nowNs int
 	var openBest *candInfo
 	for i := range cands {
 		c := &cands[i]
-		if c.capped {
+		if c.capped || c.demoted {
 			continue
 		}
 		if openBest == nil || c.arrival < openBest.arrival {
@@ -934,21 +1115,26 @@ func (s *scheduler) pickFastest(exclude *subflow) *subflow {
 	return nil
 }
 
-func (s *scheduler) pickFastestFitting(chunkSize int) *subflow {
+func (s *scheduler) pickFastestFittingLive(chunkSize int) *subflow {
 	subs := s.list()
 	if len(subs) == 0 {
 		return nil
 	}
 	now := time.Now()
 	nowNs := now.UnixNano()
-	for pass := 0; pass < 2; pass++ {
+	for pass := 0; pass < 3; pass++ {
 		var best *subflow
+		var bestBw float64
 		var bestRTT time.Duration
 		for _, sf := range subs {
 			if sf.deadUntil.Load() > nowNs {
 				continue
 			}
-			if pass == 0 && !sf.confirmed.Load() {
+
+			if pass < 2 && !sf.confirmed.Load() {
+				continue
+			}
+			if pass < 2 && s.demoted(sf, subs, now, nowNs) {
 				continue
 			}
 			if len(sf.queue) >= cap(sf.queue) {
@@ -957,9 +1143,15 @@ func (s *scheduler) pickFastestFitting(chunkSize int) *subflow {
 			if !sf.fits(chunkSize) {
 				continue
 			}
-			srtt, _, _, _ := sf.metrics.rttStats(now)
-			if best == nil || srtt < bestRTT {
+			srtt, _, _, samples := sf.metrics.rttStats(now)
+			bw, bwSamples := sf.metrics.bandwidth(now)
+			if pass == 0 && samples == 0 && bwSamples == 0 {
+				continue
+			}
+
+			if best == nil || bw > bestBw || (bw == bestBw && srtt < bestRTT) {
 				best = sf
+				bestBw = bw
 				bestRTT = srtt
 			}
 		}
@@ -968,6 +1160,47 @@ func (s *scheduler) pickFastestFitting(chunkSize int) *subflow {
 		}
 	}
 	return nil
+}
+
+func (s *scheduler) demoted(sf *subflow, subs []*subflow, now time.Time, nowNs int64) bool {
+	if sf == nil {
+		return false
+	}
+	if until := sf.quarantineUntil.Load(); until > nowNs {
+		return true
+	}
+	if sf.metrics.lossRate() > stragglerLossLimit {
+		return true
+	}
+	srtt, _, _, samples := sf.metrics.rttStats(now)
+	if samples == 0 {
+		return false
+	}
+	var fastSRTT time.Duration
+	for _, cand := range subs {
+		if cand.deadUntil.Load() > nowNs {
+			continue
+		}
+		cSRTT, _, _, cSamples := cand.metrics.rttStats(now)
+		if cSamples > 0 && (fastSRTT == 0 || cSRTT < fastSRTT) {
+			fastSRTT = cSRTT
+		}
+	}
+	return isStragglerRTT(srtt, fastSRTT)
+}
+
+func isStragglerRTT(srtt, fastSRTT time.Duration) bool {
+	if fastSRTT <= 0 || srtt <= 0 {
+		return false
+	}
+	if srtt < stragglerRTTFloor {
+		return false
+	}
+	relative := time.Duration(float64(fastSRTT) * stragglerRTTFactor)
+	if relative < stragglerRTTFloor {
+		relative = stragglerRTTFloor
+	}
+	return srtt > relative
 }
 
 func (s *scheduler) pickControl() *subflow {
@@ -1035,12 +1268,28 @@ type SubflowSnapshot struct {
 	RTTVAR        time.Duration
 	BandwidthBps  int64
 	InflightBytes int64
+
+	LossRate float64
+
+	StragglerPenalty float64
 }
 
 func (s *scheduler) Snapshot() []SubflowSnapshot {
 	now := time.Now()
 	nowNs := now.UnixNano()
 	subs := s.list()
+
+	var fastSRTT time.Duration
+	for _, sf := range subs {
+		if sf.deadUntil.Load() > nowNs {
+			continue
+		}
+		cSRTT, _, _, cSamples := sf.metrics.rttStats(now)
+		if cSamples > 0 && (fastSRTT == 0 || cSRTT < fastSRTT) {
+			fastSRTT = cSRTT
+		}
+	}
+
 	out := make([]SubflowSnapshot, 0, len(subs))
 	for _, sf := range subs {
 		srtt, rttvar, _, samples := sf.metrics.rttStats(now)
@@ -1053,19 +1302,25 @@ func (s *scheduler) Snapshot() []SubflowSnapshot {
 		if bwSamples > 0 {
 			bwInt = int64(bw)
 		}
+		penalty := 0.0
+		if fastSRTT > 0 && srtt > fastSRTT {
+			penalty = float64(srtt)/float64(fastSRTT) - 1.0
+		}
 		out = append(out, SubflowSnapshot{
-			Name:          sf.name,
-			QueueLen:      len(sf.queue),
-			QueueCap:      cap(sf.queue),
-			QueuedBytes:   sf.queuedBytes.Load(),
-			SentBytes:     sf.sentBytes.Load(),
-			Dead:          sf.deadUntil.Load() > nowNs,
-			Pending:       int(sf.inflight.Load()),
-			Confirmed:     sf.confirmed.Load(),
-			SRTT:          srtt,
-			RTTVAR:        rttvar,
-			BandwidthBps:  bwInt,
-			InflightBytes: sf.inflightBytes.Load(),
+			Name:             sf.name,
+			QueueLen:         len(sf.queue),
+			QueueCap:         cap(sf.queue),
+			QueuedBytes:      sf.queuedBytes.Load(),
+			SentBytes:        sf.sentBytes.Load(),
+			Dead:             sf.deadUntil.Load() > nowNs,
+			Pending:          int(sf.inflight.Load()),
+			Confirmed:        sf.confirmed.Load(),
+			SRTT:             srtt,
+			RTTVAR:           rttvar,
+			BandwidthBps:     bwInt,
+			InflightBytes:    sf.inflightBytes.Load(),
+			LossRate:         sf.metrics.lossRate(),
+			StragglerPenalty: penalty,
 		})
 	}
 	return out

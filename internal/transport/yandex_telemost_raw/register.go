@@ -63,7 +63,7 @@ func init() {
 				Advanced:    true,
 				Options:     utlsdial.SupportedProfiles(),
 				Placeholder: "chrome",
-				Hint:        "chrome (default), random, firefox, safari, ios, edge",
+				Hint:        "chrome (default), firefox, safari, edge",
 			},
 			{
 				Key:      "multiuser",

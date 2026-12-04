@@ -15,6 +15,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/Esteviredzu/shampoore/internal/auth"
+	"github.com/Esteviredzu/shampoore/internal/idle"
 	"github.com/Esteviredzu/shampoore/internal/logging"
 	"github.com/Esteviredzu/shampoore/internal/multiplexing"
 	"github.com/Esteviredzu/shampoore/internal/net/stealth"
@@ -54,6 +55,8 @@ type Config struct {
 
 	PingInterval time.Duration
 	PingTimeout  time.Duration
+
+	Idle *idle.Controller
 }
 
 const (
@@ -62,6 +65,15 @@ const (
 
 	defaultPingTimeout = 45 * time.Second
 	maxOpenRetries     = 2
+
+	idlePingInterval   = 30 * time.Second
+	deepPingInterval   = 60 * time.Second
+	idlePingTimeout    = 75 * time.Second
+	deepPingTimeout    = 150 * time.Second
+	idleFlushInterval  = 250 * time.Millisecond
+	deepFlushInterval  = time.Second
+	idleOpenAckTimeout = 3 * time.Second
+	deepOpenAckTimeout = 5 * time.Second
 
 	defaultOpenAckTimeout = 3 * time.Second
 
@@ -79,6 +91,17 @@ func (m *TunnelMultiplexer) openAckWindow() time.Duration {
 	}
 	if adaptive := openAckFlushWindows * m.cfg.FlushInterval; adaptive > window {
 		window = adaptive
+	}
+
+	switch m.idleMode() {
+	case idle.Idle:
+		if idleOpenAckTimeout > window {
+			window = idleOpenAckTimeout
+		}
+	case idle.DeepIdle:
+		if deepOpenAckTimeout > window {
+			window = deepOpenAckTimeout
+		}
 	}
 	return window
 }
@@ -119,6 +142,10 @@ type TunnelMultiplexer struct {
 	srttNs         atomic.Int64
 	rttvarNs       atomic.Int64
 	resetCount     atomic.Uint64
+
+	idle *idle.Controller
+
+	idleState atomic.Int32
 
 	remoteEpoch    uint32
 	remoteEpochSet bool
@@ -185,7 +212,9 @@ func New(
 		outbound:      make(chan outboundCmd, outboundQueueCap),
 		writerDone:    make(chan struct{}),
 		done:          make(chan struct{}),
+		idle:          cfg.Idle,
 	}
+	m.idleState.Store(int32(idle.CurrentState()))
 	m.epoch.Store(newSessionEpoch())
 	m.helloReady = make(chan struct{})
 	return m
@@ -525,27 +554,80 @@ func (m *TunnelMultiplexer) sendOpenAck(ctx context.Context, id StreamID) {
 	}
 }
 
+func (m *TunnelMultiplexer) pingInterval() time.Duration {
+	base := m.cfg.PingInterval
+	if base <= 0 {
+		base = defaultPingInterval
+	}
+	switch m.idleMode() {
+	case idle.Idle:
+		if idlePingInterval > base {
+			return idlePingInterval
+		}
+	case idle.DeepIdle:
+		if deepPingInterval > base {
+			return deepPingInterval
+		}
+	}
+	return base
+}
+
+func (m *TunnelMultiplexer) pingTimeout() time.Duration {
+	base := m.cfg.PingTimeout
+	if base <= 0 {
+		base = defaultPingTimeout
+	}
+	switch m.idleMode() {
+	case idle.Idle:
+		if idlePingTimeout > base {
+			return idlePingTimeout
+		}
+	case idle.DeepIdle:
+		if deepPingTimeout > base {
+			return deepPingTimeout
+		}
+	}
+	return base
+}
+
+func (m *TunnelMultiplexer) idleController() *idle.Controller {
+	if m.idle != nil {
+		return m.idle
+	}
+	return idle.Current()
+}
+
+func (m *TunnelMultiplexer) idleMode() idle.State {
+	return m.idleController().State()
+}
+
+func (m *TunnelMultiplexer) idleWake() <-chan struct{} {
+	c := m.idleController()
+	m.idleState.Store(int32(c.State()))
+	return c.Changes()
+}
+
+func (m *TunnelMultiplexer) wakeIfIdleChanged() bool {
+	now := int32(m.idleController().State())
+	return m.idleState.Swap(now) != now
+}
+
 func (m *TunnelMultiplexer) heartbeatLoop(ctx context.Context) {
 	defer m.wg.Done()
-
-	interval := m.cfg.PingInterval
-	if interval <= 0 {
-		interval = defaultPingInterval
-	}
-	timeout := m.cfg.PingTimeout
-	if timeout <= 0 {
-		timeout = defaultPingTimeout
-	}
 
 	helloTicker := time.NewTicker(helloRetryInterval)
 	defer helloTicker.Stop()
 	pingCtx, cancelPing := context.WithCancel(ctx)
 	defer cancelPing()
-	go stealth.RunJitterLoop(pingCtx, stealth.JitterSpec{Base: interval, Spread: 0.2, Min: interval}, func(pingCtx context.Context) bool {
+	go stealth.RunJitterLoopWakeDynamicFn(pingCtx, func() stealth.JitterSpec {
+		interval := m.pingInterval()
+		return stealth.JitterSpec{Base: interval, Spread: 0.2, Min: interval}
+	}, m.idleWake, func(pingCtx context.Context) bool {
 		m.sendPing(pingCtx)
 		if !m.peerModern.Load() {
 			return true
 		}
+		timeout := m.pingTimeout()
 		last := m.lastRecv.Load()
 		if last > 0 && time.Since(time.Unix(0, last)) > timeout {
 			m.failSession(fmt.Errorf("tunnel: peer silent for %s", timeout))
@@ -708,6 +790,24 @@ func (m *TunnelMultiplexer) Stop(ctx context.Context) error {
 	m.closeDone()
 
 	return m.transport.Stop(ctx)
+}
+
+func (m *TunnelMultiplexer) ActiveStreams() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return len(m.streams)
+}
+
+const queuedBytesFloor = 4096
+
+func (m *TunnelMultiplexer) QueuedBytes() int64 {
+	if m == nil {
+		return 0
+	}
+	if n := m.queuedBytes.Load(); n >= queuedBytesFloor {
+		return n
+	}
+	return 0
 }
 
 func (m *TunnelMultiplexer) WalkLayers() []transport.Layer {
@@ -915,6 +1015,8 @@ func (m *TunnelMultiplexer) writeDataCtx(ctx context.Context, id StreamID, data 
 		return fmt.Errorf("tunnel: stream not found: %s", uuid.UUID(id))
 	}
 	m.ctr.UsefulSent.Add(int64(len(data)))
+
+	idle.Observe(int64(len(data)), 0)
 	if err := m.enqueueFrame(ctx, &TunnelFrame{
 		StreamID: id,
 		Type:     FrameData,
@@ -1128,6 +1230,16 @@ func (m *TunnelMultiplexer) flushDelay() time.Duration {
 	if d <= 0 {
 		d = 20 * time.Millisecond
 	}
+	switch m.idleMode() {
+	case idle.Idle:
+		if idleFlushInterval > d {
+			d = idleFlushInterval
+		}
+	case idle.DeepIdle:
+		if deepFlushInterval > d {
+			d = deepFlushInterval
+		}
+	}
 	if m.cfg.FlushJitter > 0 {
 		d += time.Duration(rand.Int64N(int64(m.cfg.FlushJitter) + 1))
 	}
@@ -1138,8 +1250,36 @@ func (m *TunnelMultiplexer) writeLoop(ctx context.Context, done chan struct{}) {
 	defer m.wg.Done()
 	defer close(done)
 
-	timer := time.NewTimer(m.flushDelay())
-	defer timer.Stop()
+	var timer *time.Timer
+	var timerC <-chan time.Time
+	disarm := func() {
+		if timer != nil && !timer.Stop() {
+			select {
+			case <-timer.C:
+			default:
+			}
+		}
+		timerC = nil
+	}
+	defer func() {
+		if timer != nil {
+			timer.Stop()
+		}
+	}()
+	arm := func() {
+		if timer == nil {
+			timer = time.NewTimer(m.flushDelay())
+		} else {
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			timer.Reset(m.flushDelay())
+		}
+		timerC = timer.C
+	}
 
 	var buf []byte
 	var bufEpoch uint32
@@ -1162,18 +1302,18 @@ func (m *TunnelMultiplexer) writeLoop(ctx context.Context, done chan struct{}) {
 		return m.sendBuffer(sendCtx, &buf)
 	}
 
-	resetTimer := func() {
-		if !timer.Stop() {
-			select {
-			case <-timer.C:
-			default:
-			}
-		}
-		timer.Reset(m.flushDelay())
-	}
-
+	idleChanges := m.idleController().Changes()
 	for {
 		select {
+		case <-idleChanges:
+
+			idleChanges = m.idleController().Changes()
+			m.wakeIfIdleChanged()
+			if len(buf) > 0 {
+				disarm()
+				arm()
+			}
+			continue
 		case cmd := <-m.outbound:
 			if cmd.done != nil {
 				sendCtx := cmd.ctx
@@ -1181,6 +1321,10 @@ func (m *TunnelMultiplexer) writeLoop(ctx context.Context, done chan struct{}) {
 					sendCtx = ctx
 				}
 				err := flush(sendCtx)
+				disarm()
+				if len(buf) > 0 {
+					arm()
+				}
 				select {
 				case cmd.done <- err:
 				default:
@@ -1205,16 +1349,28 @@ func (m *TunnelMultiplexer) writeLoop(ctx context.Context, done chan struct{}) {
 				if err := flush(ctx); err != nil && ctx.Err() == nil {
 					m.logger.Warn("tunnel: flush error: ", err)
 				}
-			}
-			resetTimer()
+				disarm()
+				if len(buf) > 0 {
 
-		case <-timer.C:
+					arm()
+				}
+				continue
+			}
+
+			arm()
+
+		case <-timerC:
+			timerC = nil
 			if err := flush(ctx); err != nil && ctx.Err() == nil {
 				m.logger.Warn("tunnel: flush error: ", err)
 			}
-			timer.Reset(m.flushDelay())
+			if len(buf) > 0 {
+
+				arm()
+			}
 
 		case <-ctx.Done():
+			disarm()
 			if len(buf) > 0 {
 				m.queuedBytes.Add(-int64(len(buf)))
 				buf = buf[:0]
@@ -1480,6 +1636,7 @@ func (m *TunnelMultiplexer) handleFrame(f *TunnelFrame) {
 				}
 			}
 			m.ctr.UsefulRecv.Add(int64(len(f.Data)))
+			idle.Observe(0, int64(len(f.Data)))
 			stream.deliverData(f.Data)
 			return
 		}

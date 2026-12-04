@@ -19,6 +19,7 @@ import (
 	"github.com/pion/webrtc/v4"
 
 	"github.com/Esteviredzu/shampoore/internal/core/channel/vp8"
+	"github.com/Esteviredzu/shampoore/internal/idle"
 	"github.com/Esteviredzu/shampoore/internal/logging"
 	"github.com/Esteviredzu/shampoore/internal/net/stealth"
 	"github.com/Esteviredzu/shampoore/internal/net/utlsdial"
@@ -27,6 +28,8 @@ import (
 
 const (
 	wsPingPeriod       = 10 * time.Second
+	idleWsPingPeriod   = 30 * time.Second
+	deepWsPingPeriod   = 60 * time.Second
 	wsWriteTimeout     = 10 * time.Second
 	wsHandshakeTimeout = 15 * time.Second
 	disconnectGrace    = 5 * time.Second
@@ -334,7 +337,7 @@ func (s *signaling) connectWS(ctx context.Context) error {
 
 	sess := s.boot.sess
 	if sess == nil {
-		sess = stealth.NewSession(stealth.SessionConfig{Profile: desktopProfile(s.cfg.UTLSProfile), AcceptLanguage: telemostAcceptLanguage})
+		sess = desktopSession(s.cfg.UTLSProfile)
 		s.boot.sess = sess
 	}
 	fp := sess.Fingerprint()
@@ -511,10 +514,20 @@ func (s *signaling) Run(ctx context.Context) error {
 func (s *signaling) pingLoop(ctx context.Context) {
 	timer := time.NewTimer(telemostPingDelay())
 	defer timer.Stop()
+	changes := idle.Current().Changes()
 	for {
 		select {
 		case <-ctx.Done():
 			return
+		case <-changes:
+			changes = idle.Current().Changes()
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			timer.Reset(telemostPingDelay())
 		case <-timer.C:
 			err := s.wsSend(map[string]any{
 				"uid":  newUUID(),
@@ -533,8 +546,14 @@ func (s *signaling) pingLoop(ctx context.Context) {
 }
 
 func telemostPingDelay() time.Duration {
-
-	return wsPingPeriod + time.Duration(rand.Int64N(int64(8*time.Second)+1))
+	base := wsPingPeriod
+	switch idle.CurrentState() {
+	case idle.Idle:
+		base = idleWsPingPeriod
+	case idle.DeepIdle:
+		base = deepWsPingPeriod
+	}
+	return base + time.Duration(rand.Int64N(int64(8*time.Second)+1))
 }
 
 func (s *signaling) sendHello() error {

@@ -83,6 +83,23 @@ func RunJitterLoop(ctx context.Context, spec JitterSpec, fn func(context.Context
 	}
 }
 
+func RunJitterLoopDynamic(ctx context.Context, spec func() JitterSpec, fn func(context.Context) bool) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if spec == nil || fn == nil {
+		return
+	}
+	for {
+		if !fn(ctx) {
+			return
+		}
+		if err := SleepCtx(ctx, Jitter(spec())); err != nil {
+			return
+		}
+	}
+}
+
 func RunJitterLoopWake(ctx context.Context, spec JitterSpec, wake <-chan struct{}, fn func(context.Context) bool) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -100,6 +117,38 @@ func RunJitterLoopWake(ctx context.Context, spec JitterSpec, wake <-chan struct{
 			timer.Stop()
 			return
 		case <-wake:
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+		case <-timer.C:
+		}
+	}
+}
+
+func RunJitterLoopWakeDynamicFn(ctx context.Context, spec func() JitterSpec, wake func() <-chan struct{}, fn func(context.Context) bool) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if spec == nil || fn == nil {
+		return
+	}
+	for {
+		if !fn(ctx) {
+			return
+		}
+		var wakeC <-chan struct{}
+		if wake != nil {
+			wakeC = wake()
+		}
+		timer := time.NewTimer(Jitter(spec()))
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-wakeC:
 			if !timer.Stop() {
 				select {
 				case <-timer.C:

@@ -11,6 +11,7 @@ import (
 
 	"github.com/coder/websocket"
 
+	"github.com/Esteviredzu/shampoore/internal/idle"
 	"github.com/Esteviredzu/shampoore/internal/logging"
 	"github.com/Esteviredzu/shampoore/internal/net/stealth"
 	"github.com/Esteviredzu/shampoore/internal/net/utlsdial"
@@ -536,11 +537,35 @@ func (c *BoardClient) StartPeriodicHeartbeat(ctx context.Context) {
 		defer c.wg.Done()
 		timer := time.NewTimer(boardHeartbeatDelay())
 		defer timer.Stop()
+		changes := idle.Current().Changes()
 		for {
 			select {
 			case <-ctx.Done():
 				return
+			case <-changes:
+
+				changes = idle.Current().Changes()
+				if idle.CurrentState() == idle.DeepIdle {
+
+					if !timer.Stop() {
+						select {
+						case <-timer.C:
+						default:
+						}
+					}
+					continue
+				}
+				if !timer.Stop() {
+					select {
+					case <-timer.C:
+					default:
+					}
+				}
+				timer.Reset(boardHeartbeatDelay())
 			case <-timer.C:
+				if idle.CurrentState() == idle.DeepIdle {
+					continue
+				}
 				packetID := c.nextPacketID()
 				if err := c.SendHeartbeat(ctx, packetID); err != nil {
 					if c.logger != nil {
@@ -554,8 +579,10 @@ func (c *BoardClient) StartPeriodicHeartbeat(ctx context.Context) {
 }
 
 func boardHeartbeatDelay() time.Duration {
-
-	const base = 20 * time.Second
+	base := 20 * time.Second
+	if idle.CurrentState() == idle.Idle {
+		base = 60 * time.Second
+	}
 	delta := int64(base / 5)
 	offset := rand.Int64N(2*delta+1) - delta
 	return base + time.Duration(offset)

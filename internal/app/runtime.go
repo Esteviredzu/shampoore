@@ -6,6 +6,7 @@ import (
 	"sync"
 
 	"github.com/Esteviredzu/shampoore/internal/auth"
+	"github.com/Esteviredzu/shampoore/internal/idle"
 	"github.com/Esteviredzu/shampoore/internal/multiplexing"
 	"github.com/Esteviredzu/shampoore/internal/transport"
 )
@@ -30,8 +31,16 @@ type Runtime struct {
 
 	SessionServer SessionServer
 
+	Idle *idle.Controller
+
 	mu      sync.Mutex
 	started bool
+
+	idleMu     sync.Mutex
+	idleLayers idleLayerSource
+	idleMux    any
+	idleStop   context.CancelFunc
+	idleDone   chan struct{}
 }
 
 func NewRuntime(
@@ -45,6 +54,7 @@ func NewRuntime(
 		Provider:     provider,
 		BypassHosts:  bypass,
 		sideServices: side,
+		Idle:         idle.New(),
 	}
 }
 
@@ -95,6 +105,7 @@ func (r *Runtime) Start(ctx context.Context) error {
 		}
 	}
 	r.started = true
+	r.SetIdleSampling(ctx)
 	return nil
 }
 
@@ -104,6 +115,9 @@ func (r *Runtime) Stop(ctx context.Context) error {
 
 	started := r.started
 	r.started = false
+	r.StopIdleSampling()
+
+	idle.Uninstall(r.Idle)
 
 	var errs []error
 	if started {

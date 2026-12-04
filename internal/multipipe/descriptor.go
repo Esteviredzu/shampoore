@@ -11,6 +11,7 @@ import (
 	"github.com/Esteviredzu/shampoore/internal/app"
 	"github.com/Esteviredzu/shampoore/internal/auth"
 	"github.com/Esteviredzu/shampoore/internal/core/channel/vp8"
+	"github.com/Esteviredzu/shampoore/internal/idle"
 	"github.com/Esteviredzu/shampoore/internal/logging"
 	"github.com/Esteviredzu/shampoore/internal/multipipe/bond"
 	"github.com/Esteviredzu/shampoore/internal/multipipe/flowmux"
@@ -196,6 +197,7 @@ func build(
 		fmCfg.FlushInterval = time.Duration(eff.Int("mux_flush_ms", 20)) * time.Millisecond
 		fmCfg.UserID = s.UserID
 		fmCfg.ExitNodeID = s.ExitNodeID
+		fmCfg.Idle = idle.Current()
 
 		fm, err := flowmux.New(transports, names, logger, fmCfg)
 		if err != nil {

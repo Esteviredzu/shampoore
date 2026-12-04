@@ -447,7 +447,7 @@ func (s *Session) recvLoop() {
 
 func (s *Session) updateLoop() {
 	defer s.wg.Done()
-	ticker := time.NewTicker(5 * time.Millisecond)
+	ticker := time.NewTicker(kcpUpdateInterval())
 	defer ticker.Stop()
 
 	for {
@@ -455,7 +455,16 @@ func (s *Session) updateLoop() {
 		case <-s.ctx.Done():
 			return
 		case <-ticker.C:
+
 			s.flushPendingOutput()
+			if s.pendingEmpty() {
+				s.kcpMu.Lock()
+				idle := s.kcp.WaitSnd() == 0
+				s.kcpMu.Unlock()
+				if idle {
+					continue
+				}
+			}
 			s.kcpMu.Lock()
 			s.kcp.Update()
 			s.kcpMu.Unlock()
@@ -463,6 +472,15 @@ func (s *Session) updateLoop() {
 			s.flushPendingOutput()
 		}
 	}
+}
+
+func kcpUpdateInterval() time.Duration { return 10 * time.Millisecond }
+
+func (s *Session) pendingEmpty() bool {
+	s.outMu.Lock()
+	empty := len(s.pendingOutput) == 0
+	s.outMu.Unlock()
+	return empty
 }
 
 func (s *Session) Send(ctx context.Context, data []byte) error {

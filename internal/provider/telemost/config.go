@@ -56,6 +56,8 @@ func (c *Config) Validate() error {
 	if c.Role == "" {
 		c.Role = "SPEAKER"
 	}
+
+	c.UTLSProfile = string(desktopProfile(c.UTLSProfile))
 	if c.Role != "SPEAKER" {
 		return errors.New("telemost: only SPEAKER role is supported")
 	}

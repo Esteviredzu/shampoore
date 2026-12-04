@@ -14,6 +14,7 @@ import (
 
 	lksdk "github.com/livekit/server-sdk-go/v2"
 
+	"github.com/Esteviredzu/shampoore/internal/idle"
 	"github.com/Esteviredzu/shampoore/internal/net/stealth"
 	"github.com/Esteviredzu/shampoore/internal/transport"
 )
@@ -32,6 +33,9 @@ var (
 
 	pipeHeartbeatInterval = 5 * time.Second
 	pipeHeartbeatTimeout  = 20 * time.Second
+
+	idleHeartbeatInterval     = 30 * time.Second
+	deepIdleHeartbeatInterval = 60 * time.Second
 )
 
 func isHeartbeatPayload(data []byte) bool {
@@ -235,12 +239,29 @@ func (p *Pipe) Start(ctx context.Context) error {
 	return nil
 }
 
-func (p *Pipe) heartbeatLoop(ctx context.Context) {
+func (p *Pipe) heartbeatIntervalNow() time.Duration {
 	interval := p.heartbeatInterval
 	if interval <= 0 {
 		interval = pipeHeartbeatInterval
 	}
-	stealth.RunJitterLoop(ctx, stealth.JitterSpec{Base: interval, Spread: 0.2, Min: interval}, func(ctx context.Context) bool {
+	switch idle.CurrentState() {
+	case idle.Idle:
+		if idleHeartbeatInterval > interval {
+			return idleHeartbeatInterval
+		}
+	case idle.DeepIdle:
+		if deepIdleHeartbeatInterval > interval {
+			return deepIdleHeartbeatInterval
+		}
+	}
+	return interval
+}
+
+func (p *Pipe) heartbeatLoop(ctx context.Context) {
+	stealth.RunJitterLoopDynamic(ctx, func() stealth.JitterSpec {
+		interval := p.heartbeatIntervalNow()
+		return stealth.JitterSpec{Base: interval, Spread: 0.2, Min: interval}
+	}, func(ctx context.Context) bool {
 		select {
 		case <-p.closed:
 			return false
@@ -251,6 +272,10 @@ func (p *Pipe) heartbeatLoop(ctx context.Context) {
 		timeout := p.heartbeatTimeout
 		if timeout <= 0 {
 			timeout = pipeHeartbeatTimeout
+		}
+		if interval := p.heartbeatIntervalNow(); interval*3 > timeout {
+
+			timeout = interval * 3
 		}
 
 		if !p.peerPresent.Load() {

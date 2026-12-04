@@ -5,13 +5,17 @@ import (
 	"errors"
 	"time"
 
+	"github.com/Esteviredzu/shampoore/internal/idle"
 	"github.com/Esteviredzu/shampoore/internal/logging"
 	"github.com/Esteviredzu/shampoore/internal/multiplexing"
 	"github.com/Esteviredzu/shampoore/internal/multiplexing/tunnel"
+	"github.com/Esteviredzu/shampoore/internal/transport"
 )
 
 type ClientOptions struct {
 	OnSessionError func(error)
+
+	IdleController *idle.Controller
 }
 
 type ClientOption func(*ClientOptions)
@@ -19,6 +23,12 @@ type ClientOption func(*ClientOptions)
 func WithSessionError(fn func(error)) ClientOption {
 	return func(o *ClientOptions) {
 		o.OnSessionError = fn
+	}
+}
+
+func WithIdleController(c *idle.Controller) ClientOption {
+	return func(o *ClientOptions) {
+		o.IdleController = c
 	}
 }
 
@@ -38,11 +48,20 @@ func BuildClient(
 		}
 	}
 
+	ctl := cfg.IdleController
+	if ctl == nil {
+		ctl = idle.New()
+	}
+	idle.Install(ctl)
+
 	rt, err := BuildRuntime(ctx, s, "client", logger)
 	if err != nil {
+		idle.Uninstall(ctl)
 		return nil, nil, err
 	}
+	rt.Idle = ctl
 	if rt.StreamMux != nil {
+		rt.attachIdleTelemetry()
 		return rt, rt.StreamMux, nil
 	}
 	muxCfg := tunnel.Config{
@@ -52,6 +71,21 @@ func BuildClient(
 		UserID:         rt.MuxConfig.UserID,
 		ExitNodeID:     rt.MuxConfig.ExitNodeID,
 		OnSessionError: cfg.OnSessionError,
+		Idle:           ctl,
 	}
-	return rt, tunnel.New(rt.Transport, logger, muxCfg), nil
+	mux := tunnel.New(rt.Transport, logger, muxCfg)
+	rt.StreamMux = mux
+	rt.attachIdleTelemetry()
+	return rt, mux, nil
+}
+
+func (r *Runtime) attachIdleTelemetry() {
+	if r == nil || r.StreamMux == nil {
+		return
+	}
+	tel, ok := r.StreamMux.(transport.Telemetry)
+	if !ok {
+		return
+	}
+	r.SetIdleTelemetry(tel.WalkLayers, r.StreamMux)
 }

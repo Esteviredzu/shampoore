@@ -152,14 +152,14 @@ func readWithTimeout(t *testing.T, bc *BondConn, timeout time.Duration) ([]byte,
 	}
 }
 
-func TestReorderOverflowFailsRead(t *testing.T) {
+func TestReorderOverflowIsSoftUntilGapTimeout(t *testing.T) {
 	tube := newFakeTube()
 	bc := newBondConn(
 		context.Background(),
 		[]string{"a"},
 		[]tubeLike{tube},
 		testLogger{},
-		connOptions{maxReorder: 4, gapTimeout: 5 * time.Second},
+		connOptions{maxReorder: 4, gapTimeout: 250 * time.Millisecond},
 	)
 	defer func() { _ = bc.Close() }()
 
@@ -169,7 +169,31 @@ func TestReorderOverflowFailsRead(t *testing.T) {
 
 	_, err := readWithTimeout(t, bc, 2*time.Second)
 	if !errors.Is(err, transport.ErrTransportReset) {
-		t.Fatalf("expected ErrTransportReset on reorder overflow, got %v", err)
+		t.Fatalf("expected ErrTransportReset after the gap timeout, got %v", err)
+	}
+	if !strings.Contains(err.Error(), "lost after") {
+		t.Fatalf("expected a gap timeout error, got %v", err)
+	}
+}
+
+func TestReorderHardOverflowFailsFast(t *testing.T) {
+	tube := newFakeTube()
+	bc := newBondConn(
+		context.Background(),
+		[]string{"a"},
+		[]tubeLike{tube},
+		testLogger{},
+		connOptions{maxReorder: 4, gapTimeout: 30 * time.Second},
+	)
+	defer func() { _ = bc.Close() }()
+
+	for seq := uint32(1); seq <= 8*reorderSoftLimitRatio+2; seq++ {
+		tube.recvCh <- tubeItem{data: testBondFrame(seq, "x")}
+	}
+
+	_, err := readWithTimeout(t, bc, 2*time.Second)
+	if !errors.Is(err, transport.ErrTransportReset) {
+		t.Fatalf("expected ErrTransportReset on hard reorder overflow, got %v", err)
 	}
 	if !strings.Contains(err.Error(), "reorder buffer overflow") {
 		t.Fatalf("expected a reorder overflow error, got %v", err)

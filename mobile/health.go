@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/Esteviredzu/shampoore/internal/app"
+	"github.com/Esteviredzu/shampoore/internal/idle"
 	"github.com/Esteviredzu/shampoore/internal/multiplexing"
 	"github.com/Esteviredzu/shampoore/internal/transport"
 )
@@ -44,6 +45,8 @@ var (
 	healthNoInternetGrace = 30 * time.Second
 
 	healthProbeInterval = 30 * time.Second
+
+	idleProbeInterval = 5 * time.Minute
 
 	healthReconnectMax = 30 * time.Second
 
@@ -190,6 +193,9 @@ func IsConnected() bool {
 }
 
 func VerifyConnection() {
+	if ic := currentIdle(); ic != nil {
+		ic.Poke()
+	}
 	stateMu.Lock()
 	ctl := healthCtl
 	stateMu.Unlock()
@@ -202,6 +208,7 @@ func resetHealthLocked() {
 	tunnelHealth = HealthStatus{}
 	healthError = false
 	healthCtl = nil
+	sessionIdle.Store(nil)
 }
 
 func healthStateActiveLocked() bool {
@@ -357,6 +364,19 @@ func (c *healthController) run() {
 			return
 		}
 
+		if idleProbeSuppressed() {
+			select {
+			case <-c.ctx.Done():
+				return
+			case <-currentIdle().Changes():
+				arm(0)
+				continue
+			case <-c.triggerCh:
+				arm(0)
+				continue
+			}
+		}
+
 		err, canceled := c.probeOnce()
 		if canceled {
 			return
@@ -382,7 +402,7 @@ func (c *healthController) run() {
 				c.recordProbeSuccess()
 			}
 
-			arm(c.probeEvery)
+			arm(c.probeInterval())
 			continue
 		}
 
@@ -423,6 +443,25 @@ func (c *healthController) requestReconnect() {
 		c.mu.Unlock()
 	}
 	c.reconnect()
+}
+
+func (c *healthController) probeInterval() time.Duration {
+	switch currentIdle().State() {
+	case idle.Idle, idle.DeepIdle:
+		if idleProbeInterval > c.probeEvery {
+			return idleProbeInterval
+		}
+	}
+	return c.probeEvery
+}
+
+func idleProbeSuppressed() bool {
+	if currentIdle().State() != idle.DeepIdle {
+		return false
+	}
+	stateMu.Lock()
+	defer stateMu.Unlock()
+	return state == StateRunning && !healthError
 }
 
 func (c *healthController) probeOnce() (error, bool) {

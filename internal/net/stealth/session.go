@@ -48,6 +48,8 @@ type SessionConfig struct {
 	Profile        utlsdial.Profile
 	Fingerprint    *utlsdial.Fingerprint
 	AcceptLanguage string
+
+	Screen *Screen
 }
 
 type HTTPTransportOptions struct{ HTTP1Only bool }
@@ -91,7 +93,11 @@ func NewSession(cfg SessionConfig) *Session {
 	if language == "" {
 		language = defaultAcceptLanguage(fp.Profile)
 	}
-	return &Session{fingerprint: fp, meta: browserMeta(fp), acceptLanguage: language}
+	meta := browserMeta(fp)
+	if cfg.Screen != nil && cfg.Screen.Width > 0 && cfg.Screen.Height > 0 {
+		meta.Screen = *cfg.Screen
+	}
+	return &Session{fingerprint: fp, meta: meta, acceptLanguage: language}
 }
 
 func cloneFingerprint(fp utlsdial.Fingerprint) utlsdial.Fingerprint {

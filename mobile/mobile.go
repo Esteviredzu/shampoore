@@ -11,6 +11,7 @@ import (
 
 	"github.com/Esteviredzu/shampoore/internal/app"
 	"github.com/Esteviredzu/shampoore/internal/geofilter"
+	"github.com/Esteviredzu/shampoore/internal/idle"
 	"github.com/Esteviredzu/shampoore/internal/logging"
 	"github.com/Esteviredzu/shampoore/internal/multiplexing"
 	"github.com/Esteviredzu/shampoore/internal/netdial"
@@ -349,6 +350,7 @@ func startClientLoad(load func() (*app.Settings, error), mode runMode, vpnFD int
 	sess, err := startLocked(rootCtx, rootCancel, sessionDone, gen, load, mode, vpnFD, vpnMTU)
 	if err != nil {
 		cancelled := rootCtx.Err() != nil
+		sessionIdle.Store(nil)
 		clearStart()
 		rootCancel()
 		if cancelled {
@@ -420,9 +422,16 @@ func startLocked(parent context.Context, rootCancel context.CancelFunc, sessionD
 		}
 	}
 
-	rt, mux, err := app.BuildClient(ctx, s, lg, app.WithSessionError(func(err error) {
-		reportFatal(fmt.Errorf("mobile: tunnel session failed: %w", err))
-	}))
+	idleCtl := idle.New()
+	idleCtl.SetScreenOff(!screenInteractive.Load())
+	sessionIdle.Store(idleCtl)
+
+	rt, mux, err := app.BuildClient(ctx, s, lg,
+		app.WithSessionError(func(err error) {
+			reportFatal(fmt.Errorf("mobile: tunnel session failed: %w", err))
+		}),
+		app.WithIdleController(idleCtl),
+	)
 	if err != nil {
 		cancelFn()
 		return nil, err
@@ -790,6 +799,41 @@ type StatsResult struct {
 	Overall  transport.Snapshot       `json:"overall"`
 	Rates    transport.Rates          `json:"rates"`
 	Subflows []transport.SubflowStats `json:"subflows,omitempty"`
+
+	IdleState string    `json:"idle_state"`
+	IdleFor   string    `json:"idle_for"`
+	ScreenOff bool      `json:"screen_off"`
+	Idle      *IdleView `json:"idle,omitempty"`
+}
+
+type IdleView struct {
+	State     string `json:"idle_state"`
+	IdleFor   string `json:"idle_for"`
+	IdleForMs int64  `json:"idle_for_ms"`
+	ScreenOff bool   `json:"screen_off"`
+}
+
+func idleStatsView() IdleView {
+	stateMu.Lock()
+	rt := currentRuntime
+	stateMu.Unlock()
+	if rt == nil {
+		ctl := currentIdle()
+		snap := ctl.Snapshot()
+		return IdleView{
+			State:     snap.State.String(),
+			IdleFor:   snap.QuietFor.Round(time.Second).String(),
+			IdleForMs: snap.QuietFor.Milliseconds(),
+			ScreenOff: snap.ScreenOff,
+		}
+	}
+	s := rt.IdleStats()
+	return IdleView{
+		State:     s.State,
+		IdleFor:   s.IdleFor,
+		IdleForMs: s.IdleForMs,
+		ScreenOff: s.ScreenOff,
+	}
 }
 
 func GetStats() string {
@@ -799,22 +843,39 @@ func GetStats() string {
 	cache := statsJSONCache
 	statsMu.Unlock()
 
+	idleView := idleStatsView()
 	if mux == nil || agg == nil {
-		return `{"running":false}`
+		payload, _ := json.Marshal(map[string]any{
+			"running":    false,
+			"idle_state": idleView.State,
+			"idle_for":   idleView.IdleFor,
+			"screen_off": idleView.ScreenOff,
+		})
+		return string(payload)
 	}
 
 	tel, ok := mux.(transport.Telemetry)
 	if !ok {
-		return `{"running":true}`
+		payload, _ := json.Marshal(map[string]any{
+			"running":    true,
+			"idle_state": idleView.State,
+			"idle_for":   idleView.IdleFor,
+			"screen_off": idleView.ScreenOff,
+		})
+		return string(payload)
 	}
 
 	data, err := cache.Get(func() ([]byte, error) {
 		stats := agg.Update(tel.WalkLayers())
 		out := StatsResult{
-			Running:  true,
-			Overall:  stats.Overall,
-			Rates:    stats.Rates,
-			Subflows: stats.Subflows,
+			Running:   true,
+			Overall:   stats.Overall,
+			Rates:     stats.Rates,
+			Subflows:  stats.Subflows,
+			IdleState: idleView.State,
+			IdleFor:   idleView.IdleFor,
+			ScreenOff: idleView.ScreenOff,
+			Idle:      &idleView,
 		}
 		return json.Marshal(out)
 	})

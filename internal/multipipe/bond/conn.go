@@ -14,6 +14,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/Esteviredzu/shampoore/internal/idle"
 	"github.com/Esteviredzu/shampoore/internal/logging"
 	"github.com/Esteviredzu/shampoore/internal/net/stealth"
 	"github.com/Esteviredzu/shampoore/internal/transport"
@@ -54,6 +55,11 @@ const (
 	tlpCheckInterval    = 50 * time.Millisecond
 	tlpOverheadMaxRatio = 0.05
 
+	hedgeAfterFactor = 1.5
+	hedgeLossCeiling = 0.20
+
+	idleLoopSleep = 250 * time.Millisecond
+
 	maxRetiredSessions = 8
 
 	maxReadyChunks = 4096
@@ -66,7 +72,7 @@ const (
 
 	warmupChunks = 8
 
-	superviseInterval  = 100 * time.Millisecond
+	superviseInterval  = time.Second
 	reviveBaseBackoff  = int64(300 * time.Millisecond)
 	reviveMaxBackoff   = int64(5 * time.Second)
 	retransmitWaitTick = 20 * time.Millisecond
@@ -79,7 +85,44 @@ const (
 	smallDatagramBytes = 1400
 
 	deadTubeProbeInterval = time.Second
+
+	deadLivenessProbe    = 30 * time.Second
+	stragglerQuarantine  = 15 * time.Second
+	maxRetransmitWorkers = 4
+	minRetransmitGap     = 20 * time.Millisecond
+
+	maxTLPCandidates = 64
+	maxTLPHedges     = 8
+
+	reorderSoftLimitRatio = 2
+
+	idleKeepaliveInterval     = 30 * time.Second
+	deepIdleKeepaliveInterval = 60 * time.Second
+	idleTLPInterval           = 250 * time.Millisecond
+	deepIdleTLPInterval       = time.Second
+	idleAckDelay              = 100 * time.Millisecond
+	idleLivenessTick          = 5 * time.Second
+	deepIdleLivenessTick      = 10 * time.Second
 )
+
+func probeTimeout() time.Duration {
+	return probeTimeoutFor(keepaliveInterval)
+}
+
+func probeTimeoutFor(keepalive time.Duration) time.Duration {
+	if probeTimeoutOverride > 0 {
+		return probeTimeoutOverride
+	}
+	d := 3 * keepalive
+	if d < 25*time.Second {
+		d = 25 * time.Second
+	}
+	return d
+}
+
+var probeTimeoutOverride time.Duration
+
+var livenessCheckInterval = time.Second
 
 var noTubeGraceTimeout = 10 * time.Second
 
@@ -203,6 +246,7 @@ type BondConn struct {
 	nackSignal  chan struct{}
 	ackSignal   chan struct{}
 	schedSignal chan struct{}
+	tlpSignal   chan struct{}
 
 	windowSignal chan struct{}
 
@@ -239,6 +283,8 @@ type BondConn struct {
 
 	totalPrimaryBytes    atomic.Int64
 	totalRetransmitBytes atomic.Int64
+	totalHedgeBytes      atomic.Int64
+	hedgeCount           atomic.Int64
 	retransmitCount      atomic.Int64
 
 	sendSeq uint32
@@ -260,6 +306,8 @@ type BondConn struct {
 	stopping    atomic.Bool
 	warmupLimit uint32
 	nackWorkers chan struct{}
+
+	idleController *idle.Controller
 }
 
 func (bc *BondConn) spawn(fn func()) bool {
@@ -392,6 +440,7 @@ func newBondConn(
 		nackSignal:      make(chan struct{}, 1),
 		ackSignal:       make(chan struct{}, 1),
 		schedSignal:     make(chan struct{}, 1),
+		tlpSignal:       make(chan struct{}, 1),
 		windowSignal:    make(chan struct{}, 1),
 		resetSignal:     make(chan struct{}, 1),
 		reorder:         make(map[uint32][]byte),
@@ -424,6 +473,8 @@ func newBondConn(
 	go bc.ackLoop()
 	bc.wg.Add(1)
 	go bc.tlpLoop()
+	bc.wg.Add(1)
+	go bc.livenessLoop()
 	for _, sf := range bc.sched.list() {
 		sf := sf
 		bc.wg.Add(1)
@@ -460,6 +511,79 @@ func (bc *BondConn) elapsedMs() uint32 {
 	return uint32(ms)
 }
 
+func (bc *BondConn) idleState() idle.State {
+	if bc.idleController != nil {
+		return bc.idleController.State()
+	}
+	return idle.CurrentState()
+}
+
+func (bc *BondConn) SetIdleController(c *idle.Controller) {
+	if bc == nil {
+		return
+	}
+	bc.idleController = c
+}
+
+func (bc *BondConn) keepaliveEvery() time.Duration {
+	switch bc.idleState() {
+	case idle.Idle:
+		if idleKeepaliveInterval > keepaliveInterval {
+			return idleKeepaliveInterval
+		}
+	case idle.DeepIdle:
+		if deepIdleKeepaliveInterval > keepaliveInterval {
+			return deepIdleKeepaliveInterval
+		}
+	}
+	return keepaliveInterval
+}
+
+func (bc *BondConn) tlpEvery(base time.Duration) time.Duration {
+	switch bc.idleState() {
+	case idle.Idle:
+		if idleTLPInterval > base {
+			return idleTLPInterval
+		}
+	case idle.DeepIdle:
+		if deepIdleTLPInterval > base {
+			return deepIdleTLPInterval
+		}
+	}
+	return base
+}
+
+func (bc *BondConn) ackEvery(base time.Duration) time.Duration {
+	switch bc.idleState() {
+	case idle.Idle:
+		return idleAckDelay
+	case idle.DeepIdle:
+		return idleLoopSleep
+	}
+	return base
+}
+
+func (bc *BondConn) livenessEvery() time.Duration {
+	switch bc.idleState() {
+	case idle.Idle:
+		if idleLivenessTick > livenessCheckInterval {
+			return idleLivenessTick
+		}
+	case idle.DeepIdle:
+		if deepIdleLivenessTick > livenessCheckInterval {
+			return deepIdleLivenessTick
+		}
+	}
+	return livenessCheckInterval
+}
+
+func (bc *BondConn) idleWake() <-chan struct{} {
+	if bc.idleController != nil {
+		return bc.idleController.Changes()
+	}
+	return idle.Current().Changes()
+}
+
 func (bc *BondConn) keepaliveSubflowLoop(sf *subflow) {
 	defer bc.wg.Done()
 	first := true
@@ -467,7 +591,11 @@ func (bc *BondConn) keepaliveSubflowLoop(sf *subflow) {
 		if time.Since(bc.createdAt) < warmupPingDuration {
 			return stealth.JitterSpec{Base: warmupPingInterval, Spread: 0.2, Min: warmupPingInterval}
 		}
-		return stealth.JitterSpec{Base: keepaliveInterval, Spread: 0.25, Min: keepaliveInterval}
+		if bc.sched.isDead(sf) {
+			return stealth.JitterSpec{Base: deadLivenessProbe, Spread: 0.2, Min: deadLivenessProbe}
+		}
+		interval := bc.keepaliveEvery()
+		return stealth.JitterSpec{Base: interval, Spread: 0.25, Min: interval}
 	}, sf.probeWake, func(context.Context) bool {
 		if bc.isClosed() || bc.terminalErr() != nil {
 			return false
@@ -481,6 +609,51 @@ func (bc *BondConn) keepaliveSubflowLoop(sf *subflow) {
 		bc.sendKeepalive(sf, true)
 		return true
 	})
+}
+
+func (bc *BondConn) livenessLoop() {
+	defer bc.wg.Done()
+	timer := time.NewTimer(bc.livenessEvery())
+	defer timer.Stop()
+	idleChanges := bc.idleWake()
+	for {
+		select {
+		case <-bc.closed:
+			return
+		case <-bc.failed:
+			return
+		case <-bc.ctx.Done():
+			return
+		case <-idleChanges:
+			idleChanges = bc.idleWake()
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			timer.Reset(bc.livenessEvery())
+			continue
+		case <-timer.C:
+			timer.Reset(bc.livenessEvery())
+		}
+		timeout := probeTimeoutFor(bc.keepaliveEvery())
+		for _, sf := range bc.sched.list() {
+			if sf.loadTube() == nil || bc.sched.isDead(sf) {
+				continue
+			}
+			if !bc.sched.LivenessExpired(sf, timeout) {
+				continue
+			}
+			if bc.logger != nil {
+				bc.logger.Warn("bond: subflow ", sf.name,
+					" accepted sends but stopped answering pings; parking it")
+			}
+			bc.sched.MarkDead(sf, nil)
+			bc.signalSched()
+			bc.signalSendWindow()
+		}
+	}
 }
 
 func (bc *BondConn) sendKeepalive(sf *subflow, markDead bool) {
@@ -512,6 +685,7 @@ func (bc *BondConn) sendKeepalive(sf *subflow, markDead bool) {
 		}
 		return
 	}
+	bc.sched.NoteProbeSent(sf, time.Now())
 	bc.sched.markProbeAlive(sf, bc.probeHold)
 }
 
@@ -708,6 +882,11 @@ func (bc *BondConn) noteReaderExit(sf *subflow, progressed bool) {
 func (bc *BondConn) signalSched() {
 	select {
 	case bc.schedSignal <- struct{}{}:
+	default:
+	}
+
+	select {
+	case bc.tlpSignal <- struct{}{}:
 	default:
 	}
 }
@@ -1045,6 +1224,7 @@ func (bc *BondConn) readLoop(sf *subflow) {
 					bc.replyPong(sf, probeID, txMs)
 				}
 			case controlPong:
+				bc.sched.NotePong(sf, time.Now())
 				if _, txMs, hasArgs := decodePingArgs(args); hasArgs {
 					nowMs := bc.elapsedMs()
 					rttMs := nowMs - txMs
@@ -1128,7 +1308,12 @@ func (bc *BondConn) deliver(seq uint32, payload []byte) {
 		bc.mu.Unlock()
 		return
 	}
-	if seq != bc.recvSeq && len(bc.reorder) >= bc.maxReorder {
+
+	softLimit := bc.maxReorder * reorderSoftLimitRatio
+	if softLimit < bc.maxReorder {
+		softLimit = bc.maxReorder
+	}
+	if seq != bc.recvSeq && len(bc.reorder) >= softLimit {
 		expected := bc.recvSeq
 		bc.mu.Unlock()
 		bc.fail(fmt.Errorf("bond: reorder buffer overflow at seq=%d (expected %d)", seq, expected))
@@ -1148,6 +1333,7 @@ func (bc *BondConn) deliver(seq uint32, payload []byte) {
 
 	ready := false
 	overflow := false
+	deliveredBytes := 0
 	for {
 		next, ok := bc.reorder[bc.recvSeq]
 		if !ok {
@@ -1155,6 +1341,7 @@ func (bc *BondConn) deliver(seq uint32, payload []byte) {
 		}
 		delete(bc.reorder, bc.recvSeq)
 		bc.recvSeq++
+		deliveredBytes += len(next)
 		if !bc.enqueueReadyLocked(next) {
 			overflow = true
 			break
@@ -1169,11 +1356,17 @@ func (bc *BondConn) deliver(seq uint32, payload []byte) {
 		bc.gapSince = time.Time{}
 	}
 	needAck := bc.unackedRecvCount >= ackStrideChunks || (len(bc.reorder) > 0 && bc.unackedRecvCount >= ackStrideChunks/2)
+
+	urgentGap := len(bc.reorder) >= bc.maxReorder
 	bc.mu.Unlock()
 
 	if overflow {
 		bc.fail(fmt.Errorf("bond: dispatch queue overflow (consumer is not reading)"))
 		return
+	}
+
+	if deliveredBytes > 0 {
+		idle.Observe(0, int64(deliveredBytes))
 	}
 
 	if needAck {
@@ -1183,7 +1376,7 @@ func (bc *BondConn) deliver(seq uint32, payload []byte) {
 		}
 	}
 
-	if newGap {
+	if newGap || urgentGap {
 
 		select {
 		case bc.nackSignal <- struct{}{}:
@@ -1417,8 +1610,8 @@ func (bc *BondConn) dynamicWindowLimits() (maxChunks, maxBytes int) {
 	if bdpChunks > maxDynamicWindowChunks {
 		bdpChunks = maxDynamicWindowChunks
 	}
-	if bdpChunks > bc.maxReorder*2 {
-		bdpChunks = bc.maxReorder * 2
+	if bdpChunks > bc.maxReorder {
+		bdpChunks = bc.maxReorder
 	}
 	return bdpChunks, bdpBytes
 }
@@ -1648,20 +1841,56 @@ func (bc *BondConn) sendNack() {
 
 func (bc *BondConn) ackLoop() {
 	defer bc.wg.Done()
+	idleChanges := bc.idleWake()
+	for {
+		delay := idleLoopSleep
+		bc.mu.Lock()
+		pending := bc.unackedRecvCount > 0
+		hasGap := len(bc.reorder) > 0
+		bc.mu.Unlock()
+		switch {
+		case hasGap:
 
-	stealth.RunJitterLoopWake(bc.ctx, stealth.JitterSpec{Base: ackDelayMax / 2, Spread: 0.2, Min: ackDelayMax / 4, Max: ackDelayMax}, bc.ackSignal, func(context.Context) bool {
+			delay = ackDelayMax
+		case pending:
+			delay = ackDelayMax / 2
+		default:
+			delay = bc.ackEvery(idleLoopSleep)
+		}
+		timer := time.NewTimer(stealth.Jitter(stealth.JitterSpec{
+			Base: delay, Spread: 0.2, Min: delay / 2, Max: delay,
+		}))
 		select {
 		case <-bc.closed:
-			return false
+			timer.Stop()
+			return
 		case <-bc.failed:
-			return false
+			timer.Stop()
+			return
 		case <-bc.ctx.Done():
-			return false
-		default:
+			timer.Stop()
+			return
+		case <-bc.ackSignal:
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+		case <-idleChanges:
+
+			idleChanges = bc.idleWake()
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			continue
+		case <-timer.C:
 		}
 		bc.sendAckFrame()
-		return true
-	})
+	}
 }
 
 func (bc *BondConn) buildSackSnapshot() (highestRecv uint32, ranges []sackRange, pending bool) {
@@ -1736,81 +1965,192 @@ func (bc *BondConn) sendAckFrame() {
 
 func (bc *BondConn) tlpLoop() {
 	defer bc.wg.Done()
+	idleChanges := bc.idleWake()
+	for {
+		delay := idleLoopSleep
+		bc.sentMu.Lock()
+		inflight := len(bc.unacked)
+		span := bc.highestSackedSeq - bc.sentAck
+		bc.sentMu.Unlock()
+		if inflight > 0 && span > 0 {
 
-	stealth.RunJitterLoop(bc.ctx, stealth.JitterSpec{Base: tlpCheckInterval, Spread: 0.2, Min: tlpCheckInterval / 2}, func(context.Context) bool {
+			delay = tlpCheckInterval
+		} else if inflight > 0 {
+			delay = tlpCheckInterval * 2
+		} else {
+			delay = bc.tlpEvery(idleLoopSleep)
+		}
+		timer := time.NewTimer(stealth.Jitter(stealth.JitterSpec{
+			Base: delay, Spread: 0.2, Min: delay / 2, Max: delay,
+		}))
 		select {
 		case <-bc.closed:
-			return false
+			timer.Stop()
+			return
 		case <-bc.failed:
-			return false
+			timer.Stop()
+			return
 		case <-bc.ctx.Done():
-		default:
+			timer.Stop()
+			return
+		case <-bc.tlpSignal:
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+		case <-idleChanges:
+			idleChanges = bc.idleWake()
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			continue
+		case <-timer.C:
 		}
 		bc.checkSpeculativeTLP()
-		return true
-	})
+	}
 }
 
 func (bc *BondConn) checkSpeculativeTLP() {
 	now := time.Now()
 	bc.sentMu.Lock()
-	headSeq := bc.sentAck
-	entry, ok := bc.unacked[headSeq]
-	if !ok || entry == nil || entry.sacked || entry.retransmitted || entry.sf == nil || entry.sentAt.IsZero() || len(entry.data) == 0 {
-		bc.sentMu.Unlock()
-		return
-	}
-	origSF := entry.sf
-	sentAt := entry.sentAt
-	age := now.Sub(sentAt)
-	reorderSpan := 0
-	if bc.highestSackedSeq > headSeq {
-		reorderSpan = int(bc.highestSackedSeq - headSeq)
-	}
-	rto := bc.sched.rtoFor(origSF)
-
-	overdue := age > rto
-	holPressure := reorderSpan > (bc.maxReorder*65)/100 && age > 50*time.Millisecond
-	if !overdue && !holPressure {
-		bc.sentMu.Unlock()
-		return
-	}
 
 	primaryBytes := bc.totalPrimaryBytes.Load()
 	retransBytes := bc.totalRetransmitBytes.Load()
-	if !overdue && primaryBytes > 0 && float64(retransBytes+int64(entry.size)) > float64(primaryBytes)*tlpOverheadMaxRatio {
-		bc.sentMu.Unlock()
-		return
-	}
+	overBudget := primaryBytes > 0 &&
+		float64(retransBytes) >= float64(primaryBytes)*tlpOverheadMaxRatio
 
-	fastSF := bc.sched.pickFastest(origSF)
-	if fastSF == nil {
-		fastSF = bc.sched.pickFastest(nil)
+	start := bc.sentAck
+	end := bc.highestSackedSeq
+	if end < start {
+		end = start
 	}
-	if fastSF == nil {
-		bc.sentMu.Unlock()
-		return
+	limit := start + maxTLPCandidates
+	if limit < start || limit > end+1 {
+		limit = end + 1
 	}
-	if holPressure && !overdue {
-		origSRTT, _, _, _ := origSF.metrics.rttStats(now)
-		fastSRTT, _, _, _ := fastSF.metrics.rttStats(now)
-		remOrig := origSRTT/2 - age
-		if remOrig <= fastSRTT/2 {
-			bc.sentMu.Unlock()
-			return
+	type hedge struct {
+		seq    uint32
+		data   []byte
+		epoch  uint32
+		origSF *subflow
+		byAge  bool
+	}
+	var hedges []hedge
+	for seq := start; seq < limit; seq++ {
+		entry, ok := bc.unacked[seq]
+		if !ok || entry == nil || entry.sacked || entry.retransmitted ||
+			entry.sf == nil || entry.sentAt.IsZero() || len(entry.data) == 0 {
+			continue
+		}
+		origSF := entry.sf
+		age := now.Sub(entry.sentAt)
+		rto := bc.sched.rtoFor(origSF)
+		overdue := age > rto
+
+		byAge := false
+		if !overdue && origSF.metrics.lossRate() <= hedgeLossCeiling {
+			srtt, rttvar, minRTT, samples := origSF.metrics.rttStats(now)
+			if samples > 0 {
+				hedgeAfter := time.Duration(float64(minRTT) * hedgeAfterFactor)
+
+				if floor := srtt + rttvar; hedgeAfter < floor {
+					hedgeAfter = floor
+				}
+				if hedgeAfter > 0 && age > hedgeAfter {
+					byAge = true
+				}
+			}
+		}
+
+		reorderSpan := 0
+		if bc.highestSackedSeq > seq {
+			reorderSpan = int(bc.highestSackedSeq - seq)
+		}
+		holPressure := seq == bc.sentAck &&
+			reorderSpan > (bc.maxReorder*65)/100 && age > 50*time.Millisecond
+		if !overdue && !holPressure && !byAge {
+			continue
+		}
+
+		if !overdue && overBudget {
+			continue
+		}
+		if overBudget && seq != bc.sentAck {
+			continue
+		}
+		hedges = append(hedges, hedge{
+			seq: seq, data: entry.data, epoch: bc.sendEpoch.Load(),
+			origSF: origSF, byAge: byAge,
+		})
+		entry.retransmitted = true
+		entry.sentAt = now
+		bc.sched.RecordLoss(origSF)
+		if len(hedges) >= maxTLPHedges {
+			break
 		}
 	}
-
-	entry.retransmitted = true
-	data := entry.data
-	epoch := bc.sendEpoch.Load()
 	bc.sentMu.Unlock()
 
-	bc.spawnTracked(func() {
-		bc.sendChunk(fastSF, queuedChunk{seq: headSeq, data: data, kind: chunkRetransmit, epoch: epoch})
-	})
+	if len(hedges) == 0 {
+		return
+	}
+	for _, h := range hedges {
+		fastSF := bc.sched.pickFastest(h.origSF)
+		if fastSF == nil {
+			fastSF = bc.sched.pickFastest(nil)
+		}
+		if fastSF == nil {
+			return
+		}
+		if h.byAge {
+			bc.totalHedgeBytes.Add(int64(len(h.data)))
+			bc.hedgeCount.Add(1)
+		}
+		h := h
+		bc.spawnTracked(func() {
+			bc.sendChunk(fastSF, queuedChunk{seq: h.seq, data: h.data, kind: chunkRetransmit, epoch: h.epoch})
+		})
+	}
 	bc.signalSched()
 	bc.signalSendWindow()
+}
+
+func (bc *BondConn) HedgeBytes() int64 {
+	if bc == nil {
+		return 0
+	}
+	return bc.totalHedgeBytes.Load()
+}
+
+func (bc *BondConn) HedgeCount() int64 {
+	if bc == nil {
+		return 0
+	}
+	return bc.hedgeCount.Load()
+}
+
+type Metrics struct {
+	Tubes           []SubflowSnapshot
+	HedgeBytes      int64
+	HedgeCount      int64
+	RetransmitBytes int64
+}
+
+func (bc *BondConn) Metrics() Metrics {
+	if bc == nil {
+		return Metrics{}
+	}
+	return Metrics{
+		Tubes:           bc.sched.Snapshot(),
+		HedgeBytes:      bc.totalHedgeBytes.Load(),
+		HedgeCount:      bc.hedgeCount.Load(),
+		RetransmitBytes: bc.totalRetransmitBytes.Load(),
+	}
 }
 
 func (bc *BondConn) handleNack(seqs []uint32) {
@@ -1826,7 +2166,12 @@ func (bc *BondConn) handleNack(seqs []uint32) {
 		defer bc.wg.Done()
 		defer func() { <-bc.nackWorkers }()
 		now := time.Now()
-		retransmitted := 0
+		type retransmit struct {
+			seq   uint32
+			data  []byte
+			epoch uint32
+		}
+		batch := make([]retransmit, 0, len(seqs))
 		for _, seq := range seqs {
 			if bc.terminalErr() != nil || bc.isClosed() || bc.ctx.Err() != nil {
 				return
@@ -1845,24 +2190,77 @@ func (bc *BondConn) handleNack(seqs []uint32) {
 					bc.sentMu.Unlock()
 					continue
 				}
+
+				if now.Sub(sentAt) > 2*bc.sched.rtoFor(origSF) {
+					bc.sched.Quarantine(origSF, stragglerQuarantine)
+				}
+			}
+
+			if entry.retransmitted && !sentAt.IsZero() {
+				gap := bc.sched.rtoFor(origSF) / 2
+				if gap < minRetransmitGap {
+					gap = minRetransmitGap
+				}
+				if now.Sub(sentAt) < gap {
+					bc.sentMu.Unlock()
+					continue
+				}
 			}
 			entry.retransmitted = true
+			entry.sentAt = now
+			if origSF != nil {
+				bc.sched.RecordLoss(origSF)
+			}
 			data := entry.data
 			epoch := bc.sendEpoch.Load()
 			bc.sentMu.Unlock()
+			batch = append(batch, retransmit{seq: seq, data: data, epoch: epoch})
+		}
+		if len(batch) == 0 {
+			return
+		}
 
-			sf := bc.sched.pickFastest(origSF)
-			if sf == nil {
-				sf = bc.sched.pickControl()
-			}
-			if sf == nil {
+		workers := len(batch)
+		if workers > maxRetransmitWorkers {
+			workers = maxRetransmitWorkers
+		}
+		if workers < 1 {
+			workers = 1
+		}
+		work := make(chan retransmit)
+		var wg sync.WaitGroup
+		for i := 0; i < workers; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for item := range work {
+					if bc.terminalErr() != nil || bc.isClosed() || bc.ctx.Err() != nil {
+						return
+					}
+					sf := bc.sched.pickDelayAware(len(item.data), bc.maxReorder, false)
+					if sf == nil {
+						sf = bc.sched.pickControl()
+					}
+					if sf == nil {
+						return
+					}
+					bc.sendChunk(sf, queuedChunk{seq: item.seq, data: item.data, kind: chunkRetransmit, epoch: item.epoch})
+				}
+			}()
+		}
+		for _, item := range batch {
+			select {
+			case work <- item:
+			case <-bc.ctx.Done():
+				close(work)
+				wg.Wait()
 				return
 			}
-			bc.sendChunk(sf, queuedChunk{seq: seq, data: data, kind: chunkRetransmit, epoch: epoch})
-			retransmitted++
 		}
-		if retransmitted > 0 && bc.logger != nil {
-			bc.logger.Debug("bond: retransmitted ", retransmitted, " chunks after nack")
+		close(work)
+		wg.Wait()
+		if len(batch) > 0 && bc.logger != nil {
+			bc.logger.Debug("bond: retransmitted ", len(batch), " chunks after nack")
 		}
 		bc.signalSched()
 		bc.signalSendWindow()
@@ -1983,6 +2381,8 @@ func (bc *BondConn) WriteContext(ctx context.Context, p []byte) (int, error) {
 	default:
 	}
 
+	idle.Observe(int64(len(p)), 0)
+
 	total := 0
 
 	for len(p) > 0 {
@@ -2020,7 +2420,7 @@ func (bc *BondConn) enqueue(ctx context.Context, chunk queuedChunk, deadline tim
 		return bc.enqueueFirst(ctx, chunk, deadline)
 	}
 	if len(chunk.data) <= smallDatagramBytes {
-		if sf := bc.sched.pickFastestFitting(len(chunk.data)); sf != nil {
+		if sf := bc.sched.pickFastestFittingLive(len(chunk.data)); sf != nil {
 			if chunk.kind == chunkPrimary {
 				sf.queuedBytes.Add(int64(len(chunk.data)))
 			}
@@ -2277,9 +2677,11 @@ func (bc *BondConn) statsLoop() {
 			return
 		case <-ticker.C:
 		}
-		if bc.logger == nil {
+		if bc.logger == nil || bc.idleState() != idle.Active {
+
 			continue
 		}
+
 		snaps := bc.sched.Snapshot()
 		parts := make([]string, 0, len(snaps))
 		for _, s := range snaps {
@@ -2292,12 +2694,16 @@ func (bc *BondConn) statsLoop() {
 				tag = " cold"
 			}
 			parts = append(parts, fmt.Sprintf(
-				"%s{q=%d/%d rate=%dB/s bw=%dB/s rtt=%dms inflight=%dB%s}",
+				"%s{q=%d/%d rate=%dB/s bw=%dB/s rtt=%dms loss=%.1f%% penalty=%.2f inflight=%dB%s}",
 				s.Name, s.QueueLen, s.QueueCap, rate, s.BandwidthBps,
-				s.SRTT.Milliseconds(), s.InflightBytes, tag,
+				s.SRTT.Milliseconds(), s.LossRate*100, s.StragglerPenalty,
+				s.InflightBytes, tag,
 			))
 		}
-		bc.logger.Info("bond[stats] ", joinStrings(parts, " "), " unacked=", bc.unackedCount())
+		bc.logger.Debug("bond[stats] ", joinStrings(parts, " "),
+			" unacked=", bc.unackedCount(),
+			" hedge=", bc.HedgeBytes(), "B/", bc.HedgeCount(),
+			" retrans=", bc.totalRetransmitBytes.Load(), "B")
 	}
 }
 

@@ -18,6 +18,7 @@ import (
 	"github.com/minio/minio-go/v7"
 	"github.com/minio/minio-go/v7/pkg/credentials"
 
+	"github.com/Esteviredzu/shampoore/internal/idle"
 	"github.com/Esteviredzu/shampoore/internal/logging"
 	"github.com/Esteviredzu/shampoore/internal/net/stealth"
 	"github.com/Esteviredzu/shampoore/internal/net/utlsdial"
@@ -453,7 +454,10 @@ func (p *Pipe) purgeStale(ctx context.Context) {
 func (p *Pipe) deleteLoop(ctx context.Context) {
 	defer p.wg.Done()
 
-	stealth.RunJitterLoop(ctx, stealth.JitterSpec{Base: pendingDeleteInterval, Spread: 0.2, Min: 400 * time.Millisecond, Max: time.Second}, func(ctx context.Context) bool {
+	stealth.RunJitterLoopWakeDynamic(ctx, func() stealth.JitterSpec {
+		base := deleteEvery()
+		return stealth.JitterSpec{Base: base, Spread: 0.2, Min: base * 4 / 5, Max: base}
+	}, p.pollWake, func(ctx context.Context) bool {
 		select {
 		case <-p.deadCh:
 			return false
@@ -533,6 +537,8 @@ func (p *Pipe) SendMessage(ctx context.Context, data []byte, _ string) error {
 	select {
 	case p.sendCh <- msg:
 		p.lastWrite.Store(time.Now().UnixNano())
+
+		idle.Observe(int64(len(cp)), 0)
 		select {
 		case p.pollWake <- struct{}{}:
 		default:
@@ -570,6 +576,7 @@ func (p *Pipe) ReceiveMessage(ctx context.Context) ([]byte, error) {
 		if !ok {
 			return nil, io.EOF
 		}
+		idle.Observe(0, int64(len(data)))
 		return data, nil
 	}
 }
@@ -709,6 +716,54 @@ const maxPollBackoff = 3 * time.Second
 
 var idleRescanInterval = 2 * time.Second
 
+const (
+	idlePollDelay      = 2 * time.Second
+	deepIdlePollDelay  = 10 * time.Second
+	idleRescanDelay    = 30 * time.Second
+	deepIdleRescan     = 60 * time.Second
+	idleDeleteInterval = 10 * time.Second
+)
+
+func pollDelayFor(current time.Duration) time.Duration {
+	if current < 0 {
+		current = 0
+	}
+	switch idle.CurrentState() {
+	case idle.Idle:
+		if idlePollDelay > current {
+			return idlePollDelay
+		}
+	case idle.DeepIdle:
+		if deepIdlePollDelay > current {
+			return deepIdlePollDelay
+		}
+	}
+	return current
+}
+
+func rescanEvery() time.Duration {
+	switch idle.CurrentState() {
+	case idle.Idle:
+		if idleRescanDelay > idleRescanInterval {
+			return idleRescanDelay
+		}
+	case idle.DeepIdle:
+		if deepIdleRescan > idleRescanInterval {
+			return deepIdleRescan
+		}
+	}
+	return idleRescanInterval
+}
+
+func deleteEvery() time.Duration {
+	if idle.CurrentState() >= idle.Idle {
+		if idleDeleteInterval > pendingDeleteInterval {
+			return idleDeleteInterval
+		}
+	}
+	return pendingDeleteInterval
+}
+
 func nextPollDelay(cur, base, max time.Duration) time.Duration {
 	if base <= 0 {
 		base = 10 * time.Millisecond
@@ -741,6 +796,10 @@ func (p *Pipe) receiveLoop(ctx context.Context) {
 		if p.idleHead(lastProgress) {
 			p.rescanReadHead()
 		}
+		if idle.CurrentState() == idle.DeepIdle && !sawTraffic && p.pendingDeleteEmpty() {
+
+			return true
+		}
 		delivered := p.pollOnce(ctx)
 		if delivered > 0 {
 			sawTraffic = true
@@ -762,10 +821,21 @@ func (p *Pipe) receiveLoop(ctx context.Context) {
 	}
 
 	stealth.RunJitterLoopWakeDynamic(ctx, func() stealth.JitterSpec {
-		if base >= 800*time.Millisecond {
-			return stealth.JitterSpec{Base: delay, Spread: 0.2, Min: base, Max: 3 * time.Second}
+		cur := delay
+		if idle.CurrentState() >= idle.Idle {
+			cur = pollDelayFor(cur)
 		}
-		return stealth.JitterSpec{Base: base, Min: base, Max: base}
+		if base >= 800*time.Millisecond {
+			max := maxPollBackoff
+			if idle.CurrentState() >= idle.Idle {
+
+				if cur+cur/2 > max {
+					max = cur + cur/2
+				}
+			}
+			return stealth.JitterSpec{Base: cur, Spread: 0.2, Min: cur, Max: max}
+		}
+		return stealth.JitterSpec{Base: cur, Min: cur, Max: cur}
 	}, p.pollWake, func(ctx context.Context) bool {
 		select {
 		case <-p.deadCh:
@@ -779,16 +849,24 @@ func (p *Pipe) receiveLoop(ctx context.Context) {
 	})
 }
 
+func (p *Pipe) pendingDeleteEmpty() bool {
+	p.deferMu.Lock()
+	empty := len(p.pendingDelete) == 0
+	p.deferMu.Unlock()
+	return empty
+}
+
 func (p *Pipe) idleHead(lastProgress time.Time) bool {
 	p.headMu.Lock()
 	hasHead := p.lastKey != ""
 	p.headMu.Unlock()
-	if !hasHead || time.Since(lastProgress) < idleRescanInterval {
+	window := rescanEvery()
+	if !hasHead || time.Since(lastProgress) < window {
 		return false
 	}
 
 	if last := p.lastWrite.Load(); last != 0 {
-		if time.Since(time.Unix(0, last)) < idleRescanInterval {
+		if time.Since(time.Unix(0, last)) < window {
 			return false
 		}
 	}

@@ -10,6 +10,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/Esteviredzu/shampoore/internal/idle"
 	"github.com/Esteviredzu/shampoore/internal/logging"
 	"github.com/Esteviredzu/shampoore/internal/multiplexing"
 	"github.com/Esteviredzu/shampoore/internal/multiplexing/tunnel"
@@ -44,6 +45,14 @@ const (
 	bwShareCapFactor = 1.5
 
 	maxTubeShare = 0.6
+
+	stragglerRTTFactor  = 2.5
+	stragglerRTTFastCap = 200 * time.Millisecond
+	stragglerAbsolute   = 400 * time.Millisecond
+
+	stragglerRTTFloor = 40 * time.Millisecond
+
+	lossyErrorRate = 1.0
 )
 
 const defaultSubflowOpenTimeout = 5 * time.Second
@@ -63,6 +72,8 @@ type Config struct {
 
 	UserID     string
 	ExitNodeID string
+
+	Idle *idle.Controller
 }
 
 func DefaultConfig() Config {
@@ -111,6 +122,7 @@ type cachedLayers struct {
 }
 
 type FlowMux struct {
+	subMu    sync.RWMutex
 	subflows []*subflow
 	logger   logging.ContextLogger
 	cfg      Config
@@ -136,6 +148,31 @@ type FlowMux struct {
 
 var _ multiplexing.StreamMultiplexer = (*FlowMux)(nil)
 var _ transport.Telemetry = (*FlowMux)(nil)
+
+func (m *FlowMux) subflowList() []*subflow {
+	m.subMu.RLock()
+	out := make([]*subflow, len(m.subflows))
+	copy(out, m.subflows)
+	m.subMu.RUnlock()
+	return out
+}
+
+func (m *FlowMux) removeSubflow(sf *subflow) bool {
+	if sf == nil {
+		return false
+	}
+	m.subMu.Lock()
+	defer m.subMu.Unlock()
+	for i, cand := range m.subflows {
+		if cand != sf {
+			continue
+		}
+		m.subflows = append(m.subflows[:i], m.subflows[i+1:]...)
+		m.layerCache.Store(nil)
+		return true
+	}
+	return false
+}
 
 func New(
 	transports []transport.Transport,
@@ -168,6 +205,7 @@ func New(
 			FlushJitter:    cfg.FlushJitter,
 			UserID:         cfg.UserID,
 			ExitNodeID:     cfg.ExitNodeID,
+			Idle:           cfg.Idle,
 		})
 		m.subflows = append(m.subflows, &subflow{
 			name:         names[i],
@@ -180,7 +218,7 @@ func New(
 }
 
 func (m *FlowMux) NotifyNetworkChanged() {
-	for _, sf := range m.subflows {
+	for _, sf := range m.subflowList() {
 		if n, ok := sf.transport.(interface{ NotifyNetworkChanged() }); ok {
 			n.NotifyNetworkChanged()
 		}
@@ -210,9 +248,9 @@ func (m *FlowMux) Start(ctx context.Context) error {
 	}
 	m.doneMu.Unlock()
 
-	live := make([]*subflow, 0, len(m.subflows))
+	live := make([]*subflow, 0, len(m.subflowList()))
 	var firstErr error
-	for idx, sf := range m.subflows {
+	for idx, sf := range m.subflowList() {
 		if idx > 0 {
 			select {
 			case <-startCtx.Done():
@@ -262,11 +300,13 @@ func (m *FlowMux) Start(ctx context.Context) error {
 		}
 		return firstErr
 	}
+	m.subMu.Lock()
 	m.subflows = live
+	m.subMu.Unlock()
 	m.stateMu.Lock()
 	defer m.stateMu.Unlock()
 	m.starting = false
-	for _, sf := range m.subflows {
+	for _, sf := range live {
 		m.wg.Add(1)
 		go m.acceptLoop(sf)
 	}
@@ -295,8 +335,9 @@ func (m *FlowMux) Stop(ctx context.Context) error {
 	}
 	m.wg.Wait()
 	var lastErr error
-	for i := len(m.subflows) - 1; i >= 0; i-- {
-		if err := m.subflows[i].mux.Stop(ctx); err != nil {
+	subs := m.subflowList()
+	for i := len(subs) - 1; i >= 0; i-- {
+		if err := subs[i].mux.Stop(ctx); err != nil {
 			lastErr = err
 		}
 	}
@@ -324,11 +365,15 @@ func (m *FlowMux) watchSubflows() {
 
 	ctx := m.ctx
 
-	deadCh := make(chan struct{}, len(m.subflows))
+	type deadEvent struct {
+		sf *subflow
+	}
+	subs := m.subflowList()
+	deadCh := make(chan deadEvent, len(subs))
 	var watchers sync.WaitGroup
 	defer watchers.Wait()
 	monitored := 0
-	for _, sf := range m.subflows {
+	for _, sf := range subs {
 		if sf == nil || sf.mux == nil {
 			continue
 		}
@@ -337,18 +382,19 @@ func (m *FlowMux) watchSubflows() {
 			continue
 		}
 		monitored++
+		sf := sf
 		watchers.Add(1)
-		go func(done <-chan struct{}) {
+		go func() {
 			defer watchers.Done()
 			select {
 			case <-done:
 				select {
-				case deadCh <- struct{}{}:
+				case deadCh <- deadEvent{sf: sf}:
 				default:
 				}
 			case <-ctx.Done():
 			}
-		}(done)
+		}()
 	}
 	if monitored == 0 {
 		return
@@ -359,8 +405,13 @@ func (m *FlowMux) watchSubflows() {
 		select {
 		case <-ctx.Done():
 			return
-		case <-deadCh:
+		case ev := <-deadCh:
 			remaining--
+
+			if m.removeSubflow(ev.sf) && m.logger != nil {
+				m.logger.Warn("flowmux: subflow ", ev.sf.name,
+					" terminated; removed from rotation (", remaining+1, " left)")
+			}
 			if remaining > 0 {
 				continue
 			}
@@ -372,6 +423,47 @@ func (m *FlowMux) watchSubflows() {
 			return
 		}
 	}
+}
+
+type IdleStats struct {
+	State     string `json:"idle_state"`
+	IdleFor   string `json:"idle_for"`
+	IdleForMs int64  `json:"idle_for_ms"`
+	ScreenOff bool   `json:"screen_off"`
+}
+
+func (m *FlowMux) IdleStats() IdleStats {
+	ctl := m.cfg.Idle
+	if ctl == nil {
+		ctl = idle.Current()
+	}
+	snap := ctl.Snapshot()
+	return IdleStats{
+		State:     snap.State.String(),
+		IdleFor:   snap.QuietFor.Round(time.Second).String(),
+		IdleForMs: snap.QuietFor.Milliseconds(),
+		ScreenOff: snap.ScreenOff,
+	}
+}
+
+func (m *FlowMux) ActiveStreams() int {
+	total := 0
+	for _, sf := range m.subflowList() {
+		if sf.mux != nil {
+			total += sf.mux.ActiveStreams()
+		}
+	}
+	return total
+}
+
+func (m *FlowMux) QueuedBytes() int64 {
+	var total int64
+	for _, sf := range m.subflowList() {
+		if sf.mux != nil {
+			total += sf.mux.QueuedBytes()
+		}
+	}
+	return total
 }
 
 func (m *FlowMux) WalkLayers() []transport.Layer {
@@ -387,7 +479,7 @@ func (m *FlowMux) WalkLayers() []transport.Layer {
 func (m *FlowMux) walkLayers() []transport.Layer {
 	var appSent, appRecv int64
 	var wires []transport.Layer
-	for _, sf := range m.subflows {
+	for _, sf := range m.subflowList() {
 		for _, l := range sf.mux.WalkLayers() {
 			switch l.Kind {
 			case "mux":
@@ -412,7 +504,8 @@ func (m *FlowMux) walkLayers() []transport.Layer {
 }
 
 func (m *FlowMux) OpenStream(ctx context.Context, meta map[string]any) (multiplexing.Stream, error) {
-	if len(m.subflows) == 0 {
+	subs := m.subflowList()
+	if len(subs) == 0 {
 		return nil, fmt.Errorf("flowmux: no subflow")
 	}
 
@@ -420,7 +513,7 @@ func (m *FlowMux) OpenStream(ctx context.Context, meta map[string]any) (multiple
 	if timeout <= 0 {
 		timeout = defaultSubflowOpenTimeout
 	}
-	tried := make(map[*subflow]struct{}, len(m.subflows))
+	tried := make(map[*subflow]struct{}, len(subs))
 	var lastErr error
 	for {
 		sf := m.pickSubflowExcluding(tried)
@@ -456,6 +549,9 @@ func (m *FlowMux) OpenStream(ctx context.Context, meta map[string]any) (multiple
 		}
 	}
 	if lastErr == nil {
+		if m.allCoolingDown(time.Now().UnixNano()) {
+			return nil, fmt.Errorf("flowmux: every subflow is in failure cooldown")
+		}
 		lastErr = fmt.Errorf("flowmux: no healthy subflow")
 	}
 	return nil, fmt.Errorf("flowmux: open failed on all subflows: %w", lastErr)
@@ -469,13 +565,30 @@ func (m *FlowMux) pickSubflowExcluding(tried map[*subflow]struct{}) *subflow {
 	if _, dup := tried[sf]; !dup {
 		return sf
 	}
-	for _, cand := range m.latencyAwareCandidates(m.candidates(time.Now().UnixNano())) {
+	now := time.Now().UnixNano()
+
+	healthy := m.latencyAwareCandidates(m.candidates(now))
+	for _, cand := range healthy {
 		if _, dup := tried[cand]; dup {
 			continue
 		}
 		return cand
 	}
-	for _, cand := range m.subflows {
+
+	allTried := true
+	for _, cand := range healthy {
+		if _, dup := tried[cand]; !dup {
+			allTried = false
+			break
+		}
+	}
+	if !allTried {
+		return nil
+	}
+	for _, cand := range m.subflowList() {
+		if cand.failUntil.Load() > now {
+			continue
+		}
 		if _, dup := tried[cand]; !dup {
 			return cand
 		}
@@ -503,8 +616,20 @@ type wrappedStream struct {
 
 func (w *wrappedStream) Read(p []byte) (int, error) {
 	n, err := w.Stream.Read(p)
+	if n > 0 {
+
+		idle.Observe(0, int64(n))
+	}
 	if err != nil && w.closed.CompareAndSwap(false, true) {
 		w.sf.active.Add(-1)
+	}
+	return n, err
+}
+
+func (w *wrappedStream) Write(p []byte) (int, error) {
+	n, err := w.Stream.Write(p)
+	if n > 0 {
+		idle.Observe(int64(n), 0)
 	}
 	return n, err
 }
@@ -571,14 +696,14 @@ func (m *FlowMux) pickSubflow() *subflow {
 	candidates := m.latencyAwareCandidates(m.candidates(now))
 	n := len(candidates)
 	if n == 0 {
-		if len(m.subflows) == 0 {
-			if m.logger != nil {
+		if m.logger != nil {
+			if m.allCoolingDown(now) {
+				m.logger.Warn("flowmux: every subflow is in failure cooldown")
+			} else {
 				m.logger.Warn("flowmux: no subflows configured")
 			}
-			return nil
 		}
-		candidates = append([]*subflow(nil), m.subflows...)
-		n = len(candidates)
+		return nil
 	}
 	if n == 1 {
 		candidates[0].totalOpened.Add(1)
@@ -629,20 +754,29 @@ func (m *FlowMux) pickBalanced(candidates []*subflow, count uint32) *subflow {
 	}
 	n := len(candidates)
 
-	weights := make([]float64, n)
+	var totalActive int64
+	for _, sf := range candidates {
+		totalActive += sf.active.Load() + sf.inflight.Load()
+	}
+	avgActive := float64(totalActive) / float64(n)
+	if avgActive < 1 {
+		avgActive = 1
+	}
+
+	scores := make([]float64, n)
 	median := make([]float64, 0, n)
 	for i, sf := range candidates {
-		bw := float64(sf.throughput.Load())
-		if bw < float64(coldStartFloor) {
-			bw = float64(coldStartFloor)
+		score := sf.compositeScore(avgActive)
+		if score < 1 {
+			score = 1
 		}
-		weights[i] = bw
-		median = append(median, bw)
+		scores[i] = score
+		median = append(median, score)
 	}
 	slices.Sort(median)
-	capacityCap := median[len(median)/2] * bwShareCapFactor
-	if capacityCap < float64(coldStartFloor) {
-		capacityCap = float64(coldStartFloor)
+	scoreCap := median[len(median)/2] * bwShareCapFactor
+	if scoreCap < 1 {
+		scoreCap = 1
 	}
 
 	start := int(count-1) % n
@@ -650,9 +784,9 @@ func (m *FlowMux) pickBalanced(candidates []*subflow, count uint32) *subflow {
 	bestScore := math.MaxFloat64
 	for off := 0; off < n; off++ {
 		i := (start + off) % n
-		weight := weights[i]
-		if weight > capacityCap {
-			weight = capacityCap
+		weight := scores[i]
+		if weight > scoreCap {
+			weight = scoreCap
 		}
 		load := float64(candidates[i].active.Load()+candidates[i].inflight.Load()) + 1
 		score := load / weight
@@ -694,39 +828,67 @@ func (m *FlowMux) trimOverloaded(candidates []*subflow) []*subflow {
 }
 
 func (m *FlowMux) candidates(now int64) []*subflow {
-	alive := make([]*subflow, 0, len(m.subflows))
-	for _, sf := range m.subflows {
+	subs := m.subflowList()
+	alive := make([]*subflow, 0, len(subs))
+	for _, sf := range subs {
 		if sf.failUntil.Load() > now {
 			continue
 		}
 		alive = append(alive, sf)
 	}
-	if len(alive) == 0 {
-		return append([]*subflow(nil), m.subflows...)
-	}
 	return alive
+}
+
+func (m *FlowMux) allCoolingDown(now int64) bool {
+	subs := m.subflowList()
+	if len(subs) == 0 {
+		return false
+	}
+	for _, sf := range subs {
+		if sf.failUntil.Load() <= now {
+			return false
+		}
+	}
+	return true
 }
 
 func (m *FlowMux) latencyAwareCandidates(candidates []*subflow) []*subflow {
 	if len(candidates) == 0 {
-		if len(m.subflows) == 0 {
-			return nil
-		}
-		return append([]*subflow(nil), m.subflows...)
+
+		return nil
 	}
-	fast := false
+	var best time.Duration
 	for _, sf := range candidates {
-		if rtt := sf.rttSnapshot(); rtt > 0 && rtt < fastRTTCutoff {
-			fast = true
-			break
+		rtt := sf.rttSnapshot()
+		if rtt <= 0 || sf.lossySnapshot() {
+			continue
+		}
+		if best == 0 || rtt < best {
+			best = rtt
 		}
 	}
-	if !fast {
+	if best == 0 {
 		return candidates
+	}
+	var threshold time.Duration
+	if best < stragglerRTTFastCap {
+		threshold = time.Duration(float64(best) * stragglerRTTFactor)
+	} else {
+		threshold = stragglerAbsolute
+	}
+	if threshold < best {
+		threshold = best
+	}
+	if threshold < stragglerRTTFloor {
+		threshold = stragglerRTTFloor
 	}
 	filtered := make([]*subflow, 0, len(candidates))
 	for _, sf := range candidates {
-		if rtt := sf.rttSnapshot(); rtt > slowRTTCutoff {
+		if sf.lossySnapshot() {
+			continue
+		}
+		rtt := sf.rttSnapshot()
+		if rtt > 0 && rtt > threshold {
 			continue
 		}
 		filtered = append(filtered, sf)
@@ -754,6 +916,12 @@ func (sf *subflow) rttSnapshot() time.Duration {
 	return sf.medianRTT
 }
 
+func (sf *subflow) lossySnapshot() bool {
+	sf.healthMu.Lock()
+	defer sf.healthMu.Unlock()
+	return sf.errorRate > lossyErrorRate
+}
+
 func (m *FlowMux) sampleLoop() {
 	defer m.wg.Done()
 	ticker := time.NewTicker(m.cfg.SampleInterval)
@@ -768,7 +936,7 @@ func (m *FlowMux) sampleLoop() {
 		}
 
 		now := time.Now()
-		for _, sf := range m.subflows {
+		for _, sf := range m.subflowList() {
 			var sentBytes, recvBytes int64
 			for _, l := range sf.mux.WalkLayers() {
 				if l.Kind == "mux" {
@@ -815,9 +983,10 @@ func (m *FlowMux) logThroughputs(inProbe bool) {
 	if inProbe {
 		tag = "PROBE"
 	}
+	subs := m.subflowList()
 	var totalStreams uint64
 	var totalBytes int64
-	for _, sf := range m.subflows {
+	for _, sf := range subs {
 		totalStreams += sf.totalOpened.Load()
 		for _, l := range sf.mux.WalkLayers() {
 			if l.Kind == "mux" {
@@ -828,15 +997,15 @@ func (m *FlowMux) logThroughputs(inProbe bool) {
 	}
 
 	var maxTP int64
-	for _, sf := range m.subflows {
+	for _, sf := range subs {
 		if tp := sf.throughput.Load(); tp > maxTP {
 			maxTP = tp
 		}
 	}
 	threshold := maxTP * fastThresholdNum / fastThresholdDen
 
-	parts := make([]string, len(m.subflows))
-	for i, sf := range m.subflows {
+	parts := make([]string, len(subs))
+	for i, sf := range subs {
 		var bSent, bRecv int64
 		for _, l := range sf.mux.WalkLayers() {
 			if l.Kind == "mux" {
