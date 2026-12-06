@@ -375,6 +375,9 @@ func (s *scheduler) anyAliveFits(chunkSize int) bool {
 		if sf.deadUntil.Load() > now {
 			continue
 		}
+		if sf.degraded() {
+			continue
+		}
 		if sf.fits(chunkSize) {
 			return true
 		}
@@ -649,6 +652,18 @@ func (s *scheduler) MarkGone(sf *subflow) {
 	sf.confirmed.Store(false)
 }
 
+func (sf *subflow) degraded() bool {
+	if sf == nil {
+		return false
+	}
+	tube := sf.loadTube()
+	if tube == nil {
+		return false
+	}
+	d, ok := tube.(interface{ Degraded() bool })
+	return ok && d.Degraded()
+}
+
 func (s *scheduler) pickNonFull(exclude *subflow, preferConfirmed bool) *subflow {
 	return s.pick(exclude, nil, preferConfirmed)
 }
@@ -693,6 +708,9 @@ func (s *scheduler) scan(subs []*subflow, start int, skipOne *subflow, skipSet m
 			}
 		}
 		if sf.deadUntil.Load() > nowNs {
+			continue
+		}
+		if sf.degraded() {
 			continue
 		}
 		if filter == scanConfirmed && !sf.confirmed.Load() {
@@ -882,6 +900,9 @@ func hasMeasuredSubflow(subs []*subflow, now time.Time, nowNs int64) bool {
 		if sf.deadUntil.Load() > nowNs {
 			continue
 		}
+		if sf.degraded() {
+			continue
+		}
 		if _, _, _, samples := sf.metrics.rttStats(now); samples > 0 {
 			return true
 		}
@@ -912,6 +933,9 @@ func (s *scheduler) pickDelayAwarePass(subs []*subflow, now time.Time, nowNs int
 		if sf.deadUntil.Load() > nowNs {
 			continue
 		}
+		if sf.degraded() {
+			continue
+		}
 		srtt, _, _, rttSamples := sf.metrics.rttStats(now)
 		if rttSamples > 0 && (fastSRTT == 0 || srtt < fastSRTT) {
 			fastSRTT = srtt
@@ -920,6 +944,9 @@ func (s *scheduler) pickDelayAwarePass(subs []*subflow, now time.Time, nowNs int
 
 	for _, sf := range subs {
 		if sf.deadUntil.Load() > nowNs {
+			continue
+		}
+		if sf.degraded() {
 			continue
 		}
 		if filter == scanConfirmed && !sf.confirmed.Load() {
@@ -1099,6 +1126,9 @@ func (s *scheduler) pickFastest(exclude *subflow) *subflow {
 			if sf.deadUntil.Load() > nowNs {
 				continue
 			}
+			if sf.degraded() {
+				continue
+			}
 			if pass == 0 && !sf.confirmed.Load() {
 				continue
 			}
@@ -1128,6 +1158,9 @@ func (s *scheduler) pickFastestFittingLive(chunkSize int) *subflow {
 		var bestRTT time.Duration
 		for _, sf := range subs {
 			if sf.deadUntil.Load() > nowNs {
+				continue
+			}
+			if sf.degraded() {
 				continue
 			}
 
@@ -1217,6 +1250,9 @@ func (s *scheduler) pickControl() *subflow {
 		for i := 0; i < len(subs); i++ {
 			sf := subs[(start+i)%len(subs)]
 			if sf.deadUntil.Load() > now {
+				continue
+			}
+			if sf.degraded() {
 				continue
 			}
 			if pass == 0 && !sf.confirmed.Load() {

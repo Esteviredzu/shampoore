@@ -4,8 +4,11 @@ import (
 	"context"
 	"errors"
 	"io"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/Esteviredzu/shampoore/internal/transport"
 )
 
 type linkedTransport struct {
@@ -250,8 +253,15 @@ func TestOpenStreamToleratesSlowOpenAck(t *testing.T) {
 	}
 }
 
-func TestPingWatchdogFailsSilentSession(t *testing.T) {
-	tr := newFakeTransport()
+type notifyingTransport struct {
+	*fakeTransport
+	notifies atomic.Int32
+}
+
+func (t *notifyingTransport) NotifyNetworkChanged() { t.notifies.Add(1) }
+
+func TestPingWatchdogResetsSilentSession(t *testing.T) {
+	tr := &notifyingTransport{fakeTransport: newFakeTransport()}
 	failed := make(chan error, 1)
 	cfg := Config{
 		FlushThreshold: 4096,
@@ -273,14 +283,33 @@ func TestPingWatchdogFailsSilentSession(t *testing.T) {
 	}
 	defer func() { _ = m.Stop(context.Background()) }()
 
+	stream, err := m.OpenStream(ctx, map[string]any{"host": "example.com", "port": 443})
+	if err != nil {
+		t.Fatalf("open stream: %v", err)
+	}
+	defer stream.Close()
+
 	m.peerModern.Store(true)
+
+	if err := stream.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
+		t.Fatalf("set read deadline: %v", err)
+	}
+	buf := make([]byte, 16)
+	if _, err := stream.Read(buf); !errors.Is(err, transport.ErrTransportReset) {
+		t.Fatalf("stream read after a silent peer = %v, want ErrTransportReset", err)
+	}
 
 	select {
 	case err := <-failed:
-		if err == nil {
-			t.Fatal("watchdog reported a nil error")
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("silent session was not failed by the ping watchdog")
+		t.Fatalf("silent peer reported a fatal session error: %v", err)
+	case <-time.After(200 * time.Millisecond):
+	}
+	select {
+	case <-m.Done():
+		t.Fatal("silent peer closed the multiplexer")
+	default:
+	}
+	if tr.notifies.Load() == 0 {
+		t.Fatal("silent peer did not ask the transport to reconnect")
 	}
 }

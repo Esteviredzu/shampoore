@@ -3,6 +3,7 @@ package flowmux
 import (
 	"context"
 	"errors"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -249,4 +250,34 @@ func TestCandidatesNeverReturnACoolingDownTube(t *testing.T) {
 	if _, err := m.OpenStream(ctx, map[string]any{}); err == nil {
 		t.Fatal("OpenStream succeeded on a cooling-down tube")
 	}
+}
+
+type degradedTransport struct {
+	fakeTransport
+	degraded atomic.Bool
+}
+
+func (d *degradedTransport) Degraded() bool { return d.degraded.Load() }
+
+func TestCandidatesSkipDegradedSubflow(t *testing.T) {
+	bad := &degradedTransport{}
+	m := testFlowMux(t, []transport.Transport{bad, fakeTransport{}}, []string{"degraded", "healthy"})
+	bad.degraded.Store(true)
+
+	now := time.Now().UnixNano()
+	got := m.candidates(now)
+	if len(got) != 1 || got[0].name != "healthy" {
+		t.Fatalf("candidates = %v, want only the healthy subflow", subflowNames(got))
+	}
+	if sf := m.pickSubflow(); sf == nil || sf.name != "healthy" {
+		t.Fatalf("pickSubflow = %v, want healthy", sf)
+	}
+}
+
+func subflowNames(subs []*subflow) []string {
+	out := make([]string, len(subs))
+	for i, sf := range subs {
+		out[i] = sf.name
+	}
+	return out
 }

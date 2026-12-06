@@ -140,6 +140,8 @@ func runFakeTUN(ctx context.Context, _ int, _ int) (<-chan error, error) {
 func resetMobileState(t *testing.T) {
 	t.Helper()
 	StopClient()
+	cancelPendingNetworkChange()
+	networkChangeDebounce = 0
 
 	stateMu.Lock()
 	state = StateIdle
@@ -174,6 +176,9 @@ func resetMobileState(t *testing.T) {
 	healthProbeInterval = 30 * time.Second
 	healthReconnectMax = 30 * time.Second
 	healthReconnectMinInterval = 0
+	healthNetworkChangeGrace = 10 * time.Second
+	autoRecoveryMaxAttempts = 0
+	stopRequested.Store(false)
 	exitProbe = func(context.Context, multiplexing.StreamMultiplexer) error { return nil }
 	internetProbe = func(context.Context, multiplexing.StreamMultiplexer) (bool, error) {
 

@@ -247,6 +247,16 @@ func (s *ReliableSession) BytesAcked() int64 {
 	return s.bytesAcked.Load()
 }
 
+func (s *ReliableSession) Degraded() bool {
+	if s == nil || s.pipe == nil {
+		return false
+	}
+	if d, ok := s.pipe.(interface{ Degraded() bool }); ok {
+		return d.Degraded()
+	}
+	return false
+}
+
 func (s *ReliableSession) WalkLayers() []transport.Layer {
 	out := []transport.Layer{{
 		Kind: "transport", Type: "reliable",

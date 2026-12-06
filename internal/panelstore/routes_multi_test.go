@@ -448,3 +448,138 @@ func TestMigrationUpgradesLegacyRoutesTable(t *testing.T) {
 		t.Fatalf("multi route after migration = %+v", multi)
 	}
 }
+
+func TestSingleRouteReusedByBondAndFlowMux(t *testing.T) {
+	store := newTestStore(t)
+	ctx := context.Background()
+	relay := mkRelay(t, store, "relay-multi-reuse", "ws.reuse.example.com")
+	exit := mkExit(t, store, "exit-multi-reuse")
+	singles := mkSingleRoutes(t, store, relay, exit)
+
+	bond, err := store.CreateRoute(ctx, Route{
+		Name:          "reuse-bond",
+		TransportType: TransportMulti,
+		MultiStrategy: MultiStrategyBond,
+		SubRouteIDs:   []int64{singles[0].ID, singles[1].ID},
+		Enabled:       true,
+	})
+	if err != nil {
+		t.Fatalf("create bond reusing a child: %v", err)
+	}
+	flow, err := store.CreateRoute(ctx, Route{
+		Name:          "reuse-flowmux",
+		TransportType: TransportMulti,
+		MultiStrategy: MultiStrategyFlowMux,
+		SubRouteIDs:   []int64{singles[0].ID, singles[2].ID},
+		Enabled:       true,
+	})
+	if err != nil {
+		t.Fatalf("create flowmux reusing the same child: %v", err)
+	}
+
+	parents, err := store.multiRoutesUsing(ctx, singles[0].ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(parents) != 2 {
+		t.Fatalf("shared child parents = %+v, want bond and flowmux", parents)
+	}
+	if parents[0].ID != bond.ID || parents[1].ID != flow.ID {
+		t.Fatalf("shared child parents = %v/%v, want %d/%d", parents[0].ID, parents[1].ID, bond.ID, flow.ID)
+	}
+
+	for _, node := range []Node{relay, exit} {
+		if err := store.ClearNodeNeedsDeploy(ctx, node.ID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	child, err := store.GetRoute(ctx, singles[0].ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	child.Name = "reuse-child-renamed"
+	if _, err := store.UpdateRoute(ctx, child); err != nil {
+		t.Fatalf("update shared child: %v", err)
+	}
+	for _, node := range []Node{relay, exit} {
+		got, err := store.GetNode(ctx, node.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !got.NeedsDeploy {
+			t.Fatalf("node %q was not marked for deploy after a shared child changed", node.Name)
+		}
+	}
+}
+
+func TestDeleteChildSharedBySeveralMultiRoutes(t *testing.T) {
+	store := newTestStore(t)
+	ctx := context.Background()
+	relay := mkRelay(t, store, "relay-multi-reuse-del", "ws.reuse-del.example.com")
+	exit := mkExit(t, store, "exit-multi-reuse-del")
+	singles := mkSingleRoutes(t, store, relay, exit)
+
+	bond, err := store.CreateRoute(ctx, Route{
+		Name:          "reuse-del-bond",
+		TransportType: TransportMulti,
+		MultiStrategy: MultiStrategyBond,
+		SubRouteIDs:   []int64{singles[0].ID, singles[1].ID, singles[2].ID},
+		Enabled:       true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	flow, err := store.CreateRoute(ctx, Route{
+		Name:          "reuse-del-flowmux",
+		TransportType: TransportMulti,
+		MultiStrategy: MultiStrategyFlowMux,
+		SubRouteIDs:   []int64{singles[0].ID, singles[1].ID, singles[2].ID},
+		Enabled:       true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := store.DeleteRoute(ctx, singles[0].ID); err != nil {
+		t.Fatalf("delete child shared by two larger multi routes: %v", err)
+	}
+	for _, id := range []int64{bond.ID, flow.ID} {
+		parent, err := store.GetRoute(ctx, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(parent.SubRouteIDs) != 2 || parent.SubRouteIDs[0] != singles[1].ID || parent.SubRouteIDs[1] != singles[2].ID {
+			t.Fatalf("parent %d sub-routes = %v, want %d,%d", id, parent.SubRouteIDs, singles[1].ID, singles[2].ID)
+		}
+	}
+}
+
+func TestDeleteSharedChildBlockedWhenAnyParentWouldDropBelowTwo(t *testing.T) {
+	store := newTestStore(t)
+	ctx := context.Background()
+	relay := mkRelay(t, store, "relay-multi-reuse-guard", "ws.reuse-guard.example.com")
+	exit := mkExit(t, store, "exit-multi-reuse-guard")
+	singles := mkSingleRoutes(t, store, relay, exit)
+
+	if _, err := store.CreateRoute(ctx, Route{
+		Name:          "reuse-guard-two",
+		TransportType: TransportMulti,
+		MultiStrategy: MultiStrategyBond,
+		SubRouteIDs:   []int64{singles[0].ID, singles[1].ID},
+		Enabled:       true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.CreateRoute(ctx, Route{
+		Name:          "reuse-guard-three",
+		TransportType: TransportMulti,
+		MultiStrategy: MultiStrategyFlowMux,
+		SubRouteIDs:   []int64{singles[0].ID, singles[1].ID, singles[2].ID},
+		Enabled:       true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.DeleteRoute(ctx, singles[0].ID); !errors.Is(err, ErrConflict) {
+		t.Fatalf("delete child error = %v, want conflict from the two-child parent", err)
+	}
+}

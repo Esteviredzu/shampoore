@@ -19,6 +19,7 @@ type SideService interface {
 type Runtime struct {
 	Transport    transport.Transport
 	StreamMux    multiplexing.StreamMultiplexer
+	NewMux       func() multiplexing.StreamMultiplexer
 	Provider     Provider
 	BypassHosts  []string
 	ConnectedIPs func() []string

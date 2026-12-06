@@ -261,6 +261,8 @@ func deployableSkipReason(node panelstore.Node, requireDeployed bool) string {
 		return "ssh_host is not configured"
 	case node.Status == panelstore.NodeStatusDeploying:
 		return "deploy is already running"
+	case requireDeployed && node.Status == panelstore.NodeStatusOffline:
+		return "node is offline"
 	case requireDeployed && node.Status != panelstore.NodeStatusDeployed && node.Status != panelstore.NodeStatusOnline:
 		return "node is not deployed yet"
 	}

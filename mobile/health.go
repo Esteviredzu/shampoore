@@ -52,6 +52,8 @@ var (
 
 	healthReconnectMinInterval = 20 * time.Second
 
+	healthNetworkChangeGrace = 10 * time.Second
+
 	exitProbe     = probeExitThroughMux
 	internetProbe = probeInternetThroughMux
 
@@ -221,10 +223,12 @@ func healthStateActiveLocked() bool {
 
 type healthTrigger struct {
 	streamFailure bool
+	networkChange bool
 }
 
 type healthController struct {
 	ctx          context.Context
+	cancel       context.CancelFunc
 	rt           *app.Runtime
 	mux          multiplexing.StreamMultiplexer
 	probe        func(context.Context, multiplexing.StreamMultiplexer) error
@@ -245,6 +249,7 @@ type healthController struct {
 	failures      int
 	backoff       time.Duration
 	lastReconnect time.Time
+	graceUntil    time.Time
 }
 
 func newHealthController(ctx context.Context, rt *app.Runtime, mux multiplexing.StreamMultiplexer) *healthController {
@@ -276,8 +281,10 @@ func newHealthController(ctx context.Context, rt *app.Runtime, mux multiplexing.
 	if rt != nil {
 		reconnect = rt.NotifyNetworkChanged
 	}
+	ctlCtx, ctlCancel := context.WithCancel(ctx)
 	return &healthController{
-		ctx:          ctx,
+		ctx:          ctlCtx,
+		cancel:       ctlCancel,
 		rt:           rt,
 		mux:          mux,
 		probe:        exitProbe,
@@ -307,6 +314,25 @@ func (c *healthController) trigger(t healthTrigger) {
 	case c.triggerCh <- t:
 	default:
 	}
+}
+
+func (c *healthController) stop() {
+	if c == nil || c.cancel == nil {
+		return
+	}
+	c.cancel()
+}
+
+func (c *healthController) inGrace() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return !c.graceUntil.IsZero() && time.Now().Before(c.graceUntil)
+}
+
+func (c *healthController) openGrace() {
+	c.mu.Lock()
+	c.graceUntil = time.Now().Add(healthNetworkChangeGrace)
+	c.mu.Unlock()
 }
 
 func (c *healthController) run() {
@@ -355,6 +381,9 @@ func (c *healthController) run() {
 			c.mu.Lock()
 			c.backoff = c.retryInitial
 			c.mu.Unlock()
+			if trigger.networkChange {
+				c.openGrace()
+			}
 		case <-timerC:
 			timerC = nil
 		}
@@ -407,6 +436,13 @@ func (c *healthController) run() {
 		}
 
 		c.mu.Lock()
+		if !c.graceUntil.IsZero() && time.Now().Before(c.graceUntil) {
+			c.failures = 0
+			c.backoff = c.retryInitial
+			c.mu.Unlock()
+			arm(c.retryInitial)
+			continue
+		}
 		c.failures++
 		failures := c.failures
 		backoff := c.backoff

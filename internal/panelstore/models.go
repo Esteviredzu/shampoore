@@ -15,9 +15,12 @@ const (
 	NodeStatusDeploying = "deploying"
 	NodeStatusDeployed  = "deployed"
 	NodeStatusOnline    = "online"
+	NodeStatusOffline   = "offline"
 	NodeStatusStopped   = "stopped"
 	NodeStatusError     = "error"
 )
+
+const NodeOnlineWindow = 15 * time.Second
 
 var (
 	ErrNotFound = errors.New("panelstore: not found")
@@ -72,7 +75,15 @@ type Node struct {
 	DiskUsedBytes    uint64            `json:"disk_used_bytes"`
 	DiskTotalBytes   uint64            `json:"disk_total_bytes"`
 	LastSeen         time.Time         `json:"last_seen,omitempty"`
+	Online           bool              `json:"online"`
 	UpdatedAt        time.Time         `json:"updated_at"`
+}
+
+func (n Node) IsOnline(now time.Time) bool {
+	if n.LastSeen.IsZero() {
+		return false
+	}
+	return now.Sub(n.LastSeen) <= NodeOnlineWindow
 }
 
 func (n Node) MarshalJSON() ([]byte, error) {
@@ -157,6 +168,7 @@ type RouteNodeView struct {
 	Name        string    `json:"name"`
 	Role        string    `json:"role"`
 	Status      string    `json:"status"`
+	Online      bool      `json:"online"`
 	NeedsDeploy bool      `json:"needs_deploy"`
 	LastError   string    `json:"last_error,omitempty"`
 	UpdatedAt   time.Time `json:"updated_at,omitempty"`

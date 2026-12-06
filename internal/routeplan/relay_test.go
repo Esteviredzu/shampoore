@@ -102,3 +102,50 @@ func TestRelayInstancesSkipMultiAssembledFromSubRoutes(t *testing.T) {
 		t.Fatalf("legacy multi instance = %+v", got)
 	}
 }
+
+func TestRelayInstancesSharedByBondAndFlowMuxAreNotDuplicated(t *testing.T) {
+	relay := panelstore.Node{ID: 1, Name: "relay", IsRelay: true}
+	exit := panelstore.Node{ID: 2, Name: "exit", IsExit: true}
+	nodes := []panelstore.Node{relay, exit}
+	childWS := panelstore.Route{
+		ID: 10, Name: "raw-a", RelayNodeID: relay.ID, ExitNodeID: exit.ID, TransportType: "raw_ws",
+		Transport: []byte(`{"server_url":"wss://ws-a.example.com","password":"a","raw_ws_password":"a"}`), Enabled: true,
+	}
+	childSilo := panelstore.Route{
+		ID: 12, Name: "silo", RelayNodeID: relay.ID, ExitNodeID: exit.ID, TransportType: "silo",
+		Transport: []byte(`{"endpoint":"s3.example.com"}`), Enabled: true,
+	}
+	bond := panelstore.Route{
+		ID: 20, Name: "bond", ExitNodeID: exit.ID, TransportType: "multi", MultiStrategy: "bond",
+		SubRouteIDs: []int64{childWS.ID, childSilo.ID}, Enabled: true,
+	}
+	flow := panelstore.Route{
+		ID: 21, Name: "flowmux", ExitNodeID: exit.ID, TransportType: "multi", MultiStrategy: "flowmux",
+		SubRouteIDs: []int64{childWS.ID, childSilo.ID}, Enabled: true,
+	}
+
+	instances, err := RelayInstances(relay, []panelstore.Route{childWS, childSilo, bond, flow}, nodes, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(instances) != 2 {
+		t.Fatalf("instances = %+v, want one per child route", instances)
+	}
+	for _, instance := range instances {
+		if instance.RouteID == bond.ID || instance.RouteID == flow.ID {
+			t.Fatalf("multi parent %d duplicated a relay instance: %+v", instance.RouteID, instance)
+		}
+	}
+}
+
+func TestMultiParentsListsEveryParentOfSharedChild(t *testing.T) {
+	child := panelstore.Route{ID: 10, Name: "child", Enabled: true}
+	bond := panelstore.Route{ID: 20, Name: "bond", TransportType: "multi", Enabled: true,
+		SubRouteIDs: []int64{child.ID, 11}}
+	flow := panelstore.Route{ID: 21, Name: "flowmux", TransportType: "multi", Enabled: true,
+		SubRouteIDs: []int64{child.ID, 12}}
+	parents := MultiParents([]panelstore.Route{child, bond, flow})
+	if got := parents[child.ID]; len(got) != 2 {
+		t.Fatalf("multi parents = %+v, want bond and flowmux", got)
+	}
+}

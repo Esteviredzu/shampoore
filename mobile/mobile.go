@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Esteviredzu/shampoore/internal/app"
@@ -58,6 +59,10 @@ var (
 )
 
 var startTUNFD = runtime.StartTUNFD
+
+var stopRequested atomic.Bool
+
+var autoRecoveryMaxAttempts = 3
 
 var (
 	statsMu        sync.Mutex
@@ -280,7 +285,9 @@ type clientSession struct {
 	tunMode    bool
 	tunStopped <-chan struct{}
 	fatalCh    chan error
+	tunCh      <-chan error
 	doneCh     chan struct{}
+	logger     logging.ContextLogger
 }
 
 func startClient(source string, mode runMode, vpnFD int, vpnMTU int) string {
@@ -290,6 +297,8 @@ func startClient(source string, mode runMode, vpnFD int, vpnMTU int) string {
 }
 
 func startClientLoad(load func() (*app.Settings, error), mode runMode, vpnFD int, vpnMTU int) string {
+	cancelPendingNetworkChange()
+	stopRequested.Store(false)
 	lifecycleMu.Lock()
 	defer lifecycleMu.Unlock()
 
@@ -378,7 +387,7 @@ func startClientLoad(load func() (*app.Settings, error), mode runMode, vpnFD int
 			msg = "start aborted"
 		}
 		sess.cancel()
-		go monitorRuntime(sess.ctx, sess.gen, sess.rt, sess.mux, sess.detachMux, sess.muxDone, sess.tunStopped, sess.fatalCh, sess.doneCh, nil)
+		go monitorRuntime(sess, nil)
 		return "shampoore: " + msg
 	}
 	clearStart()
@@ -388,7 +397,7 @@ func startClientLoad(load func() (*app.Settings, error), mode runMode, vpnFD int
 		sess.healthCtl.start()
 		healthDone = sess.healthCtl.done
 	}
-	go monitorRuntime(sess.ctx, sess.gen, sess.rt, sess.mux, sess.detachMux, sess.muxDone, sess.tunStopped, sess.fatalCh, sess.doneCh, healthDone)
+	go monitorRuntime(sess, healthDone)
 	return ""
 }
 
@@ -457,6 +466,7 @@ func startLocked(parent context.Context, rootCancel context.CancelFunc, sessionD
 	var tunDone <-chan error
 	var detachMux multiplexing.StreamMultiplexer
 	var newHealthCtl *healthController
+	tunCh := make(chan error, 1)
 
 	switch mode {
 	case runSocks5:
@@ -518,7 +528,7 @@ func startLocked(parent context.Context, rootCancel context.CancelFunc, sessionD
 
 	var tunStopped <-chan struct{}
 	if tunDone != nil {
-		tunStopped = watchTUN(ctx, tunDone, fatalCh)
+		tunStopped = watchTUN(ctx, tunDone, tunCh)
 	}
 
 	return &clientSession{
@@ -533,11 +543,13 @@ func startLocked(parent context.Context, rootCancel context.CancelFunc, sessionD
 		tunMode:    mode == runTUN,
 		tunStopped: tunStopped,
 		fatalCh:    fatalCh,
+		tunCh:      tunCh,
 		doneCh:     sessionDone,
+		logger:     lg,
 	}, nil
 }
 
-func watchTUN(ctx context.Context, tunDone <-chan error, fatalCh chan<- error) <-chan struct{} {
+func watchTUN(ctx context.Context, tunDone <-chan error, tunCh chan<- error) <-chan struct{} {
 	stopped := make(chan struct{})
 	go func() {
 		defer close(stopped)
@@ -549,7 +561,7 @@ func watchTUN(ctx context.Context, tunDone <-chan error, fatalCh chan<- error) <
 			err = errors.New("mobile: TUN engine stopped unexpectedly")
 		}
 		select {
-		case fatalCh <- err:
+		case tunCh <- err:
 		default:
 		}
 	}()
@@ -596,44 +608,53 @@ func cleanupRuntime(gen uint64, rt *app.Runtime, mux, detachMux multiplexing.Str
 	}
 }
 
-func monitorRuntime(
-	ctx context.Context,
-	gen uint64,
-	rt *app.Runtime,
-	mux multiplexing.StreamMultiplexer,
-	detachMux multiplexing.StreamMultiplexer,
-	muxDone <-chan struct{},
-	tunStopped <-chan struct{},
-	fatalCh <-chan error,
-	doneCh chan struct{},
-	healthDone <-chan struct{},
-) {
-	var fatalErr error
-	select {
-	case <-ctx.Done():
-	case fatalErr = <-fatalCh:
-		stateMu.Lock()
-		cancelFn := cancel
-		current := gen == sessionGen
-		stateMu.Unlock()
-		if current && cancelFn != nil {
-			cancelFn()
-		}
-		<-ctx.Done()
-	case <-muxDone:
+func monitorRuntime(sess *clientSession, healthDone <-chan struct{}) {
+	if sess == nil {
+		return
+	}
+	ctx := sess.ctx
+	gen := sess.gen
+	rt := sess.rt
+	mux := sess.mux
+	detachMux := sess.detachMux
+	muxDone := sess.muxDone
 
-		fatalErr = errors.New("mobile: session transport stopped")
-		stateMu.Lock()
-		cancelFn := cancel
-		current := gen == sessionGen
-		stateMu.Unlock()
-		if current && cancelFn != nil {
-			cancelFn()
+	var fatalErr error
+	recoveries := 0
+loop:
+	for {
+		fatalErr = nil
+		recoverableFailure := false
+		select {
+		case <-ctx.Done():
+			break loop
+		case fatalErr = <-sess.fatalCh:
+			recoverableFailure = true
+		case tunErr := <-sess.tunCh:
+			fatalErr = fmt.Errorf("mobile: TUN engine stopped: %w", tunErr)
+		case <-muxDone:
+			fatalErr = errors.New("mobile: session transport stopped")
+			recoverableFailure = true
 		}
-		<-ctx.Done()
+
+		if recoverableFailure && sess.tunMode && recoveries < autoRecoveryMaxAttempts && !stopRequested.Load() {
+			newMux, newDetach, newDone, newHealthDone, err := rebuildSessionMux(sess, fatalErr)
+			if err == nil {
+				recoveries++
+				mux, detachMux, muxDone, healthDone = newMux, newDetach, newDone, newHealthDone
+
+				select {
+				case <-sess.fatalCh:
+				default:
+				}
+				continue
+			}
+			fatalErr = err
+		}
+		break
 	}
 
-	cleanupRuntime(gen, rt, mux, detachMux, tunStopped)
+	cleanupRuntime(gen, rt, mux, detachMux, sess.tunStopped)
 	if healthDone != nil {
 		select {
 		case <-healthDone:
@@ -645,7 +666,7 @@ func monitorRuntime(
 	if gen != sessionGen {
 
 		stateMu.Unlock()
-		close(doneCh)
+		close(sess.doneCh)
 		return
 	}
 	prev := state
@@ -673,7 +694,66 @@ func monitorRuntime(
 	if listener != nil {
 		listener.OnStateChanged(next, msg)
 	}
-	close(doneCh)
+	close(sess.doneCh)
+}
+
+func rebuildSessionMux(
+	sess *clientSession,
+	cause error,
+) (multiplexing.StreamMultiplexer, multiplexing.StreamMultiplexer, <-chan struct{}, <-chan struct{}, error) {
+	if sess == nil || sess.rt == nil || sess.rt.NewMux == nil {
+		return nil, nil, nil, nil, errors.New("mobile: multiplexer cannot be rebuilt")
+	}
+	if sess.logger != nil {
+		sess.logger.Warn("mobile: stream session lost, rebuilding multiplexer: ", cause)
+	}
+	if sess.healthCtl != nil {
+		sess.healthCtl.stop()
+		sess.healthCtl = nil
+	}
+
+	newMux := sess.rt.NewMux()
+	if newMux == nil {
+		return nil, nil, nil, nil, errors.New("mobile: cannot rebuild multiplexer")
+	}
+	detach := multiplexing.StreamMultiplexer(newMux)
+	var healthCtl *healthController
+	if sess.tunMode {
+		observer := newHealthObserver(healthFailureLimit)
+		healthCtl = newHealthController(sess.ctx, sess.rt, newMux)
+		observer.attach(healthCtl)
+		detach = newHealthMux(newMux, observer)
+	}
+
+	if err := newMux.Start(sess.ctx); err != nil {
+		return nil, nil, nil, nil, fmt.Errorf("mobile: rebuild multiplexer: %w", err)
+	}
+	sess.rt.SetStreamMux(newMux)
+	sess.mux = newMux
+	sess.detachMux = detach
+	sess.muxDone = muxDoneOf(newMux)
+
+	var newHealthDone <-chan struct{}
+	if sess.tunMode {
+		runtime.AttachMuxForTUN(detach)
+		healthCtl.start()
+		newHealthDone = healthCtl.done
+		sess.healthCtl = healthCtl
+	}
+
+	stateMu.Lock()
+	if sess.gen == sessionGen {
+		currentMuxDone = sess.muxDone
+	}
+	stateMu.Unlock()
+
+	statsMu.Lock()
+	currentMux = newMux
+	statsAgg = transport.NewStatsAggregator()
+	statsJSONCache.Invalidate()
+	statsMu.Unlock()
+
+	return newMux, detach, sess.muxDone, newHealthDone, nil
 }
 
 func waitDone(d chan struct{}, timeout time.Duration) {
@@ -689,6 +769,8 @@ func waitDone(d chan struct{}, timeout time.Duration) {
 }
 
 func StopClient() {
+	cancelPendingNetworkChange()
+	stopRequested.Store(true)
 
 	stateMu.Lock()
 	current := state
@@ -772,26 +854,6 @@ func IsRunning() bool {
 		return currentRuntime != nil && !channelClosed(done) && !channelClosed(currentMuxDone)
 	}
 	return false
-}
-
-func NotifyNetworkChanged() {
-	stateMu.Lock()
-	rt := currentRuntime
-	st := state
-	ctl := healthCtl
-	stateMu.Unlock()
-	if rt == nil {
-		return
-	}
-	switch st {
-	case StateConnecting, StateRunning, StateError:
-	default:
-		return
-	}
-	rt.NotifyNetworkChanged()
-	if ctl != nil {
-		ctl.trigger(healthTrigger{})
-	}
 }
 
 type StatsResult struct {

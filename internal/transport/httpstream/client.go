@@ -88,6 +88,11 @@ type Client struct {
 	pendingSends atomic.Int32
 	resetPending atomic.Bool
 	wake         chan struct{}
+	netWake      chan struct{}
+
+	ulMu     sync.Mutex
+	ulCtx    context.Context
+	ulCancel context.CancelFunc
 
 	ackWake          chan struct{}
 	ackUrgent        chan struct{}
@@ -155,6 +160,7 @@ func NewClient(profile MimicProfile, cfg ClientConfig) (*Client, error) {
 		sendCh:     make(chan outboundMsg, sendQueueCap),
 		recvCh:     make(chan recvItem, recvQueueCap),
 		wake:       make(chan struct{}, 1),
+		netWake:    make(chan struct{}, 1),
 		ackWake:    make(chan struct{}, 1),
 		ackUrgent:  make(chan struct{}, 1),
 	}
@@ -180,6 +186,12 @@ func (c *Client) Start(ctx context.Context) error {
 	c.resetPending.Store(false)
 	runCtx := c.ctx
 	c.stateMu.Unlock()
+
+	c.resetUplinkContext(runCtx)
+	select {
+	case <-c.netWake:
+	default:
+	}
 
 	c.wg.Add(1)
 	go c.runDownlink(runCtx, c.ctx)
@@ -213,6 +225,7 @@ func (c *Client) Stop(ctx context.Context) error {
 		cancel()
 	}
 	c.cancelDownlink()
+	c.cancelUplink()
 
 	done := make(chan struct{})
 	go func() {
@@ -323,9 +336,46 @@ func (c *Client) BytesAcked() int64     { return c.bytesAcked.Load() }
 
 func (c *Client) NotifyNetworkChanged() {
 	c.cancelDownlink()
+
+	c.resetUplinkContext(c.transportContext())
 	c.noteWake()
+	select {
+	case c.netWake <- struct{}{}:
+	default:
+	}
+	c.httpClient.CloseIdleConnections()
 	if c.logger != nil {
 		c.logger.Info("httpstream: network changed, reconnecting downlink")
+	}
+}
+
+func (c *Client) resetUplinkContext(parent context.Context) {
+	if parent == nil {
+		parent = context.Background()
+	}
+	c.ulMu.Lock()
+	if c.ulCancel != nil {
+		c.ulCancel()
+	}
+	c.ulCtx, c.ulCancel = context.WithCancel(parent)
+	c.ulMu.Unlock()
+}
+
+func (c *Client) uplinkContext() context.Context {
+	c.ulMu.Lock()
+	defer c.ulMu.Unlock()
+	if c.ulCtx == nil {
+		return context.Background()
+	}
+	return c.ulCtx
+}
+
+func (c *Client) cancelUplink() {
+	c.ulMu.Lock()
+	cancel := c.ulCancel
+	c.ulMu.Unlock()
+	if cancel != nil {
+		cancel()
 	}
 }
 
@@ -565,7 +615,11 @@ func (c *Client) sendUplinkFrame(ctx context.Context, seq uint64, frame []byte, 
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		reqCtx, cancel := context.WithTimeout(ctx, httpRequestLimit)
+		baseCtx := c.uplinkContext()
+		if err := baseCtx.Err(); err != nil {
+			return err
+		}
+		reqCtx, cancel := context.WithTimeout(baseCtx, httpRequestLimit)
 		req, err := http.NewRequestWithContext(reqCtx, method, target, bytes.NewReader(body))
 		if err != nil {
 			cancel()
@@ -701,10 +755,21 @@ func (c *Client) runDownlink(ctx context.Context, _ context.Context) {
 			c.logger.Warn("httpstream: downlink lost, reconnecting in ", delay, ": ", err)
 		}
 		wait := delay + time.Duration(mrand.Int64N(int64(delay/4)+1))
+		timer := time.NewTimer(wait)
 		select {
 		case <-ctx.Done():
+			timer.Stop()
 			return
-		case <-time.After(wait):
+		case <-c.netWake:
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			delay = base
+			continue
+		case <-timer.C:
 		}
 		delay *= 2
 		if delay > c.cfg.ReconnectMax {

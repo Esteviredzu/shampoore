@@ -357,6 +357,7 @@ func (a *API) decorateRoute(ctx context.Context, route panelstore.Route, nodes r
 		if node, ok := nodes[id]; ok {
 			view.DeployNodes = append(view.DeployNodes, panelstore.RouteNodeView{
 				ID: node.ID, Name: node.Name, Role: role, Status: node.Status,
+				Online:      node.Online,
 				NeedsDeploy: node.NeedsDeploy,
 				LastError:   node.LastError, UpdatedAt: node.UpdatedAt,
 			})

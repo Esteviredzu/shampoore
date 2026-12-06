@@ -75,6 +75,9 @@ func BuildClient(
 	}
 	mux := tunnel.New(rt.Transport, logger, muxCfg)
 	rt.StreamMux = mux
+	rt.NewMux = func() multiplexing.StreamMultiplexer {
+		return tunnel.New(rt.Transport, logger, muxCfg)
+	}
 	rt.attachIdleTelemetry()
 	return rt, mux, nil
 }
@@ -88,4 +91,12 @@ func (r *Runtime) attachIdleTelemetry() {
 		return
 	}
 	r.SetIdleTelemetry(tel.WalkLayers, r.StreamMux)
+}
+
+func (r *Runtime) SetStreamMux(mux multiplexing.StreamMultiplexer) {
+	if r == nil {
+		return
+	}
+	r.StreamMux = mux
+	r.attachIdleTelemetry()
 }

@@ -2,6 +2,7 @@ package bond
 
 import (
 	"context"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -188,4 +189,53 @@ func TestSpeculativeTLPHedgesDeepGapsWithinBudget(t *testing.T) {
 		return false
 	})
 	_ = before
+}
+
+type degradedTube struct {
+	*fakeTube
+	degraded atomic.Bool
+}
+
+func (t *degradedTube) Degraded() bool { return t.degraded.Load() }
+
+func TestSchedulerKeepsDegradedSubflowOutOfRotation(t *testing.T) {
+	bad := &degradedTube{fakeTube: newFakeTube()}
+	good := newFakeTube()
+	s := newScheduler([]string{"silo", "raw"}, []tubeLike{bad, good})
+	now := time.Now()
+	for _, sf := range s.list() {
+		sf.confirmed.Store(true)
+		for n := 0; n < 8; n++ {
+			sf.metrics.recordRTT(now, 40*time.Millisecond)
+		}
+	}
+	bad.degraded.Store(true)
+
+	for i := 0; i < 100; i++ {
+		sf := s.pickDelayAware(1200, maxReorderChunks, true)
+		if sf == nil {
+			t.Fatal("healthy tube must remain selectable")
+		}
+		if sf.loadTube() == bad {
+			t.Fatal("degraded subflow was selected for data")
+		}
+	}
+	if sf := s.pickControl(); sf != nil && sf.loadTube() == bad {
+		t.Fatal("degraded subflow was selected for control")
+	}
+	if sf := s.pickFastest(nil); sf != nil && sf.loadTube() == bad {
+		t.Fatal("degraded subflow was selected as fastest")
+	}
+
+	bad.degraded.Store(false)
+	picked := false
+	for i := 0; i < 100; i++ {
+		if sf := s.pickDelayAware(1200, maxReorderChunks, true); sf != nil && sf.loadTube() == bad {
+			picked = true
+			break
+		}
+	}
+	if !picked {
+		t.Fatal("recovered subflow was never returned to rotation")
+	}
 }

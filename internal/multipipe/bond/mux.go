@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Esteviredzu/shampoore/internal/idle"
@@ -49,6 +50,13 @@ func (tt *transportTube) Receive(ctx context.Context) ([]byte, error) {
 }
 func (tt *transportTube) MaxMessageSize() int { return tt.t.MaxMessageSize() }
 
+func (tt *transportTube) Degraded() bool {
+	if d, ok := tt.t.(interface{ Degraded() bool }); ok {
+		return d.Degraded()
+	}
+	return false
+}
+
 const recreateDelay = 200 * time.Millisecond
 
 type startResult struct {
@@ -70,6 +78,8 @@ type connManager struct {
 	retired []uint32
 
 	resetPending bool
+
+	networkGraceUntil atomic.Int64
 }
 
 func newConnManager(
@@ -141,6 +151,17 @@ func (cm *connManager) dropTube(name string) {
 	conn.dropSubflow(name)
 }
 
+func (cm *connManager) noteNetworkChange() {
+	until := time.Now().Add(networkChangeSendBudget).UnixNano()
+	cm.networkGraceUntil.Store(until)
+	cm.mu.Lock()
+	conn := cm.conn
+	cm.mu.Unlock()
+	if conn != nil {
+		conn.networkGraceUntil.Store(until)
+	}
+}
+
 func (cm *connManager) acquire() *BondConn {
 	cm.mu.Lock()
 	defer cm.mu.Unlock()
@@ -174,6 +195,9 @@ func (cm *connManager) acquire() *BondConn {
 		cm.payload = aggregateMaxPayload(cm.tubes)
 	}
 	cm.conn = newBondConnWithRetired(cm.ctx, cm.names, cm.tubes, cm.logger, cm.retired)
+	if until := cm.networkGraceUntil.Load(); until > 0 {
+		cm.conn.networkGraceUntil.Store(until)
+	}
 	if cm.payload > 0 {
 
 		if cur := cm.conn.MaxPayload(); cur <= 0 || cm.payload < cur {
@@ -350,6 +374,12 @@ func NewMux(
 }
 
 func (m *Mux) NotifyNetworkChanged() {
+	m.mu.Lock()
+	session := m.session
+	m.mu.Unlock()
+	if session != nil {
+		session.noteNetworkChange()
+	}
 	for _, t := range m.transports {
 		if n, ok := t.(interface{ NotifyNetworkChanged() }); ok {
 			n.NotifyNetworkChanged()

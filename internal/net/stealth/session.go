@@ -319,6 +319,10 @@ func (s *Session) SDKTransport(base http.RoundTripper, opts SDKTransportOptions)
 		} else if originalUA != "" && !containsAnyFold(originalUA, suppressedUA) {
 			clone.Header.Set("User-Agent", originalUA)
 		}
+		if opts.DisableCompression {
+
+			clone.Header.Set("Accept-Encoding", "identity")
+		}
 		for name := range blocked {
 			clone.Header.Del(name)
 		}

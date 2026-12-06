@@ -126,6 +126,8 @@ var livenessCheckInterval = time.Second
 
 var noTubeGraceTimeout = 10 * time.Second
 
+var networkChangeSendBudget = 45 * time.Second
+
 type sentEntry struct {
 	data           []byte
 	size           int
@@ -238,6 +240,8 @@ type BondConn struct {
 	noTubeGrace    time.Duration
 	sendBudget     time.Duration
 	probeHold      time.Duration
+
+	networkGraceUntil atomic.Int64
 
 	session   uint32
 	createdAt time.Time
@@ -518,6 +522,22 @@ func (bc *BondConn) idleState() idle.State {
 	return idle.CurrentState()
 }
 
+func (bc *BondConn) effectiveSendBudget() time.Duration {
+	budget := bc.sendBudget
+	if until := bc.networkGraceUntil.Load(); until > 0 && time.Now().UnixNano() < until {
+		if networkChangeSendBudget > budget {
+			budget = networkChangeSendBudget
+		}
+	}
+	return budget
+}
+
+func (bc *BondConn) noteNetworkChange() {
+	bc.networkGraceUntil.Store(time.Now().Add(networkChangeSendBudget).UnixNano())
+	bc.signalSched()
+	bc.signalSendWindow()
+}
+
 func (bc *BondConn) SetIdleController(c *idle.Controller) {
 	if bc == nil {
 		return
@@ -658,6 +678,9 @@ func (bc *BondConn) livenessLoop() {
 
 func (bc *BondConn) sendKeepalive(sf *subflow, markDead bool) {
 	if bc.ctx == nil || bc.ctx.Err() != nil || bc.isClosed() || bc.terminalErr() != nil || sf == nil {
+		return
+	}
+	if sf.degraded() {
 		return
 	}
 	if bc.sched.isDead(sf) {
@@ -977,10 +1000,10 @@ func (bc *BondConn) sendChunk(sf *subflow, chunk queuedChunk) {
 
 			return
 		}
-		if !firstFailure.IsZero() && time.Since(firstFailure) > bc.sendBudget {
+		if !firstFailure.IsZero() && time.Since(firstFailure) > bc.effectiveSendBudget() {
 			bc.fail(fmt.Errorf(
 				"bond: chunk seq=%d lost: no subflow could send it for %s (last error: %v)",
-				chunk.seq, bc.sendBudget, lastErr))
+				chunk.seq, bc.effectiveSendBudget(), lastErr))
 			return
 		}
 		if path != nil && bc.sched.isDead(path) {
@@ -1009,11 +1032,11 @@ func (bc *BondConn) sendChunk(sf *subflow, chunk queuedChunk) {
 
 		} else {
 			sendWait := path.sendTimeout()
-			if bc.sendBudget > 0 && sendWait > bc.sendBudget {
-				sendWait = bc.sendBudget
+			if budget := bc.effectiveSendBudget(); budget > 0 && sendWait > budget {
+				sendWait = budget
 			}
 			if !firstFailure.IsZero() {
-				if remaining := bc.sendBudget - time.Since(firstFailure); remaining < sendWait {
+				if remaining := bc.effectiveSendBudget() - time.Since(firstFailure); remaining < sendWait {
 					sendWait = remaining
 				}
 			}
@@ -2353,7 +2376,7 @@ func (bc *BondConn) gapLoop() {
 		if since.IsZero() {
 			continue
 		}
-		if time.Since(since) > bc.gapTimeout {
+		if time.Since(since) > bc.gapTimeout && bc.networkGraceUntil.Load() <= time.Now().UnixNano() {
 			bc.fail(fmt.Errorf("bond: chunk seq=%d lost after %s (buffered %d chunks)",
 				expected, bc.gapTimeout, buffered))
 			return

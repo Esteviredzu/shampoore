@@ -164,6 +164,11 @@ type wsTransport struct {
 
 	pendingSends atomic.Int32
 
+	networkWake chan struct{}
+
+	dialMu     sync.Mutex
+	dialCancel context.CancelFunc
+
 	stateMu sync.Mutex
 	ctx     context.Context
 	cancel  context.CancelFunc
@@ -309,6 +314,7 @@ func newTransport(cfg Config, logger logging.ContextLogger) *wsTransport {
 		pingDeadline:    durationMs(shape.Pulse.PingTimeoutMs),
 		readIdleTimeout: durationMs(shape.Pulse.ReadIdleMs),
 		writeTimeout:    durationMs(shape.Pulse.WriteTimeoutMs),
+		networkWake:     make(chan struct{}, 1),
 		ctx:             ctx,
 		cancel:          cancel,
 	}
@@ -387,13 +393,26 @@ func (t *wsTransport) runLoop() {
 		if err != nil && ctx.Err() == nil {
 			wait := nextBackoffDelay(delay)
 			t.logger.Warn("raw_ws: connection lost, reconnecting in ", wait, ": ", err)
-			select {
-			case <-ctx.Done():
-				return
-			case <-time.After(wait):
+			if t.sleepReconnect(ctx, wait) {
+
+				delay = base
+				continue
 			}
 			delay = nextReconnectDelay(delay, base)
 		}
+	}
+}
+
+func (t *wsTransport) sleepReconnect(ctx context.Context, delay time.Duration) bool {
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-t.networkWake:
+		return true
+	case <-timer.C:
+		return false
 	}
 }
 
@@ -526,7 +545,15 @@ func (t *wsTransport) dialSession(parent context.Context) (*wsSession, error) {
 	}
 
 	dialCtx, cancelDial := context.WithTimeout(parent, sessionDialTimeout)
-	defer cancelDial()
+	t.dialMu.Lock()
+	t.dialCancel = cancelDial
+	t.dialMu.Unlock()
+	defer func() {
+		cancelDial()
+		t.dialMu.Lock()
+		t.dialCancel = nil
+		t.dialMu.Unlock()
+	}()
 
 	if t.warmupDone.CompareAndSwap(false, true) {
 		t.wg.Add(1)
@@ -551,8 +578,7 @@ func (t *wsTransport) dialSession(parent context.Context) (*wsSession, error) {
 	}
 
 	conn.SetReadLimit(int64(t.shape.Frame.MaxMessageBytes))
-	idle := t.pingWait()
-	_ = conn.SetReadDeadline(time.Now().Add(idle))
+	_ = conn.SetReadDeadline(time.Now().Add(t.pingWait()))
 
 	sessCtx, cancel := context.WithCancel(parent)
 	sess := &wsSession{
@@ -563,7 +589,7 @@ func (t *wsTransport) dialSession(parent context.Context) (*wsSession, error) {
 	}
 	conn.SetPongHandler(func(string) error {
 		sess.noteRecv()
-		return conn.SetReadDeadline(time.Now().Add(idle))
+		return conn.SetReadDeadline(time.Now().Add(t.pingWait()))
 	})
 	if t.batchEnabled {
 		sess.queue = make(chan outboundMsg, t.queueCapacity())
@@ -941,6 +967,17 @@ drain:
 }
 
 func (t *wsTransport) NotifyNetworkChanged() {
+	t.dialMu.Lock()
+	cancelDial := t.dialCancel
+	t.dialMu.Unlock()
+	if cancelDial != nil {
+		cancelDial()
+	}
+	select {
+	case t.networkWake <- struct{}{}:
+	default:
+	}
+
 	t.connMu.Lock()
 	conn := t.conn
 	t.connMu.Unlock()
@@ -1280,7 +1317,6 @@ func (t *wsTransport) WalkLayers() []transport.Layer {
 
 func (t *wsTransport) readLoop(ctx context.Context, sess *wsSession) {
 	conn := sess.conn
-	idle := t.pingWait()
 	for {
 		_, data, err := conn.ReadMessage()
 		if err != nil {
@@ -1292,7 +1328,7 @@ func (t *wsTransport) readLoop(ctx context.Context, sess *wsSession) {
 		}
 		sess.noteRecv()
 
-		_ = conn.SetReadDeadline(time.Now().Add(idle))
+		_ = conn.SetReadDeadline(time.Now().Add(t.pingWait()))
 
 		if !t.isActive(sess) {
 
@@ -1326,7 +1362,12 @@ func (t *wsTransport) readLoop(ctx context.Context, sess *wsSession) {
 
 func (t *wsTransport) pingLoop(ctx context.Context, sess *wsSession) {
 	conn := sess.conn
-	stealth.RunJitterLoop(ctx, stealth.JitterSpec{Base: t.pingEvery(), Spread: 0.2, Min: t.pingEvery()}, func(ctx context.Context) bool {
+	stealth.RunJitterLoopWakeDynamicFn(ctx, func() stealth.JitterSpec {
+		interval := t.pingEvery()
+		return stealth.JitterSpec{Base: interval, Spread: 0.2, Min: interval}
+	}, func() <-chan struct{} {
+		return idle.Current().Changes()
+	}, func(ctx context.Context) bool {
 		select {
 		case <-sess.done:
 			return false

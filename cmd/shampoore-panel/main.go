@@ -163,6 +163,7 @@ func main() {
 
 	api := panel.New(client, sup, logger, tokenValue, filter, *rulesDir, opts...)
 	api.StartGeoRuleUpdater(ctx)
+	api.StartNodeHealthMonitor(ctx)
 
 	srv := &http.Server{
 		Addr:              *listen,

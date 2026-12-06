@@ -589,6 +589,9 @@ func (m *FlowMux) pickSubflowExcluding(tried map[*subflow]struct{}) *subflow {
 		if cand.failUntil.Load() > now {
 			continue
 		}
+		if cand.degraded() {
+			continue
+		}
 		if _, dup := tried[cand]; !dup {
 			return cand
 		}
@@ -834,9 +837,22 @@ func (m *FlowMux) candidates(now int64) []*subflow {
 		if sf.failUntil.Load() > now {
 			continue
 		}
+		if sf.degraded() {
+			continue
+		}
 		alive = append(alive, sf)
 	}
 	return alive
+}
+
+func (sf *subflow) degraded() bool {
+	if sf == nil || sf.transport == nil {
+		return false
+	}
+	if d, ok := sf.transport.(interface{ Degraded() bool }); ok {
+		return d.Degraded()
+	}
+	return false
 }
 
 func (m *FlowMux) allCoolingDown(now int64) bool {

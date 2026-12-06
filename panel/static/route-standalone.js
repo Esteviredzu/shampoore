@@ -45,9 +45,11 @@
   }
 
   function subRouteChoicesHTML(draft, editID) {
+    /* A single route may be reused by several multi-routes (for example a
+       bond and a flowmux over the same tunnels): each parent gets its own
+       isolated namespace (route-<parent>-<child>), so reuse is safe. */
     const candidates = (fleet.routes || []).filter(r =>
-      !isMultiKind(r.transport_type) && r.id !== editID &&
-      (!r.in_multi || (r.multi_parents || []).some(p => Number(p.id) === Number(editID))));
+      !isMultiKind(r.transport_type) && r.id !== editID);
     if (!candidates.length) return `<div class="hint">${esc(t('routes.noSubRoutes'))}</div>`;
     const selected = new Set((draft.sub_route_ids || []).map(Number));
     const exitID = multiExitID(draft);
@@ -55,12 +57,19 @@
       const checked = selected.has(r.id);
       const mismatch = !!(exitID && r.exit_node_id !== exitID && !checked);
       const disabled = !checked && (!r.enabled || mismatch);
+      const parents = (r.multi_parents || [])
+        .filter(p => Number(p.id) !== Number(editID))
+        .map(p => p.name)
+        .filter(Boolean);
+      const parentHint = parents.length
+        ? ' · ' + t('routes.usedByMulti').replace('{names}', parents.join(', '))
+        : '';
       return `<label class="check-row route-choice">
         <input type="checkbox" ${checked ? 'checked' : ''} ${disabled ? 'disabled' : ''}
           onchange="fleetRouteToggleSubRoute(${r.id}, this.checked)">
         <span class="transport-chip">${esc(transportLabel(r.transport_type))}</span>
         <strong>${esc(r.name)}</strong>
-        <span class="table-sub">${esc(routeTopology(r))}${r.enabled ? '' : ' · ' + esc(t('routes.childDisabled'))}</span>
+        <span class="table-sub">${esc(routeTopology(r))}${r.enabled ? '' : ' · ' + esc(t('routes.childDisabled'))}${esc(parentHint)}</span>
       </label>`;
     }).join('');
   }

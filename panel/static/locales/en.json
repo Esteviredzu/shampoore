@@ -147,7 +147,8 @@
     "deleteConfirmBody": "Delete \"{name}\"? The panel will stop containers, remove volumes, /opt/shampoore and systemd units, then delete the database record.",
     "deleteForceOption": "Server is unreachable — delete the database record only",
     "deleteForceHint": "Enable this when the VPS is already gone or SSH is unavailable. Nothing will be removed on the server.",
-    "deleteConfirmAction": "Clean up and delete"
+    "deleteConfirmAction": "Clean up and delete",
+    "statusOffline": "Offline"
   },
   "roles": {
     "title": "Server role",
@@ -198,7 +199,8 @@
     "subflows": "Transports (subflows)",
     "addSubflow": "Add transport",
     "noSubflows": "Add at least two transports",
-    "exitRequired": "Choose an Exit server"
+    "exitRequired": "Choose an Exit server",
+    "usedByMulti": "used by {names}"
   },
   "users": {
     "title": "Users",

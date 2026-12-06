@@ -147,7 +147,8 @@
     "deleteConfirmBody": "Удалить «{name}»? Панель остановит контейнеры, удалит тома, /opt/shampoore и systemd-юниты, затем удалит запись из БД.",
     "deleteForceOption": "Сервер недоступен — удалить только запись из БД",
     "deleteForceHint": "Включите, если VPS уже удалён или SSH недоступен. На сервере ничего не будет удалено.",
-    "deleteConfirmAction": "Очистить и удалить"
+    "deleteConfirmAction": "Очистить и удалить",
+    "statusOffline": "Не в сети"
   },
   "roles": {
     "title": "Роль сервера",
@@ -198,7 +199,8 @@
     "subflows": "Транспорты (subflow)",
     "addSubflow": "Добавить транспорт",
     "noSubflows": "Добавьте минимум два транспорта",
-    "exitRequired": "Выберите Exit-сервер"
+    "exitRequired": "Выберите Exit-сервер",
+    "usedByMulti": "используется в {names}"
   },
   "users": {
     "title": "Пользователи",

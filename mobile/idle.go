@@ -27,18 +27,36 @@ func SetScreenInteractive(on bool) {
 	if ctl == nil {
 		return
 	}
+	prev := ctl.State()
 	ctl.SetScreenOff(!on)
 	if on {
-
 		ctl.Poke()
+		if prev != idle.Active {
+			requestHealthProbe()
+		}
 	}
 }
 
 func NotifyUserActivity() {
 	screenInteractive.Store(true)
-	if ctl := currentIdle(); ctl != nil {
-		ctl.Poke()
-		ctl.SetScreenOff(false)
+	ctl := currentIdle()
+	if ctl == nil {
+		return
+	}
+	prev := ctl.State()
+	ctl.Poke()
+	ctl.SetScreenOff(false)
+	if prev != idle.Active {
+		requestHealthProbe()
+	}
+}
+
+func requestHealthProbe() {
+	stateMu.Lock()
+	ctl := healthCtl
+	stateMu.Unlock()
+	if ctl != nil {
+		ctl.trigger(healthTrigger{})
 	}
 }
 

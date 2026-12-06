@@ -273,11 +273,26 @@ func (c *BoardClient) recvRaw(ctx context.Context) (string, error) {
 	if ws == nil {
 		return "", errors.New("websocket not connected")
 	}
-	_, data, err := ws.Read(ctx)
+	readCtx := ctx
+	var cancel context.CancelFunc
+	if timeout := boardReadTimeout(); timeout > 0 {
+		readCtx, cancel = context.WithTimeout(ctx, timeout)
+	}
+	_, data, err := ws.Read(readCtx)
+	if cancel != nil {
+		cancel()
+	}
 	if err != nil {
 		return "", err
 	}
 	return string(data), nil
+}
+
+func boardReadTimeout() time.Duration {
+	if idle.CurrentState() == idle.DeepIdle {
+		return 0
+	}
+	return 3 * boardHeartbeatDelay()
 }
 
 func (c *BoardClient) readerLoop(ctx context.Context) {

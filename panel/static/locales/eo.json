@@ -147,7 +147,8 @@
     "deleteConfirmBody": "Ĉu forigi «{name}»? La panelo haltigos ujojn, forigos volumojn, /opt/shampoore kaj systemd-unuojn, poste forigos la rikordon el la datumbazo.",
     "deleteForceOption": "La servilo neatingeblas — forigi nur la datumbazan rikordon",
     "deleteForceHint": "Aktivigu, se la VPS jam forviŝiĝis aŭ SSH ne disponeblas. Nenio estos forigita sur la servilo.",
-    "deleteConfirmAction": "Purigi kaj forigi"
+    "deleteConfirmAction": "Purigi kaj forigi",
+    "statusOffline": "Ne enline"
   },
   "roles": {
     "title": "Rolo de la servilo",
@@ -198,7 +199,8 @@
     "subflows": "Transportoj (subfluoj)",
     "addSubflow": "Aldoni transporton",
     "noSubflows": "Aldonu almenaŭ du transportojn",
-    "exitRequired": "Elektu Exit-servilon"
+    "exitRequired": "Elektu Exit-servilon",
+    "usedByMulti": "uzata de {names}"
   },
   "users": {
     "title": "Uzantoj",

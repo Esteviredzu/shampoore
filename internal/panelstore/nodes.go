@@ -38,6 +38,11 @@ func scanNode(scanner interface{ Scan(...any) error }, policy TransportPolicy) (
 	n.NeedsDeploy = needsDeploy != 0
 	n.LastSeen = parseTime(lastSeenRaw)
 	n.UpdatedAt = parseTime(updatedRaw)
+	n.Online = n.IsOnline(time.Now())
+
+	if n.Status == NodeStatusOffline {
+		n.Online = false
+	}
 	if err := json.Unmarshal([]byte(secretsRaw), &n.GeneratedSecrets); err != nil {
 		return Node{}, fmt.Errorf("panelstore: decode generated secrets: %w", err)
 	}
@@ -211,6 +216,7 @@ func (s *Store) UpdateNode(ctx context.Context, n Node) (Node, error) {
 	n.DiskUsedBytes = existing.DiskUsedBytes
 	n.DiskTotalBytes = existing.DiskTotalBytes
 	n.LastSeen = existing.LastSeen
+	n.Online = n.IsOnline(time.Now()) && n.Status != NodeStatusOffline
 	n.NeedsDeploy = true
 	n.ConfigRevision = existing.ConfigRevision + 1
 	n.UpdatedAt = time.Now().UTC()
@@ -445,6 +451,20 @@ func (s *Store) SetNodeStatus(ctx context.Context, id int64, status, lastErr str
 		return fmt.Errorf("%w: node %d", ErrNotFound, id)
 	}
 	return nil
+}
+
+func (s *Store) MarkNodeOfflineIfStale(ctx context.Context, id int64, lastSeen time.Time, reason string) (bool, error) {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE nodes SET status = ?, last_error = ?
+		 WHERE id = ? AND status IN (?, ?) AND last_seen = ?`,
+		NodeStatusOffline, reason, id, NodeStatusOnline, NodeStatusDeployed, formatTime(lastSeen))
+	if err != nil {
+		return false, wrapDBErr(err, "mark node offline")
+	}
+	affected, _ := res.RowsAffected()
+	return affected > 0, nil
 }
 
 func (s *Store) RecordNodeDeploy(ctx context.Context, id int64, status, lastErr string, revision int64) error {

@@ -46,6 +46,11 @@ type API struct {
 	nodeLocksMu sync.Mutex
 	nodeLocks   map[int64]*sync.Mutex
 
+	nodeHealthEvery  time.Duration
+	nodeOnlineWindow time.Duration
+	nodeProbeTimeout time.Duration
+	nodeProbe        func(context.Context, panelstore.Node) error
+
 	settingsMu   sync.RWMutex
 	settings     panelstore.Settings
 	caddy        CaddySyncer
@@ -64,22 +69,25 @@ type API struct {
 
 func New(client *control.Client, sup ServerManager, logger *logging.Logger, token string, filter *geofilter.Filter, rulesDir string, opts ...Option) *API {
 	a := &API{
-		client:         client,
-		sup:            sup,
-		logger:         logger,
-		token:          strings.TrimSpace(token),
-		filter:         filter,
-		rulesDir:       rulesDir,
-		limiter:        newLoginLimiter(),
-		deploys:        make(map[int64]*deployJob),
-		pending:        make(map[int64]string),
-		deploySem:      make(chan struct{}, 2),
-		nodeLocks:      make(map[int64]*sync.Mutex),
-		speed:          newUserSpeedTracker(),
-		settings:       panelstore.DefaultSettings(),
-		geoClient:      &http.Client{Timeout: geoDownloadTimeout},
-		geoUpdateEvery: time.Minute,
-		version:        version.Current(),
+		client:           client,
+		sup:              sup,
+		logger:           logger,
+		token:            strings.TrimSpace(token),
+		filter:           filter,
+		rulesDir:         rulesDir,
+		limiter:          newLoginLimiter(),
+		deploys:          make(map[int64]*deployJob),
+		pending:          make(map[int64]string),
+		deploySem:        make(chan struct{}, 2),
+		nodeLocks:        make(map[int64]*sync.Mutex),
+		nodeHealthEvery:  5 * time.Second,
+		nodeOnlineWindow: panelstore.NodeOnlineWindow,
+		nodeProbeTimeout: 4 * time.Second,
+		speed:            newUserSpeedTracker(),
+		settings:         panelstore.DefaultSettings(),
+		geoClient:        &http.Client{Timeout: geoDownloadTimeout},
+		geoUpdateEvery:   time.Minute,
+		version:          version.Current(),
 	}
 	for _, opt := range opts {
 		opt(a)

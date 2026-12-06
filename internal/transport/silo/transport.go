@@ -36,6 +36,13 @@ func (t *siloTransport) Receive(ctx context.Context) ([]byte, error) {
 	return data, err
 }
 
+func (t *siloTransport) Degraded() bool {
+	if d, ok := t.pipe.(interface{ Degraded() bool }); ok {
+		return d.Degraded()
+	}
+	return false
+}
+
 func (t *siloTransport) MaxMessageSize() int   { return t.pipe.MaxMessageSize() }
 func (t *siloTransport) BytesDelivered() int64 { return t.bytesDelivered.Load() }
 func (t *siloTransport) BytesAcked() int64     { return t.bytesAcked.Load() }
@@ -52,6 +59,12 @@ func (t *siloTransport) WalkLayers() []transport.Layer {
 		return tw.WalkLayers()
 	}
 	return nil
+}
+
+func (t *siloTransport) NotifyNetworkChanged() {
+	if n, ok := t.pipe.(interface{ NotifyNetworkChanged() }); ok {
+		n.NotifyNetworkChanged()
+	}
 }
 
 var _ transport.Transport = (*siloTransport)(nil)

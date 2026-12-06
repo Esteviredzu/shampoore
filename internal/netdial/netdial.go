@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -18,6 +19,8 @@ const (
 	tlsHandshakeTime = 10 * time.Second
 
 	happyEyeballsDelay = 250 * time.Millisecond
+
+	TUNMark = 0x5348
 )
 
 type Protector func(fd int) bool
@@ -25,9 +28,31 @@ type Protector func(fd int) bool
 var (
 	mu        sync.RWMutex
 	protector Protector
+	marker    atomic.Int32
 
 	defaultTransportOnce sync.Once
 )
+
+func SetMarker(mark int) {
+	if mark < 0 {
+		mark = 0
+	}
+	marker.Store(int32(mark))
+}
+
+func MarkerEnabled() bool { return marker.Load() != 0 }
+
+func EnableTUNMarker() bool {
+	SetMarker(TUNMark)
+	lc := net.ListenConfig{Control: Control}
+	pc, err := lc.ListenPacket(context.Background(), "udp", "127.0.0.1:0")
+	if err != nil {
+		SetMarker(0)
+		return false
+	}
+	_ = pc.Close()
+	return true
+}
 
 func SetProtector(p Protector) {
 	mu.Lock()
@@ -40,12 +65,27 @@ func Control(_, _ string, c syscall.RawConn) error {
 	p := protector
 	mu.RUnlock()
 	if p == nil {
+		if mark := marker.Load(); mark != 0 {
+			var markErr error
+			if err := c.Control(func(fd uintptr) {
+				markErr = setSocketMark(int(fd), int(mark))
+			}); err != nil {
+				return err
+			}
+			return markErr
+		}
 		return nil
 	}
 	var protectErr error
 	if err := c.Control(func(fd uintptr) {
 		if !p(int(fd)) {
 			protectErr = errors.New("netdial: socket protect failed")
+			return
+		}
+		if mark := marker.Load(); mark != 0 {
+			if err := setSocketMark(int(fd), int(mark)); err != nil {
+				protectErr = err
+			}
 		}
 	}); err != nil {
 		return err

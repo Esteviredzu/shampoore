@@ -69,17 +69,19 @@ func (s *minioStore) CloseIdleConnections() {
 	}
 }
 
-func newMinioStore(cfg *Config) (objectStore, error) {
-
+func newS3Transport(cfg *Config) http.RoundTripper {
 	sess := stealth.NewSession(stealth.SessionConfig{Profile: utlsdial.Profile(strings.TrimSpace(cfg.UTLSProfile))})
 	base := utlsdial.NewHTTP1TransportFP(sess.Fingerprint())
 	base.DisableCompression = true
-	tr := sess.SDKTransport(base, stealth.SDKTransportOptions{
+	return sess.SDKTransport(base, stealth.SDKTransportOptions{
 		UserAgent:                   sess.Meta().UserAgent,
 		DisableCompression:          true,
 		SuppressUserAgentSubstrings: []string{"minio-go", "minio"},
 	})
+}
 
+func newMinioStore(cfg *Config) (objectStore, error) {
+	tr := newS3Transport(cfg)
 	cl, err := minio.New(cfg.Endpoint, &minio.Options{
 		Creds:     credentials.NewStaticV4(cfg.AccessKey, cfg.SecretKey, ""),
 		Secure:    cfg.UseSSL,
@@ -110,6 +112,10 @@ type Pipe struct {
 
 	wake chan struct{}
 
+	netMu     sync.Mutex
+	netCtx    context.Context
+	netCancel context.CancelFunc
+
 	headMu      sync.Mutex
 	lastKey     string
 	historyHead string
@@ -125,6 +131,13 @@ type Pipe struct {
 	sawTraffic atomic.Bool
 
 	lastWrite atomic.Int64
+
+	healthMu     sync.Mutex
+	listFailures int
+	sendFailures int
+	lastErrLog   time.Time
+	degraded     atomic.Bool
+	pollErrCh    chan error
 
 	deadOnce      sync.Once
 	deadCh        chan struct{}
@@ -265,6 +278,7 @@ func newPipeWithStore(cfg *Config, role string, logger logging.ContextLogger, st
 		deadCh:        make(chan struct{}),
 		activeObjects: make(map[string]struct{}),
 		pollWake:      make(chan struct{}, 1),
+		pollErrCh:     make(chan error, 1),
 	}, nil
 }
 
@@ -298,6 +312,77 @@ func (p *Pipe) failSession(err error) {
 	p.deadOnce.Do(func() { close(p.deadCh) })
 }
 
+func (p *Pipe) Degraded() bool { return p != nil && p.degraded.Load() }
+
+func (p *Pipe) noteListError(err error) {
+	p.noteError("list objects", true, err)
+}
+
+func (p *Pipe) noteSendError(err error) {
+	p.noteError("put object", false, err)
+}
+
+func (p *Pipe) noteError(kind string, list bool, err error) {
+	if err == nil {
+		err = transport.ErrPipeReset
+	}
+	p.healthMu.Lock()
+	if list {
+		p.listFailures++
+	} else {
+		p.sendFailures++
+	}
+	logNow := p.lastErrLog.IsZero() || time.Since(p.lastErrLog) >= listErrorLogInterval
+	if logNow {
+		p.lastErrLog = time.Now()
+	}
+	degraded := p.listFailures >= listErrorDegradeAfter || p.sendFailures >= listErrorDegradeAfter
+	p.healthMu.Unlock()
+	p.degraded.Store(degraded)
+	if logNow && p.logger != nil {
+		p.logger.Warn("silo: ", kind, " under ", p.readPrefix, ": ", err)
+	}
+	if list && degraded {
+		p.signalPollError(err)
+	}
+}
+
+func (p *Pipe) noteSuccess(list bool) {
+	p.healthMu.Lock()
+	if list {
+		p.listFailures = 0
+	} else {
+		p.sendFailures = 0
+	}
+	degraded := p.listFailures >= listErrorDegradeAfter || p.sendFailures >= listErrorDegradeAfter
+	p.healthMu.Unlock()
+	p.degraded.Store(degraded)
+	if !degraded {
+		p.drainPollError()
+	}
+}
+
+func (p *Pipe) signalPollError(err error) {
+	if err == nil {
+		err = transport.ErrPipeReset
+	}
+	wrapped := fmt.Errorf("%w: silo: list objects: %v", transport.ErrPipeReset, err)
+	select {
+	case p.pollErrCh <- wrapped:
+	default:
+	}
+}
+
+func (p *Pipe) drainPollError() {
+	for {
+		select {
+		case <-p.pollErrCh:
+		default:
+			return
+		}
+	}
+}
+
 func (p *Pipe) deadError() error {
 	p.deadMu.Lock()
 	defer p.deadMu.Unlock()
@@ -329,6 +414,12 @@ func (p *Pipe) Start(ctx context.Context) error {
 	}
 	pipeCtx, cancel := context.WithCancel(ctx)
 	p.ctx, p.cancel = pipeCtx, cancel
+	p.netMu.Lock()
+	if p.netCancel != nil {
+		p.netCancel()
+	}
+	p.netCtx, p.netCancel = context.WithCancel(pipeCtx)
+	p.netMu.Unlock()
 	p.started = true
 	p.deadCh = make(chan struct{})
 	p.deadOnce = sync.Once{}
@@ -351,7 +442,7 @@ func (p *Pipe) Start(ctx context.Context) error {
 	p.sawTraffic.Store(false)
 
 	initCtx, cancelInit := context.WithTimeout(pipeCtx, s3RequestTimeout)
-	p.initializeReadCursor(initCtx)
+	_, _ = p.initializeReadCursor(initCtx)
 	cancelInit()
 
 	p.mu.Lock()
@@ -510,6 +601,11 @@ func (p *Pipe) Stop(ctx context.Context) error {
 	if cancel != nil {
 		cancel()
 	}
+	p.netMu.Lock()
+	if p.netCancel != nil {
+		p.netCancel()
+	}
+	p.netMu.Unlock()
 	p.wg.Wait()
 	if closer, ok := p.store.(interface{ CloseIdleConnections() }); ok {
 		closer.CloseIdleConnections()
@@ -518,6 +614,44 @@ func (p *Pipe) Stop(ctx context.Context) error {
 }
 
 func (p *Pipe) SessionID() string { return p.cfg.TunnelID }
+
+func (p *Pipe) NotifyNetworkChanged() {
+	if p == nil {
+		return
+	}
+	if closer, ok := p.store.(interface{ CloseIdleConnections() }); ok {
+		closer.CloseIdleConnections()
+	}
+	p.netMu.Lock()
+	if p.netCancel != nil {
+		p.netCancel()
+	}
+	if p.ctx != nil && p.ctx.Err() == nil {
+		p.netCtx, p.netCancel = context.WithCancel(p.ctx)
+	}
+	p.netMu.Unlock()
+	select {
+	case p.pollWake <- struct{}{}:
+	default:
+	}
+	select {
+	case p.wake <- struct{}{}:
+	default:
+	}
+}
+
+func (p *Pipe) networkContext() context.Context {
+	p.netMu.Lock()
+	defer p.netMu.Unlock()
+	if p.netCtx == nil {
+		return context.Background()
+	}
+	return p.netCtx
+}
+
+func (p *Pipe) s3Context(d time.Duration) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(p.networkContext(), d)
+}
 
 func (p *Pipe) MaxMessageSize() int { return p.cfg.MaxFileSizeKB * 1024 }
 
@@ -532,6 +666,9 @@ func (p *Pipe) WalkLayers() []transport.Layer {
 func (p *Pipe) SendMessage(ctx context.Context, data []byte, _ string) error {
 	if len(data) == 0 {
 		return nil
+	}
+	if p.Degraded() {
+		return fmt.Errorf("%w: silo: pipe degraded", transport.ErrPipeReset)
 	}
 	pipeCtx := p.pipeContext()
 	cp := make([]byte, len(data))
@@ -576,6 +713,8 @@ func (p *Pipe) ReceiveMessage(ctx context.Context) ([]byte, error) {
 		return nil, transport.ErrPipeReset
 	case <-p.deadCh:
 		return nil, p.deadError()
+	case err := <-p.pollErrCh:
+		return nil, err
 	case data, ok := <-p.recvCh:
 		if !ok {
 			return nil, io.EOF
@@ -681,7 +820,7 @@ func (p *Pipe) sendLoop(ctx context.Context) {
 	}
 }
 
-func (p *Pipe) upload(ctx context.Context, buf []byte) error {
+func (p *Pipe) upload(_ context.Context, buf []byte) error {
 	objName := fmt.Sprintf("msg_%d_%d", time.Now().UnixNano(), rand.Int63())
 	fullKey := p.writePrefix + objName
 	epoch := p.epoch.Load()
@@ -697,17 +836,16 @@ func (p *Pipe) upload(ctx context.Context, buf []byte) error {
 		}
 	}()
 
-	reqCtx, cancel := context.WithTimeout(ctx, s3RequestTimeout)
+	reqCtx, cancel := p.s3Context(s3RequestTimeout)
 	defer cancel()
 	_, err := p.store.PutObject(reqCtx, p.cfg.Bucket, fullKey, bytes.NewReader(buf), int64(len(buf)), minio.PutObjectOptions{
 		ContentType: "application/octet-stream",
 	})
 	if err != nil {
-		if p.logger != nil {
-			p.logger.Warn("silo: put object failed: ", err)
-		}
+		p.noteSendError(err)
 		return fmt.Errorf("silo: put object: %w", err)
 	}
+	p.noteSuccess(false)
 	uploaded = true
 
 	p.ctr.NetworkSent.Add(int64(len(buf)))
@@ -717,6 +855,13 @@ func (p *Pipe) upload(ctx context.Context, buf []byte) error {
 }
 
 const maxPollBackoff = 3 * time.Second
+
+const (
+	listErrorBackoffBase  = 500 * time.Millisecond
+	listErrorBackoffMax   = 15 * time.Second
+	listErrorLogInterval  = 15 * time.Second
+	listErrorDegradeAfter = 3
+)
 
 var idleRescanInterval = 2 * time.Second
 
@@ -793,6 +938,8 @@ func (p *Pipe) receiveLoop(ctx context.Context) {
 		base = 800 * time.Millisecond
 	}
 	delay := base
+	errorDelay := time.Duration(0)
+	inError := false
 	lastProgress := time.Now()
 	sawTraffic := p.sawTraffic.Load()
 
@@ -800,11 +947,28 @@ func (p *Pipe) receiveLoop(ctx context.Context) {
 		if p.idleHead(lastProgress) {
 			p.rescanReadHead()
 		}
-		if idle.CurrentState() == idle.DeepIdle && !sawTraffic && p.pendingDeleteEmpty() {
+		if idle.CurrentState() == idle.DeepIdle && !sawTraffic && p.pendingDeleteEmpty() && !inError && !p.Degraded() {
 
 			return true
 		}
-		delivered := p.pollOnce(ctx)
+		delivered, err := p.pollOnce(ctx)
+		if err != nil {
+			if ctx.Err() != nil {
+				return false
+			}
+			p.noteListError(err)
+			inError = true
+			if errorDelay <= 0 {
+				errorDelay = listErrorBackoffBase
+			} else {
+				errorDelay = nextPollDelay(errorDelay, listErrorBackoffBase, listErrorBackoffMax)
+			}
+			delay = errorDelay
+			return true
+		}
+		p.noteSuccess(true)
+		inError = false
+		errorDelay = 0
 		if delivered > 0 {
 			sawTraffic = true
 			delay = base
@@ -825,6 +989,13 @@ func (p *Pipe) receiveLoop(ctx context.Context) {
 	}
 
 	stealth.RunJitterLoopWakeDynamic(ctx, func() stealth.JitterSpec {
+		if inError {
+			cur := errorDelay
+			if cur < listErrorBackoffBase {
+				cur = listErrorBackoffBase
+			}
+			return stealth.JitterSpec{Base: cur, Min: cur, Max: cur}
+		}
 		cur := delay
 		if idle.CurrentState() >= idle.Idle {
 			cur = pollDelayFor(cur)
@@ -877,18 +1048,24 @@ func (p *Pipe) idleHead(lastProgress time.Time) bool {
 	return true
 }
 
-func (p *Pipe) pollOnce(ctx context.Context) int {
+func (p *Pipe) pollOnce(ctx context.Context) (int, error) {
 	p.headMu.Lock()
 	initialized := p.initialized
 	startAfter := p.lastKey
 	p.headMu.Unlock()
 
 	if !initialized {
-		p.initializeReadCursor(ctx)
+		ok, err := p.initializeReadCursor(ctx)
+		if err != nil {
+			return 0, err
+		}
+		if !ok {
+			return 0, transport.ErrPipeReset
+		}
 		p.headMu.Lock()
 		if !p.initialized {
 			p.headMu.Unlock()
-			return 0
+			return 0, transport.ErrPipeReset
 		}
 		startAfter = p.lastKey
 		p.headMu.Unlock()
@@ -903,13 +1080,14 @@ func (p *Pipe) pollOnce(ctx context.Context) int {
 	}
 
 	var objects []listedObject
-	listCtx, cancelList := context.WithTimeout(ctx, s3RequestTimeout)
+	var listErr error
+	listCtx, cancelList := p.s3Context(s3RequestTimeout)
 	objectCh := p.store.ListObjects(listCtx, p.cfg.Bucket, opts)
 
 	for object := range objectCh {
 		if object.Err != nil {
-			if listCtx.Err() == nil && ctx.Err() == nil && p.logger != nil {
-				p.logger.Warn("silo: list objects under ", p.readPrefix, ": ", object.Err)
+			if listErr == nil {
+				listErr = object.Err
 			}
 			continue
 		}
@@ -919,10 +1097,16 @@ func (p *Pipe) pollOnce(ctx context.Context) int {
 			modified: object.LastModified,
 		})
 	}
+	if listErr == nil && listCtx.Err() != nil {
+		listErr = listCtx.Err()
+	}
 	cancelList()
+	if listErr != nil {
+		return 0, listErr
+	}
 
 	if len(objects) == 0 {
-		return 0
+		return 0, nil
 	}
 
 	sort.Slice(objects, func(i, j int) bool { return objects[i].key < objects[j].key })
@@ -951,20 +1135,23 @@ func (p *Pipe) pollOnce(ctx context.Context) int {
 		p.advanceReadHead(obj.key)
 		delivered++
 	}
-	return delivered
+	return delivered, nil
 }
 
 var existingHistorySkipThreshold = 16
 
-func (p *Pipe) initializeReadCursor(ctx context.Context) bool {
-	last, history, ok := p.initReadHead(ctx)
+func (p *Pipe) initializeReadCursor(ctx context.Context) (bool, error) {
+	last, history, ok, err := p.initReadHead(ctx)
+	if err != nil {
+		return false, err
+	}
 	if !ok {
-		return false
+		return false, transport.ErrPipeReset
 	}
 	p.headMu.Lock()
 	if p.initialized {
 		p.headMu.Unlock()
-		return true
+		return true, nil
 	}
 	p.initialized = true
 	p.headMu.Unlock()
@@ -981,7 +1168,7 @@ func (p *Pipe) initializeReadCursor(ctx context.Context) bool {
 			}
 			p.advanceReadHead(obj.key)
 		}
-		return true
+		return true, nil
 	}
 
 	p.headMu.Lock()
@@ -1006,10 +1193,10 @@ func (p *Pipe) initializeReadCursor(ctx context.Context) bool {
 	if p.logger != nil {
 		p.logger.Info("silo: skipped ", len(history), " existing objects up to ", last)
 	}
-	return true
+	return true, nil
 }
 
-func (p *Pipe) initReadHead(ctx context.Context) (string, []listedObject, bool) {
+func (p *Pipe) initReadHead(ctx context.Context) (string, []listedObject, bool, error) {
 	listCtx, cancel := context.WithTimeout(ctx, s3RequestTimeout)
 	defer cancel()
 
@@ -1018,12 +1205,11 @@ func (p *Pipe) initReadHead(ctx context.Context) (string, []listedObject, bool) 
 		Recursive: true,
 	})
 	objects := make([]listedObject, 0, 16)
-	failed := false
+	var listErr error
 	for object := range objectCh {
 		if object.Err != nil {
-			failed = true
-			if listCtx.Err() == nil && ctx.Err() == nil && p.logger != nil {
-				p.logger.Warn("silo: list objects under ", p.readPrefix, ": ", object.Err)
+			if listErr == nil {
+				listErr = object.Err
 			}
 			continue
 		}
@@ -1033,17 +1219,17 @@ func (p *Pipe) initReadHead(ctx context.Context) (string, []listedObject, bool) 
 			modified: object.LastModified,
 		})
 	}
-	if listCtx.Err() != nil && ctx.Err() == nil && p.logger != nil {
-		p.logger.Warn("silo: initial list under ", p.readPrefix, " timed out")
+	if listErr == nil && listCtx.Err() != nil {
+		listErr = listCtx.Err()
 	}
-	if failed {
-		return "", nil, false
+	if listErr != nil {
+		return "", nil, false, listErr
 	}
 	if len(objects) == 0 {
-		return "", nil, true
+		return "", nil, true, nil
 	}
 	sort.Slice(objects, func(i, j int) bool { return objects[i].key < objects[j].key })
-	return objects[len(objects)-1].key, objects, true
+	return objects[len(objects)-1].key, objects, true, nil
 }
 
 func (p *Pipe) advanceReadHead(key string) {
@@ -1168,7 +1354,7 @@ func (p *Pipe) processFile(ctx context.Context, obj listedObject) bool {
 		return false
 	}
 
-	readCtx, cancelRead := context.WithTimeout(ctx, s3RequestTimeout)
+	readCtx, cancelRead := p.s3Context(s3RequestTimeout)
 	objReader, err := p.store.GetObject(readCtx, p.cfg.Bucket, key, minio.GetObjectOptions{})
 	if err != nil {
 		cancelRead()

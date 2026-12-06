@@ -5,10 +5,16 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"net/http"
+	"net/http/httptest"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/minio/minio-go/v7"
+
+	"github.com/Esteviredzu/shampoore/internal/transport"
 )
 
 func appendBatchMessage(batch, msg []byte) []byte {
@@ -273,5 +279,103 @@ func TestEnsureBucketCreatesMissingBucket(t *testing.T) {
 	store.makeErr = errors.New("access denied")
 	if err := ensureBucket(ctx, store, "denied"); err == nil {
 		t.Fatal("expected access denied error")
+	}
+}
+
+func TestS3TransportForcesIdentityEncoding(t *testing.T) {
+	var gotEncoding string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotEncoding = r.Header.Get("Accept-Encoding")
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer srv.Close()
+
+	cfg := testSiloConfig("identity-bucket", "")
+	tr := newS3Transport(&cfg)
+	req, err := http.NewRequest(http.MethodGet, srv.URL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := tr.RoundTrip(req)
+	if err != nil {
+		t.Fatalf("round trip: %v", err)
+	}
+	_ = resp.Body.Close()
+	if gotEncoding != "identity" {
+		t.Fatalf("S3 Accept-Encoding = %q, want identity (minio-go parses XML itself)", gotEncoding)
+	}
+}
+
+type failingListStore struct {
+	*fakeStore
+	err   error
+	calls atomic.Int64
+}
+
+func (s *failingListStore) ListObjects(context.Context, string, minio.ListObjectsOptions) <-chan minio.ObjectInfo {
+	s.calls.Add(1)
+	ch := make(chan minio.ObjectInfo, 1)
+	ch <- minio.ObjectInfo{Err: s.err}
+	close(ch)
+	return ch
+}
+
+type countingLogger struct {
+	testLogger
+	mu    sync.Mutex
+	warns int
+}
+
+func (l *countingLogger) Warn(...any) {
+	l.mu.Lock()
+	l.warns++
+	l.mu.Unlock()
+}
+
+func (l *countingLogger) warnings() int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.warns
+}
+
+func TestSiloListErrorUsesExponentialBackoffAndDegrades(t *testing.T) {
+	store := &failingListStore{
+		fakeStore: newFakeStore("broken-bucket"),
+		err:       errors.New("XML syntax error on line 1: invalid character entity"),
+	}
+	cfg := testSiloConfig("broken-bucket", "")
+	cfg.PollIntervalMs = 1
+	logger := &countingLogger{}
+	pipe, err := newPipeWithStore(&cfg, "client", logger, store)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := pipe.Start(ctx); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	defer func() { _ = pipe.Stop(context.Background()) }()
+
+	time.Sleep(2200 * time.Millisecond)
+	calls := store.calls.Load()
+	if calls < 2 {
+		t.Fatalf("ListObjects calls = %d, want retries", calls)
+	}
+	if calls > 8 {
+		t.Fatalf("ListObjects calls = %d in 2.2s; error backoff is not working", calls)
+	}
+	if !pipe.Degraded() {
+		t.Fatal("pipe must be degraded after repeated ListObjects errors")
+	}
+	if warnings := logger.warnings(); warnings > 2 {
+		t.Fatalf("repeated ListObjects errors logged %d times, want throttled", warnings)
+	}
+
+	recvCtx, recvCancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer recvCancel()
+	if _, err := pipe.ReceiveMessage(recvCtx); !errors.Is(err, transport.ErrPipeReset) {
+		t.Fatalf("ReceiveMessage on a degraded pipe = %v, want ErrPipeReset", err)
 	}
 }

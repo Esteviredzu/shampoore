@@ -56,6 +56,16 @@ func (t *secureTransport) BytesAcked() int64     { return t.inner.BytesAcked() }
 
 func (t *secureTransport) Authenticated() bool { return true }
 
+func (t *secureTransport) Degraded() bool {
+	if d, ok := t.inner.(interface{ Degraded() bool }); ok {
+		return d.Degraded()
+	}
+	if d, ok := t.pipe.(interface{ Degraded() bool }); ok {
+		return d.Degraded()
+	}
+	return false
+}
+
 func (t *secureTransport) WalkLayers() []transport.Layer {
 	if tw, ok := t.pipe.(transport.Telemetry); ok {
 		return tw.WalkLayers()

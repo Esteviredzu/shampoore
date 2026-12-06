@@ -71,6 +71,21 @@ func TestApplyHeadersAndSDKTransport(t *testing.T) {
 	if gotUA != s.Meta().UserAgent || gotSDK != "" {
 		t.Fatalf("SDK headers not normalized: UA=%q SDK=%q", gotUA, gotSDK)
 	}
+
+	var gotEncoding string
+	compressedBase := roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+		gotEncoding = r.Header.Get("Accept-Encoding")
+		return &http.Response{StatusCode: http.StatusNoContent, Header: make(http.Header), Body: http.NoBody, Request: r}, nil
+	})
+	identity := s.SDKTransport(compressedBase, SDKTransportOptions{DisableCompression: true})
+	identityReq := httptest.NewRequest(http.MethodGet, "https://example.test/api", nil)
+	identityReq.Header.Set("Accept-Encoding", "gzip, br")
+	if _, err := identity.RoundTrip(identityReq); err != nil {
+		t.Fatal(err)
+	}
+	if gotEncoding != "identity" {
+		t.Fatalf("DisableCompression Accept-Encoding = %q, want identity", gotEncoding)
+	}
 }
 
 func TestHTTP1TransportAndWSDialerAreConfigured(t *testing.T) {

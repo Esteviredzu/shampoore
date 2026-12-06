@@ -14,6 +14,7 @@ import (
 	"github.com/Esteviredzu/shampoore/internal/app"
 	"github.com/Esteviredzu/shampoore/internal/geofilter"
 	"github.com/Esteviredzu/shampoore/internal/logging"
+	"github.com/Esteviredzu/shampoore/internal/netdial"
 	"github.com/Esteviredzu/shampoore/internal/runtime"
 	"github.com/Esteviredzu/shampoore/internal/socks5"
 
@@ -76,6 +77,15 @@ func main() {
 	)
 	defer cancel()
 
+	if mode == app.ModeTUN {
+
+		if netdial.EnableTUNMarker() {
+			defer netdial.SetMarker(0)
+		} else {
+			log.Printf("client: SO_MARK is not permitted; using legacy /32 bypass routes")
+		}
+	}
+
 	rt, mux, err := app.BuildClient(ctx, s, lg)
 	if err != nil {
 		log.Fatalf("build runtime: %v", err)
@@ -103,8 +113,9 @@ func main() {
 
 	case app.ModeTUN:
 		go func() {
-			if err := runtime.StartClientTUN(ctx, s, rt, mux); err != nil {
+			if err := runtime.StartClientTUN(ctx, s, rt, mux, filter); err != nil {
 				log.Printf("tun stopped: %v", err)
+				cancel()
 			}
 		}()
 		println("tun enabled on", eff.String("tun_name", "shampoore0"))

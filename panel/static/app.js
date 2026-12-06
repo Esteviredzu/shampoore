@@ -1450,9 +1450,14 @@ function relativeTime(value) {
 function nodeStatusText(node) {
   const status = node.status || 'new';
   if (status === 'deploying') return t('nodes.statusDeploying');
+  if (status === 'offline') return t('nodes.statusOffline');
   if (status === 'stopped') return t('nodes.statusStopped');
   if (status === 'error') return t('nodes.statusError');
-  if (status === 'deployed' || status === 'online') return t('nodes.statusOnline');
+  if (status === 'deployed' || status === 'online') {
+    // `online` is computed from the agent heartbeat freshness, so a node that
+    // died while the persisted status still says "online" is shown offline.
+    return node.online === false ? t('nodes.statusOffline') : t('nodes.statusOnline');
+  }
   return t('nodes.statusNew');
 }
 
@@ -1660,7 +1665,7 @@ function networkSubscriptionsEnabled() {
 }
 
 function statusClass(status) {
-  return ['new', 'deploying', 'deployed', 'online', 'stopped', 'error'].includes(status) ? status : 'new';
+  return ['new', 'deploying', 'deployed', 'online', 'offline', 'stopped', 'error'].includes(status) ? status : 'new';
 }
 
 function nodeServicesRunning(node) {
@@ -1820,7 +1825,7 @@ function renderNodes() {
     return;
   }
   root.innerHTML = fleet.nodes.map(node => {
-    const deployed = node.status === 'deployed' || node.status === 'online';
+    const deployed = node.status === 'deployed' || node.status === 'online' || node.status === 'offline';
     const servicesRunning = nodeServicesRunning(node);
     const canToggleServices = node.status !== 'new' && node.status !== 'deploying';
     return `

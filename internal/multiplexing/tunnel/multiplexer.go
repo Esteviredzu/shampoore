@@ -630,8 +630,8 @@ func (m *TunnelMultiplexer) heartbeatLoop(ctx context.Context) {
 		timeout := m.pingTimeout()
 		last := m.lastRecv.Load()
 		if last > 0 && time.Since(time.Unix(0, last)) > timeout {
-			m.failSession(fmt.Errorf("tunnel: peer silent for %s", timeout))
-			return false
+
+			m.resetPeerSilence(timeout)
 		}
 		return true
 	})
@@ -1433,6 +1433,19 @@ func (m *TunnelMultiplexer) receiveLoop() {
 			continue
 		}
 	}
+}
+
+func (m *TunnelMultiplexer) resetPeerSilence(timeout time.Duration) {
+	if m.logger != nil {
+		m.logger.Warn("tunnel: peer silent for ", timeout, "; resetting the session")
+	}
+
+	if n, ok := m.transport.(interface{ NotifyNetworkChanged() }); ok {
+		n.NotifyNetworkChanged()
+		m.handleTransportReset()
+		return
+	}
+	m.failSession(fmt.Errorf("tunnel: peer silent for %s", timeout))
 }
 
 func (m *TunnelMultiplexer) handleTransportReset() {
