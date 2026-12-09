@@ -60,6 +60,7 @@ type ManagedEntry struct {
 	startedAt  time.Time
 	updatedAt  time.Time
 	generation uint64
+	restarts   int
 
 	rt        *app.Runtime
 	mux       multiplexing.StreamMultiplexer
@@ -333,6 +334,10 @@ func (m *Manager) startEntrySync(me *ManagedEntry, gen uint64) error {
 		}
 		return fmt.Errorf("mux start: %w", err)
 	}
+
+	if tel, ok := mux.(transport.Telemetry); ok {
+		rt.SetIdleTelemetry(tel.WalkLayers, mux)
+	}
 	if err := rt.Start(ctx); err != nil {
 		if stopErr := mux.Stop(context.Background()); stopErr != nil {
 			logger.Warn("manager: ", me.Name, ": stop mux: ", stopErr)
@@ -373,6 +378,9 @@ func (m *Manager) startEntrySync(me *ManagedEntry, gen uint64) error {
 	me.statsAgg = transport.NewStatsAggregator()
 	me.mu.Unlock()
 	m.syncUserLimits()
+	if watchdog, ok := mux.(interface{ Done() <-chan struct{} }); ok {
+		m.superviseEntry(me, gen, watchdog.Done())
+	}
 	return nil
 }
 
@@ -435,9 +443,94 @@ func (m *Manager) startSessionServer(
 	me.statsAgg = transport.NewStatsAggregator()
 	me.mu.Unlock()
 
+	if watchdog, ok := sessions.(interface{ Done() <-chan struct{} }); ok {
+		m.superviseEntry(me, gen, watchdog.Done())
+	}
+
 	logger.Info("manager: ", me.Name, " multiuser session server running")
 	m.syncUserLimits()
 	return nil
+}
+
+var sessionRestartBackoff = []time.Duration{time.Second, 2 * time.Second, 4 * time.Second}
+
+const sessionStableRuntime = 2 * time.Minute
+
+func (m *Manager) superviseEntry(me *ManagedEntry, gen uint64, done <-chan struct{}) {
+	if me == nil || done == nil {
+		return
+	}
+	var managerDone <-chan struct{}
+	if m.ctx != nil {
+		managerDone = m.ctx.Done()
+	}
+	go func() {
+		select {
+		case <-done:
+		case <-managerDone:
+			return
+		}
+
+		me.mu.Lock()
+		if me.generation != gen || me.status != StatusRunning {
+			me.mu.Unlock()
+			return
+		}
+		restarts := me.restarts
+		ranFor := time.Since(me.startedAt)
+		me.mu.Unlock()
+
+		if restarts >= len(sessionRestartBackoff) {
+			if ranFor < sessionStableRuntime {
+				me.mu.Lock()
+				if me.generation == gen {
+					me.status = StatusError
+					me.lastError = "session ended repeatedly; automatic restart budget exhausted"
+				}
+				me.mu.Unlock()
+				m.logger.Warn("manager: ", me.Name,
+					": session ended repeatedly; automatic restart budget exhausted")
+				return
+			}
+			restarts = 0
+		}
+		if restarts >= len(sessionRestartBackoff) {
+			restarts = len(sessionRestartBackoff) - 1
+		}
+		wait := sessionRestartBackoff[restarts]
+		m.logger.Warn("manager: ", me.Name, ": session ended unexpectedly; restarting in ", wait)
+		timer := time.NewTimer(wait)
+		defer timer.Stop()
+		select {
+		case <-timer.C:
+		case <-managerDone:
+			return
+		}
+
+		me.mu.Lock()
+		if me.generation != gen || me.status != StatusRunning {
+			me.mu.Unlock()
+			return
+		}
+		me.restarts = restarts + 1
+		me.mu.Unlock()
+
+		if !m.entryEnabled(me.Name) {
+			return
+		}
+		m.stopEntry(me)
+		m.startEntry(me)
+	}()
+}
+
+func (m *Manager) entryEnabled(name string) bool {
+	if m.startAll {
+		return true
+	}
+	if m.state == nil {
+		return false
+	}
+	return m.state.IsEnabled(name)
 }
 
 func (m *Manager) stopEntry(me *ManagedEntry) {
@@ -745,6 +838,9 @@ func (m *Manager) Update(name string, entry ConfigEntry) error {
 	}
 
 	m.stopEntry(me)
+	me.mu.Lock()
+	me.restarts = 0
+	me.mu.Unlock()
 
 	if newName != name {
 		newPath := filepath.Join(filepath.Dir(me.FilePath), sanitizeName(newName)+".json")
@@ -832,6 +928,9 @@ func (m *Manager) SetEnabled(name string, enabled bool) error {
 	me.mu.Unlock()
 
 	if enabled {
+		me.mu.Lock()
+		me.restarts = 0
+		me.mu.Unlock()
 		m.startEntry(me)
 	} else {
 		m.stopEntry(me)
@@ -847,6 +946,9 @@ func (m *Manager) Restart(name string) error {
 		return fmt.Errorf("config %q not found", name)
 	}
 	m.stopEntry(me)
+	me.mu.Lock()
+	me.restarts = 0
+	me.mu.Unlock()
 
 	if me.FilePath != "" {
 		data, err := os.ReadFile(me.FilePath)

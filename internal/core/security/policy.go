@@ -115,5 +115,5 @@ func wrapTransport(inner transport.Transport, password, role string, log logging
 	if err != nil {
 		return nil, err
 	}
-	return &secureTransport{pipe: pipe, inner: inner}, nil
+	return &secureTransport{pipe: pipe, inner: inner, server: role == RoleServer}, nil
 }

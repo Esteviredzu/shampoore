@@ -70,7 +70,7 @@ func defaultProfile() httpstream.MimicProfile {
 		MaxStreamDuration: 36 * time.Minute,
 
 		DownlinkReplayBytes: 16 << 20,
-		AckInterval:         12 * time.Second,
+		AckInterval:         500 * time.Millisecond,
 		MaxUplinkInflight:   2,
 		Padding:             httpstream.Padding{MinPad: 64, MaxPad: 512},
 		UplinkBatchWindow:   15 * time.Millisecond,

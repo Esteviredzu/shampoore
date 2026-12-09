@@ -58,7 +58,7 @@ func TestPipeLastPublishOK(t *testing.T) {
 	}
 }
 
-func TestNewProviderConnectFailureCleansUp(t *testing.T) {
+func TestNewProviderConnectFailureIsAsyncAndStoppable(t *testing.T) {
 	cfg := Config{
 		SignalURL: "ws://127.0.0.1:1",
 		APIKey:    "key",
@@ -69,14 +69,22 @@ func TestNewProviderConnectFailureCleansUp(t *testing.T) {
 
 	started := time.Now()
 	p, err := NewProvider(context.Background(), cfg, nopLogger{})
-	if err == nil {
-		if p != nil {
-			_ = p.Stop(context.Background())
-		}
-		t.Fatal("expected a connect error against an unreachable signal server")
+	if err != nil {
+		t.Fatalf("NewProvider: %v", err)
 	}
-	if elapsed := time.Since(started); elapsed > 25*time.Second {
-		t.Fatalf("connect failure took too long: %s", elapsed)
+	if p == nil {
+		t.Fatal("NewProvider returned a nil provider")
+	}
+	if elapsed := time.Since(started); elapsed > 2*time.Second {
+		t.Fatalf("NewProvider blocked for %s", elapsed)
+	}
+	select {
+	case <-p.Ready():
+		t.Fatal("provider became ready against an unreachable signal server")
+	default:
+	}
+	if err := p.Stop(context.Background()); err != nil {
+		t.Fatalf("Stop: %v", err)
 	}
 }
 

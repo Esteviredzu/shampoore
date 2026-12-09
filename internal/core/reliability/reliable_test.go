@@ -387,3 +387,31 @@ func TestUnencryptedSessionStillAcceptsPackets(t *testing.T) {
 		t.Fatalf("remote session = %q, want %q", remote, sender)
 	}
 }
+
+func TestCodecDecodeAliasesInputBuffer(t *testing.T) {
+	codec, err := NewReliableCodec(64)
+	if err != nil {
+		t.Fatalf("codec: %v", err)
+	}
+	sessionID := "11111111-1111-1111-1111-111111111111"
+	chunks, err := codec.Encode(sessionID, 1, []byte("hello"))
+	if err != nil {
+		t.Fatalf("encode: %v", err)
+	}
+	pkt := codec.Decode(chunks[0])
+	if pkt == nil || len(pkt.Data) != 5 {
+		t.Fatalf("decode = %+v", pkt)
+	}
+	if &pkt.Data[0] != &chunks[0][headerSize] {
+		t.Fatal("Decode copied the payload instead of aliasing the input")
+	}
+}
+
+func TestTransferKeyFormat(t *testing.T) {
+	if got, want := transferKey("d", "sess", "", 7, 3), "d:sess:7:3"; got != want {
+		t.Fatalf("data key = %q, want %q", got, want)
+	}
+	if got, want := transferKey("a", "mine", "theirs", 9, 0), "a:mine:theirs:9"; got != want {
+		t.Fatalf("ack key = %q, want %q", got, want)
+	}
+}

@@ -122,13 +122,6 @@ func buildTransport(
 		}
 	}
 
-	creds, err := Bootstrap(ctx, cfg.Hash, cfg.UTLSProfile)
-	if err != nil {
-		return nil, err
-	}
-
-	logger.Info("yandex: bootstrap ok; hash=", creds.Presentation)
-	logger.Info("yandex: participant=", creds.Participant)
 	logger.Info("yandex: namespace=", cfg.Namespace)
 
 	namespace := effectiveNamespace(cfg)
@@ -139,18 +132,24 @@ func buildTransport(
 		logger.Warn("yandex: transport namespace is empty; SecurePipe is not route-salted (regenerate the route config)")
 	}
 
-	boardCfg := DefaultBoardConfig()
-	boardCfg.QueueSize = cfg.BoardQueue
-	boardCfg.HeartbeatDisabled = cfg.HeartbeatDisabled
-	boardCfg.UTLSProfile = cfg.UTLSProfile
-	boardCfg.Session = creds.session
-
-	client := NewBoardClient(logger, creds, boardCfg)
-	if err := client.Connect(ctx); err != nil {
-		return nil, err
+	connector := func(connectCtx context.Context) (*BoardClient, error) {
+		creds, err := Bootstrap(connectCtx, cfg.Hash, cfg.UTLSProfile)
+		if err != nil {
+			return nil, err
+		}
+		logger.Info("yandex: bootstrap ok; hash=", creds.Presentation)
+		logger.Info("yandex: participant=", creds.Participant)
+		boardCfg := DefaultBoardConfig()
+		boardCfg.QueueSize = cfg.BoardQueue
+		boardCfg.HeartbeatDisabled = cfg.HeartbeatDisabled
+		boardCfg.UTLSProfile = cfg.UTLSProfile
+		boardCfg.Session = creds.session
+		client := NewBoardClient(logger, creds, boardCfg)
+		if err := client.Connect(connectCtx); err != nil {
+			return nil, err
+		}
+		return client, nil
 	}
-
-	client.StartPeriodicHeartbeat(ctx)
 
 	pipeCfg := DefaultPipeConfig()
 	pipeCfg.QueueSize = cfg.PipeQueue
@@ -161,7 +160,7 @@ func buildTransport(
 	pipeCfg.DeleteFlushMs = cfg.DeleteFlushMs
 	pipeCfg.StatsEnabled = !cfg.StatsDisabled
 
-	pipe := NewYandexPipe(client, logger, pipeCfg)
+	pipe := NewYandexPipeLazy(connector, logger, pipeCfg)
 
 	session, err := reliability.NewReliableSession(pipe, logger, reliability.Config{
 		Window:             eff.Int("reliable_window", 64),
@@ -190,7 +189,7 @@ func buildTransport(
 			BatchPause:   time.Duration(cfg.WorkerBatchPauseMs) * time.Millisecond,
 			UTLSProfile:  cfg.UTLSProfile,
 		}
-		sides = append(sides, NewCleanupWorker(creds, logger, workerCfg))
+		sides = append(sides, NewCleanupWorker(cfg.Hash, cfg.UTLSProfile, logger, workerCfg))
 	}
 
 	if role == "server" {

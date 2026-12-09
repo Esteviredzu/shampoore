@@ -2,7 +2,7 @@ package multipipe
 
 import "github.com/Esteviredzu/shampoore/internal/app"
 
-var strategyIDs = []string{"flowmux", "bond"}
+var strategyIDs = []string{"bond", "flowmux"}
 
 func Strategies() []app.MultiStrategy {
 	out := make([]app.MultiStrategy, 0, len(strategyIDs))

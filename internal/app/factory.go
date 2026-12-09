@@ -42,6 +42,7 @@ func BuildRuntime(
 
 	rt := NewRuntime(res.Transport, res.Provider, res.BypassHosts, res.Side)
 	rt.StreamMux = res.StreamMux
+	rt.NewMux = res.NewMux
 	rt.ConnectedIPs = res.ConnectedIPs
 	rt.UserRegistry = res.UserRegistry
 	rt.UserRegistries = res.UserRegistries

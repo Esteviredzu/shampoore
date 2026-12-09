@@ -207,3 +207,21 @@ func TestNormalizeUserID(t *testing.T) {
 		t.Fatalf("unexpected normalized id: %q", got)
 	}
 }
+
+func TestAddTrafficNormalizedSkipsNormalization(t *testing.T) {
+	r := NewRegistry()
+	id := "11111111-1111-1111-1111-111111111111"
+	if err := r.Upsert(UserSpec{UserID: id, Enabled: true}); err != nil {
+		t.Fatalf("upsert: %v", err)
+	}
+	if err := r.AddTrafficNormalized(id, 7, 3); err != nil {
+		t.Fatalf("AddTrafficNormalized: %v", err)
+	}
+
+	if err := r.AddTrafficNormalized("  "+id+"  ", 1, 0); !errors.Is(err, ErrUserNotFound) {
+		t.Fatalf("non-normalized id error = %v, want ErrUserNotFound", err)
+	}
+	if err := r.AddTrafficNormalized("", 1, 0); !errors.Is(err, ErrUserIDRequired) {
+		t.Fatalf("empty id error = %v, want ErrUserIDRequired", err)
+	}
+}

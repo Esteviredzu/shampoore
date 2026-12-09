@@ -16,6 +16,7 @@ import (
 	"github.com/Esteviredzu/shampoore/internal/logging"
 	"github.com/Esteviredzu/shampoore/internal/multipipe/bond"
 	"github.com/Esteviredzu/shampoore/internal/multipipe/flowmux"
+	"github.com/Esteviredzu/shampoore/internal/multiplexing"
 	"github.com/Esteviredzu/shampoore/internal/multiplexing/tunnel"
 	"github.com/Esteviredzu/shampoore/internal/transport"
 )
@@ -206,6 +207,16 @@ func build(
 			return nil, fmt.Errorf("multipipe: flowmux: %w", err)
 		}
 		result.StreamMux = fm
+		result.NewMux = func() multiplexing.StreamMultiplexer {
+			rebuilt, err := flowmux.New(transports, names, logger, fmCfg)
+			if err != nil {
+				if logger != nil {
+					logger.Warn("multipipe: rebuild flowmux: ", err)
+				}
+				return nil
+			}
+			return rebuilt
+		}
 		logger.Info("multipipe: flowmux enabled, subflows=", len(transports))
 		return result, nil
 
@@ -217,6 +228,17 @@ func build(
 		}
 		bm.SetIdentity(s.UserID, s.ExitNodeID)
 		result.StreamMux = bm
+		result.NewMux = func() multiplexing.StreamMultiplexer {
+			rebuilt, err := bond.NewMux(transports, names, logger)
+			if err != nil {
+				if logger != nil {
+					logger.Warn("multipipe: rebuild bond: ", err)
+				}
+				return nil
+			}
+			rebuilt.SetIdentity(s.UserID, s.ExitNodeID)
+			return rebuilt
+		}
 		logger.Info("multipipe: bond enabled, subflows=", len(transports))
 		return result, nil
 
@@ -295,10 +317,40 @@ type compositeSessionServer struct {
 	mu      sync.Mutex
 	handler app.SessionHandler
 	started bool
+	ctx     context.Context
+
+	doneCh   chan struct{}
+	doneOnce sync.Once
 }
 
 func newCompositeSessionServer(children []app.SessionServer) *compositeSessionServer {
-	return &compositeSessionServer{children: children}
+	return &compositeSessionServer{
+		children: children,
+		doneCh:   make(chan struct{}),
+	}
+}
+
+func (c *compositeSessionServer) Done() <-chan struct{} {
+	if c == nil {
+		return nil
+	}
+	c.mu.Lock()
+	done := c.doneCh
+	c.mu.Unlock()
+	return done
+}
+
+func (c *compositeSessionServer) signalDone() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	ch := c.doneCh
+	c.mu.Unlock()
+	if ch == nil {
+		return
+	}
+	c.doneOnce.Do(func() { close(ch) })
 }
 
 func (c *compositeSessionServer) SetSessionHandler(handler app.SessionHandler) {
@@ -317,6 +369,7 @@ func (c *compositeSessionServer) Start(ctx context.Context) error {
 		return nil
 	}
 	c.started = true
+	c.ctx = ctx
 	handler := c.handler
 	c.mu.Unlock()
 
@@ -333,6 +386,23 @@ func (c *compositeSessionServer) Start(ctx context.Context) error {
 			c.mu.Unlock()
 			return fmt.Errorf("multipipe: start subflow session %d: %w", i, err)
 		}
+	}
+	for _, child := range c.children {
+		watcher, ok := child.(interface{ Done() <-chan struct{} })
+		if !ok {
+			continue
+		}
+		done := watcher.Done()
+		if done == nil {
+			continue
+		}
+		go func(done <-chan struct{}) {
+			select {
+			case <-done:
+				c.signalDone()
+			case <-ctx.Done():
+			}
+		}(done)
 	}
 	return nil
 }

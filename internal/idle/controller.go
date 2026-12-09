@@ -266,6 +266,35 @@ func (c *Controller) setLastUsefulLocked(t time.Time) {
 	c.lastUsefulNs.Store(t.UnixNano())
 }
 
+func (c *Controller) ObserveInteractive(sent, recv int64) {
+	if c == nil {
+		return
+	}
+	if sent < 0 {
+		sent = 0
+	}
+	if recv < 0 {
+		recv = 0
+	}
+	if sent+recv == 0 {
+		return
+	}
+	if c.stateAtomic.Load() == int32(Active) {
+		c.lastUsefulNs.Store(c.now().UnixNano())
+		return
+	}
+	c.mu.Lock()
+	c.setLastUsefulLocked(c.now())
+	c.pending = 0
+	c.pendingBytes.Store(0)
+	var subs []func(State)
+	if c.state != Active {
+		subs = c.setStateLocked(Active)
+	}
+	c.mu.Unlock()
+	c.notify(subs)
+}
+
 func (c *Controller) Apply(s Sample) {
 	if c == nil {
 		return
@@ -563,3 +592,5 @@ func Interval(active, idle, deep time.Duration) time.Duration {
 func Poke() { Current().Poke() }
 
 func Observe(sent, recv int64) { Current().Observe(sent, recv) }
+
+func ObserveInteractive(sent, recv int64) { Current().ObserveInteractive(sent, recv) }

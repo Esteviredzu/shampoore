@@ -18,8 +18,7 @@ import (
 const (
 	frameDur = 33 * time.Millisecond
 
-	writeSampleTimeout = 5 * time.Second
-	vp8MaxPayload      = (1 << 19) - 1 - 7
+	vp8MaxPayload = (1 << 19) - 1 - 7
 
 	incomingBufferSize = 4096
 
@@ -29,6 +28,8 @@ const (
 	pliMaxGapPackets = 2048
 	reconnectGap     = 3 * time.Second
 )
+
+var writeSampleTimeout = 5 * time.Second
 
 type Tunnel struct {
 	trackMu      sync.RWMutex
@@ -309,6 +310,7 @@ func (t *Tunnel) WriteRawVP8(data []byte) error {
 		return errors.New("vp8: publisher track not set")
 	}
 
+	gen := t.gen.Load()
 	done := make(chan error, 1)
 	go func() {
 		t.writeMu.Lock()
@@ -320,10 +322,16 @@ func (t *Tunnel) WriteRawVP8(data []byte) error {
 	case err := <-done:
 		if err == nil {
 			t.lastWriteAt.Store(time.Now().UnixNano())
+		} else {
+
+			t.reportError(gen, fmt.Errorf("vp8: write sample: %w", err))
 		}
 		return err
 	case <-time.After(writeSampleTimeout):
-		return errors.New("vp8: write sample timeout")
+
+		err := errors.New("vp8: write sample timeout")
+		t.reportError(gen, err)
+		return err
 	case <-t.closed:
 		return errors.New("vp8: tunnel closed")
 	}
@@ -344,6 +352,7 @@ func (t *Tunnel) WriteSharingVP8(data []byte) error {
 		return errors.New("vp8: payload too large")
 	}
 
+	gen := t.gen.Load()
 	done := make(chan error, 1)
 	go func() {
 		t.writeMu.Lock()
@@ -353,9 +362,14 @@ func (t *Tunnel) WriteSharingVP8(data []byte) error {
 
 	select {
 	case err := <-done:
+		if err != nil {
+			t.reportError(gen, fmt.Errorf("vp8: sharing write sample: %w", err))
+		}
 		return err
 	case <-time.After(writeSampleTimeout):
-		return errors.New("vp8: sharing write sample timeout")
+		err := errors.New("vp8: sharing write sample timeout")
+		t.reportError(gen, err)
+		return err
 	case <-t.closed:
 		return errors.New("vp8: tunnel closed")
 	}

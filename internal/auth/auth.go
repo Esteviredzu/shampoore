@@ -358,15 +358,25 @@ func (r *UserRegistry) AddTraffic(userID string, rx, tx int64) error {
 	if r == nil {
 		return nil
 	}
+	id, err := NormalizeUserID(userID)
+	if err != nil {
+		return err
+	}
+	return r.AddTrafficNormalized(id, rx, tx)
+}
+
+func (r *UserRegistry) AddTrafficNormalized(id string, rx, tx int64) error {
+	if r == nil {
+		return nil
+	}
 	if rx < 0 {
 		rx = 0
 	}
 	if tx < 0 {
 		tx = 0
 	}
-	id, err := NormalizeUserID(userID)
-	if err != nil {
-		return err
+	if id == "" {
+		return ErrUserIDRequired
 	}
 
 	r.mu.RLock()

@@ -3,7 +3,9 @@ package app
 import (
 	"context"
 	"errors"
+	"io"
 	"testing"
+	"time"
 
 	"github.com/Esteviredzu/shampoore/internal/auth"
 	"github.com/Esteviredzu/shampoore/internal/logging"
@@ -43,3 +45,30 @@ func TestSingleSessionServerPropagatesTransportStartError(t *testing.T) {
 }
 
 var _ transport.Transport = failingStartTransport{}
+
+type dyingTransport struct{}
+
+func (dyingTransport) Start(context.Context) error             { return nil }
+func (dyingTransport) Stop(context.Context) error              { return nil }
+func (dyingTransport) Send(context.Context, []byte) error      { return nil }
+func (dyingTransport) Receive(context.Context) ([]byte, error) { return nil, io.EOF }
+func (dyingTransport) MaxMessageSize() int                     { return 1 << 20 }
+func (dyingTransport) BytesDelivered() int64                   { return 0 }
+func (dyingTransport) BytesAcked() int64                       { return 0 }
+
+var _ transport.Transport = dyingTransport{}
+
+func TestSingleSessionServerDoneAfterMuxFailure(t *testing.T) {
+	srv := NewSingleSessionServer(dyingTransport{}, logging.New("single-session-test", false),
+		tunnel.Config{}, auth.NewRegistry(), nil)
+	if err := srv.Start(context.Background()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer srv.Stop(context.Background())
+
+	select {
+	case <-srv.Done():
+	case <-time.After(2 * time.Second):
+		t.Fatal("Done did not close after the multiplexer failed")
+	}
+}

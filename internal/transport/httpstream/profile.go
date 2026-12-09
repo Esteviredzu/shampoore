@@ -121,6 +121,8 @@ func (p MimicProfile) Normalize() MimicProfile {
 	if out.DownlinkMode == "" {
 		out.DownlinkMode = DownlinkStream
 	}
+
+	out.ImmediateOnUplink = true
 	if out.UTLSProfile == "" {
 		out.UTLSProfile = string(utlsdial.DefaultProfile)
 	} else {
@@ -146,10 +148,10 @@ func (p MimicProfile) Normalize() MimicProfile {
 		out.TargetChunkMax = out.TargetChunkMin
 	}
 	if out.IdlePauseMin <= 0 {
-		out.IdlePauseMin = 150 * time.Millisecond
+		out.IdlePauseMin = 20 * time.Millisecond
 	}
 	if out.IdlePauseMax <= 0 {
-		out.IdlePauseMax = 900 * time.Millisecond
+		out.IdlePauseMax = 80 * time.Millisecond
 	}
 	if out.IdlePauseMax < out.IdlePauseMin {
 		out.IdlePauseMax = out.IdlePauseMin

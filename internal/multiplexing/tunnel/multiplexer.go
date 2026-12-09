@@ -57,6 +57,8 @@ type Config struct {
 	PingTimeout  time.Duration
 
 	Idle *idle.Controller
+
+	WaitOpenAck bool
 }
 
 const (
@@ -119,6 +121,8 @@ type outboundCmd struct {
 	epoch uint32
 	done  chan error
 	ctx   context.Context
+
+	data bool
 }
 
 type TunnelMultiplexer struct {
@@ -163,6 +167,7 @@ type TunnelMultiplexer struct {
 	helloEpoch   uint32
 	helloErr     error
 	helloSettled bool
+	helloClosed  bool
 	helloAcked   atomic.Bool
 
 	incoming chan multiplexing.Stream
@@ -292,11 +297,24 @@ func (m *TunnelMultiplexer) Start(ctx context.Context) error {
 	go m.heartbeatLoop(muxCtx)
 
 	if m.hasClientIdentity() {
-		helloCtx, helloCancel := context.WithTimeout(muxCtx, 2*time.Second)
-		m.sendHello(helloCtx)
-		helloCancel()
+		go m.helloWhenReady(muxCtx)
 	}
 	return nil
+}
+
+func (m *TunnelMultiplexer) helloWhenReady(ctx context.Context) {
+	if r, ok := m.transport.(transport.Ready); ok && r != nil {
+		select {
+		case <-r.Ready():
+		case <-ctx.Done():
+			return
+		case <-time.After(30 * time.Second):
+
+		}
+	}
+	helloCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	m.sendHello(helloCtx)
 }
 
 func (m *TunnelMultiplexer) hasClientIdentity() bool {
@@ -329,6 +347,7 @@ func (m *TunnelMultiplexer) resetHelloGateLocked() {
 	m.helloEpoch = 0
 	m.helloErr = nil
 	m.helloSettled = false
+	m.helloClosed = false
 }
 
 func (m *TunnelMultiplexer) helloSatisfiedLocked() bool {
@@ -340,7 +359,12 @@ func (m *TunnelMultiplexer) helloSatisfiedLocked() bool {
 
 func (m *TunnelMultiplexer) settleHello(epoch uint32, err error) {
 	m.mu.Lock()
-	if m.epoch.Load() != epoch || m.helloSettled {
+	if m.epoch.Load() != epoch {
+		m.mu.Unlock()
+		return
+	}
+	if m.helloSettled && (m.helloErr == nil || err != nil) {
+
 		m.mu.Unlock()
 		return
 	}
@@ -350,9 +374,11 @@ func (m *TunnelMultiplexer) settleHello(epoch uint32, err error) {
 	}
 	m.helloSettled = true
 	ready := m.helloReady
+	closed := m.helloClosed
+	m.helloClosed = true
 	m.mu.Unlock()
 
-	if ready != nil {
+	if ready != nil && !closed {
 		close(ready)
 	}
 }
@@ -462,6 +488,8 @@ func (m *TunnelMultiplexer) sendHelloLocked(ctx context.Context) {
 		if !isBenignFlushError(err) {
 			m.logger.Debug("tunnel: flush hello: ", err)
 		}
+
+		return
 	}
 	m.settleHello(epoch, nil)
 }
@@ -886,7 +914,7 @@ func (m *TunnelMultiplexer) OpenStream(
 			return nil, fmt.Errorf("tunnel: flush open frame: %w", err)
 		}
 
-		if m.peerModern.Load() {
+		if m.peerModern.Load() && m.cfg.WaitOpenAck {
 			if err := m.waitOpenAck(ctx, stream, frame); err != nil {
 				return nil, err
 			}
@@ -1016,7 +1044,7 @@ func (m *TunnelMultiplexer) writeDataCtx(ctx context.Context, id StreamID, data 
 	}
 	m.ctr.UsefulSent.Add(int64(len(data)))
 
-	idle.Observe(int64(len(data)), 0)
+	idle.ObserveInteractive(int64(len(data)), 0)
 	if err := m.enqueueFrame(ctx, &TunnelFrame{
 		StreamID: id,
 		Type:     FrameData,
@@ -1025,7 +1053,7 @@ func (m *TunnelMultiplexer) writeDataCtx(ctx context.Context, id StreamID, data 
 		return err
 	}
 	if needHello && authorized {
-		if err := m.cfg.Registry.AddTraffic(user, 0, int64(len(data))); err != nil {
+		if err := m.cfg.Registry.AddTrafficNormalized(user, 0, int64(len(data))); err != nil {
 			m.rejectSession(authErrorCode(err), err)
 		}
 	}
@@ -1102,7 +1130,7 @@ func (m *TunnelMultiplexer) enqueueFrame(ctx context.Context, f *TunnelFrame) er
 			queued-size, int64(maxOutboundBuf))
 	}
 
-	cmd := outboundCmd{frame: encoded, epoch: epoch}
+	cmd := outboundCmd{frame: encoded, epoch: epoch, data: f.Type == FrameData}
 	select {
 	case m.outbound <- cmd:
 		return nil
@@ -1340,12 +1368,13 @@ func (m *TunnelMultiplexer) writeLoop(ctx context.Context, done chan struct{}) {
 				m.queuedBytes.Add(-int64(len(buf)))
 				buf = buf[:0]
 			}
-			if len(buf) == 0 {
+			wasEmpty := len(buf) == 0
+			if wasEmpty {
 				bufEpoch = cmd.epoch
 			}
 			buf = append(buf, cmd.frame...)
 
-			if len(buf) >= m.cfg.FlushThreshold {
+			if !cmd.data || len(buf) >= m.cfg.FlushThreshold {
 				if err := flush(ctx); err != nil && ctx.Err() == nil {
 					m.logger.Warn("tunnel: flush error: ", err)
 				}
@@ -1357,7 +1386,9 @@ func (m *TunnelMultiplexer) writeLoop(ctx context.Context, done chan struct{}) {
 				continue
 			}
 
-			arm()
+			if wasEmpty {
+				arm()
+			}
 
 		case <-timerC:
 			timerC = nil
@@ -1440,6 +1471,9 @@ func (m *TunnelMultiplexer) resetPeerSilence(timeout time.Duration) {
 		m.logger.Warn("tunnel: peer silent for ", timeout, "; resetting the session")
 	}
 
+	if p, ok := m.transport.(interface{ OnPeerSilent() bool }); ok && p.OnPeerSilent() {
+		return
+	}
 	if n, ok := m.transport.(interface{ NotifyNetworkChanged() }); ok {
 		n.NotifyNetworkChanged()
 		m.handleTransportReset()
@@ -1643,13 +1677,13 @@ func (m *TunnelMultiplexer) handleFrame(f *TunnelFrame) {
 		}
 		if stream != nil {
 			if needHello {
-				if err := m.cfg.Registry.AddTraffic(user, int64(len(f.Data)), 0); err != nil {
+				if err := m.cfg.Registry.AddTrafficNormalized(user, int64(len(f.Data)), 0); err != nil {
 					m.rejectSession(authErrorCode(err), err)
 					return
 				}
 			}
 			m.ctr.UsefulRecv.Add(int64(len(f.Data)))
-			idle.Observe(0, int64(len(f.Data)))
+			idle.ObserveInteractive(0, int64(len(f.Data)))
 			stream.deliverData(f.Data)
 			return
 		}

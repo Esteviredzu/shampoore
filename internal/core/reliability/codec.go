@@ -175,8 +175,7 @@ func (c *ReliableCodec) Decode(buf []byte) *DecodedPacket {
 		return nil
 	}
 
-	payload := make([]byte, payloadLen)
-	copy(payload, buf[headerSize:headerSize+payloadLen])
+	payload := buf[headerSize : headerSize+payloadLen]
 
 	return &DecodedPacket{
 		Kind:           "data",

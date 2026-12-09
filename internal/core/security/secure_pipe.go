@@ -3,6 +3,7 @@ package security
 import (
 	"bytes"
 	"context"
+	"crypto/cipher"
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
@@ -15,6 +16,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/Esteviredzu/shampoore/internal/idle"
 	"github.com/Esteviredzu/shampoore/internal/logging"
 	"github.com/Esteviredzu/shampoore/internal/transport"
 	"golang.org/x/crypto/chacha20poly1305"
@@ -56,6 +58,12 @@ type PipeIdentity struct {
 	RequireHandshake bool
 }
 
+type cipherState struct {
+	salt []byte
+	key  []byte
+	aead cipher.AEAD
+}
+
 type SecurePipe struct {
 	inner    transport.Pipe
 	logger   logging.ContextLogger
@@ -63,16 +71,14 @@ type SecurePipe struct {
 	role     string
 	identity PipeIdentity
 
-	sendKey  []byte
-	sendSalt []byte
+	sendState atomic.Pointer[cipherState]
 
 	sendMu  sync.Mutex
 	sendSeq uint64
 
-	recvMu   sync.Mutex
-	recvSalt []byte
-	recvKey  []byte
-	replay   replayWindow
+	recvMu    sync.Mutex
+	recvState *cipherState
+	replay    replayWindow
 
 	retiredSalts map[string]struct{}
 	retiredOrder []string
@@ -155,9 +161,12 @@ func (p *SecurePipe) initSendLocked(password string) error {
 	if err != nil {
 		return err
 	}
+	aead, err := chacha20poly1305.NewX(key)
+	if err != nil {
+		return err
+	}
 	p.password = []byte(password)
-	p.sendKey = key
-	p.sendSalt = salt
+	p.sendState.Store(&cipherState{salt: salt, key: key, aead: aead})
 	if p.keyReady != nil && !p.ready.Load() {
 		p.ready.Store(true)
 		close(p.keyReady)
@@ -181,8 +190,7 @@ func (p *SecurePipe) activate(password string) error {
 		}
 
 		p.recvMu.Lock()
-		p.recvSalt = nil
-		p.recvKey = nil
+		p.recvState = nil
 		p.replay = replayWindow{}
 		p.retiredSalts = make(map[string]struct{})
 		p.retiredOrder = nil
@@ -290,6 +298,14 @@ func (p *SecurePipe) NotifyNetworkChanged() {
 		n.NotifyNetworkChanged()
 	}
 }
+
+func (p *SecurePipe) Ready() <-chan struct{} { return readyOf(p.inner) }
+
+func (p *SecurePipe) SetIdleController(c *idle.Controller) {
+	if n, ok := p.inner.(interface{ SetIdleController(*idle.Controller) }); ok {
+		n.SetIdleController(c)
+	}
+}
 func (p *SecurePipe) SessionID() string   { return p.inner.SessionID() }
 func (p *SecurePipe) MaxMessageSize() int { return p.maxPlaintext }
 
@@ -308,8 +324,15 @@ func (p *SecurePipe) SendMessage(ctx context.Context, data []byte, key string) e
 		return err
 	}
 
+	state := p.sendState.Load()
+	if state == nil || len(state.key) == 0 || len(state.salt) == 0 {
+		return ErrHandshakeRequired
+	}
+
 	p.sendMu.Lock()
-	if len(p.sendKey) == 0 || len(p.sendSalt) == 0 {
+
+	state = p.sendState.Load()
+	if state == nil || len(state.key) == 0 || len(state.salt) == 0 {
 		p.sendMu.Unlock()
 		return ErrHandshakeRequired
 	}
@@ -319,25 +342,17 @@ func (p *SecurePipe) SendMessage(ctx context.Context, data []byte, key string) e
 		return errors.New("secure-pipe: sequence exhausted; re-establish session")
 	}
 	p.sendSeq++
-	sendKey := append([]byte(nil), p.sendKey...)
-	sendSalt := append([]byte(nil), p.sendSalt...)
 	p.sendMu.Unlock()
 
-	header := make([]byte, SecureHeaderSize)
-	copy(header[0:4], secureMagic[:])
-	header[4] = secureVersion
-	header[5] = secureTypeData
-	copy(header[6:6+SaltSize], sendSalt)
-	binary.BigEndian.PutUint64(header[6+SaltSize:SecureHeaderSize], seq)
+	nonce := nonceBytes(seq)
 
-	aead, err := chacha20poly1305.NewX(sendKey)
-	if err != nil {
-		return err
-	}
-
-	blob := make([]byte, 0, SecureHeaderSize+len(data)+aead.Overhead())
-	blob = append(blob, header...)
-	blob = aead.Seal(blob, nonceForSequence(seq), data, header)
+	blob := make([]byte, SecureHeaderSize, SecureHeaderSize+len(data)+state.aead.Overhead())
+	copy(blob[0:4], secureMagic[:])
+	blob[4] = secureVersion
+	blob[5] = secureTypeData
+	copy(blob[6:6+SaltSize], state.salt)
+	binary.BigEndian.PutUint64(blob[6+SaltSize:SecureHeaderSize], seq)
+	blob = state.aead.Seal(blob, nonce[:], data, blob[:SecureHeaderSize])
 
 	if err := p.inner.SendMessage(ctx, blob, key); err != nil {
 		return err
@@ -395,6 +410,10 @@ func (p *SecurePipe) sendHandshake(ctx context.Context) error {
 	}
 	p.handshakeMu.Lock()
 	defer p.handshakeMu.Unlock()
+
+	if p.handshakeAck.Load() || !p.handshakeDue() {
+		return nil
+	}
 	password := ""
 	p.sendMu.Lock()
 	if len(p.password) > 0 {
@@ -543,12 +562,7 @@ func (p *SecurePipe) open(blob []byte) ([]byte, bool) {
 	header := blob[:SecureHeaderSize]
 	ciphertext := blob[SecureHeaderSize:]
 
-	p.sendMu.Lock()
-	sendSalt := append([]byte(nil), p.sendSalt...)
-	password := string(p.password)
-	p.sendMu.Unlock()
-
-	if len(sendSalt) > 0 && bytes.Equal(salt, sendSalt) {
+	if state := p.sendState.Load(); state != nil && len(state.salt) > 0 && bytes.Equal(salt, state.salt) {
 		p.warn("secure-pipe: dropping reflected message")
 		return nil, false
 	}
@@ -556,10 +570,11 @@ func (p *SecurePipe) open(blob []byte) ([]byte, bool) {
 	p.recvMu.Lock()
 	defer p.recvMu.Unlock()
 
+	nonce := nonceBytes(seq)
 	var plain []byte
-	if len(p.recvSalt) > 0 && bytes.Equal(p.recvSalt, salt) {
+	if p.recvState != nil && bytes.Equal(p.recvState.salt, salt) {
 		var err error
-		plain, err = openWithKey(p.recvKey, header, seq, ciphertext)
+		plain, err = p.recvState.aead.Open(nil, nonce[:], ciphertext, header)
 		if err != nil {
 			p.warn("secure-pipe: dropping undecryptable message: ", err)
 			return nil, false
@@ -569,17 +584,20 @@ func (p *SecurePipe) open(blob []byte) ([]byte, bool) {
 			p.warn("secure-pipe: dropping message with a retired session salt")
 			return nil, false
 		}
-		plain2, key, err := p.openWithPeerSalt(password, salt, header, seq, ciphertext)
+		p.sendMu.Lock()
+		password := string(p.password)
+		p.sendMu.Unlock()
+
+		state, plain2, err := p.recvStateFor(password, salt, header, seq, ciphertext)
 		if err != nil {
 			p.warn("secure-pipe: dropping undecryptable message: ", err)
 			return nil, false
 		}
 		plain = plain2
-		if len(p.recvSalt) > 0 {
-			p.retireSaltLocked(p.recvSalt)
+		if p.recvState != nil {
+			p.retireSaltLocked(p.recvState.salt)
 		}
-		p.recvSalt = append(p.recvSalt[:0], salt...)
-		p.recvKey = key
+		p.recvState = state
 
 		p.replay = replayWindow{}
 	}
@@ -591,16 +609,28 @@ func (p *SecurePipe) open(blob []byte) ([]byte, bool) {
 	return plain, true
 }
 
-func (p *SecurePipe) openWithPeerSalt(password string, salt, header []byte, seq uint64, ciphertext []byte) ([]byte, []byte, error) {
+func (p *SecurePipe) recvStateFor(password string, salt, header []byte, seq uint64, ciphertext []byte) (*cipherState, []byte, error) {
 	var lastErr error
+	nonce := nonceBytes(seq)
 	for _, info := range p.receiveInfos() {
 		key, err := DeriveKeyWithSalt(password, salt, info)
 		if err != nil {
 			return nil, nil, err
 		}
-		plain, err := openWithKey(key, header, seq, ciphertext)
+		aead, err := chacha20poly1305.NewX(key)
+		if err != nil {
+			return nil, nil, err
+		}
+		if len(ciphertext) < aead.Overhead() {
+			return nil, nil, errors.New("ciphertext too short")
+		}
+		plain, err := aead.Open(nil, nonce[:], ciphertext, header)
 		if err == nil {
-			return plain, key, nil
+			return &cipherState{
+				salt: append([]byte(nil), salt...),
+				key:  key,
+				aead: aead,
+			}, plain, nil
 		}
 		lastErr = err
 	}
@@ -639,19 +669,8 @@ func (p *SecurePipe) receiveInfos() []string {
 	}
 }
 
-func openWithKey(key, header []byte, seq uint64, ciphertext []byte) ([]byte, error) {
-	aead, err := chacha20poly1305.NewX(key)
-	if err != nil {
-		return nil, err
-	}
-	if len(ciphertext) < aead.Overhead() {
-		return nil, errors.New("ciphertext too short")
-	}
-	return aead.Open(nil, nonceForSequence(seq), ciphertext, header)
-}
-
-func nonceForSequence(seq uint64) []byte {
-	nonce := make([]byte, NonceSize)
+func nonceBytes(seq uint64) [NonceSize]byte {
+	var nonce [NonceSize]byte
 	binary.BigEndian.PutUint64(nonce[NonceSize-8:], seq)
 	return nonce
 }

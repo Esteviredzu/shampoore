@@ -197,15 +197,11 @@ func build(
 		logger.Info("silo: XChaCha20-Poly1305 encryption enabled")
 	}
 
-	if err := secured.Start(ctx); err != nil {
-		return nil, err
-	}
-
 	logger.Info("silo: ready (endpoint=", cfg.Endpoint, ", bucket=", cfg.Bucket,
 		", role=", role, ", user=", cfg.UserID, ")")
 
 	return &app.BuildResult{
-		Transport:   newTransport(secured),
+		Transport:   transport.NewAsyncStart(newTransport(secured)),
 		BypassHosts: bypass,
 	}, nil
 }

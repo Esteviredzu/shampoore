@@ -147,6 +147,8 @@ type Pipe struct {
 	activeObjects map[string]struct{}
 	epoch         atomic.Uint64
 	pollWake      chan struct{}
+
+	idleCtl atomic.Pointer[idle.Controller]
 }
 
 type listedObject struct {
@@ -392,6 +394,62 @@ func (p *Pipe) deadError() error {
 	return p.deadErr
 }
 
+func (p *Pipe) SetIdleController(c *idle.Controller) {
+	if p == nil {
+		return
+	}
+	p.idleCtl.Store(c)
+}
+
+func (p *Pipe) idleController() *idle.Controller {
+	if c := p.idleCtl.Load(); c != nil {
+		return c
+	}
+	return idle.Current()
+}
+
+func (p *Pipe) idleState() idle.State { return p.idleController().State() }
+
+func (p *Pipe) pollDelayFor(current time.Duration) time.Duration {
+	if current < 0 {
+		current = 0
+	}
+	switch p.idleState() {
+	case idle.Idle:
+		if idlePollDelay > current {
+			return idlePollDelay
+		}
+	case idle.DeepIdle:
+		if deepIdlePollDelay > current {
+			return deepIdlePollDelay
+		}
+	}
+	return current
+}
+
+func (p *Pipe) rescanEvery() time.Duration {
+	switch p.idleState() {
+	case idle.Idle:
+		if idleRescanDelay > idleRescanInterval {
+			return idleRescanDelay
+		}
+	case idle.DeepIdle:
+		if deepIdleRescan > idleRescanInterval {
+			return deepIdleRescan
+		}
+	}
+	return idleRescanInterval
+}
+
+func (p *Pipe) deleteEvery() time.Duration {
+	if p.idleState() >= idle.Idle {
+		if idleDeleteInterval > pendingDeleteInterval {
+			return idleDeleteInterval
+		}
+	}
+	return pendingDeleteInterval
+}
+
 func (p *Pipe) Start(ctx context.Context) error {
 	p.mu.Lock()
 	if p.started {
@@ -461,6 +519,8 @@ func (p *Pipe) Start(ctx context.Context) error {
 	go p.receiveLoop(pipeCtx)
 	go p.sendLoop(pipeCtx)
 	go p.deleteLoop(pipeCtx)
+	p.wg.Add(1)
+	go p.watchIdleChanges(pipeCtx)
 	p.wg.Done()
 	p.mu.Unlock()
 
@@ -468,6 +528,25 @@ func (p *Pipe) Start(ctx context.Context) error {
 		p.logger.Info("silo: pipe started (write=", p.writePrefix, ", read=", p.readPrefix, ")")
 	}
 	return nil
+}
+
+func (p *Pipe) watchIdleChanges(ctx context.Context) {
+	defer p.wg.Done()
+	changes := p.idleController().Changes()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-p.deadCh:
+			return
+		case <-changes:
+			changes = p.idleController().Changes()
+			select {
+			case p.pollWake <- struct{}{}:
+			default:
+			}
+		}
+	}
 }
 
 func (p *Pipe) ResetReadHead() {
@@ -550,7 +629,7 @@ func (p *Pipe) deleteLoop(ctx context.Context) {
 	defer p.wg.Done()
 
 	stealth.RunJitterLoopWakeDynamic(ctx, func() stealth.JitterSpec {
-		base := deleteEvery()
+		base := p.deleteEvery()
 		return stealth.JitterSpec{Base: base, Spread: 0.2, Min: base * 4 / 5, Max: base}
 	}, p.pollWake, func(ctx context.Context) bool {
 		select {
@@ -679,7 +758,7 @@ func (p *Pipe) SendMessage(ctx context.Context, data []byte, _ string) error {
 	case p.sendCh <- msg:
 		p.lastWrite.Store(time.Now().UnixNano())
 
-		idle.Observe(int64(len(cp)), 0)
+		p.idleController().Observe(int64(len(cp)), 0)
 		select {
 		case p.pollWake <- struct{}{}:
 		default:
@@ -719,7 +798,7 @@ func (p *Pipe) ReceiveMessage(ctx context.Context) ([]byte, error) {
 		if !ok {
 			return nil, io.EOF
 		}
-		idle.Observe(0, int64(len(data)))
+		p.idleController().Observe(0, int64(len(data)))
 		return data, nil
 	}
 }
@@ -854,7 +933,7 @@ func (p *Pipe) upload(_ context.Context, buf []byte) error {
 	return nil
 }
 
-const maxPollBackoff = 3 * time.Second
+const maxPollBackoff = 150 * time.Millisecond
 
 const (
 	listErrorBackoffBase  = 500 * time.Millisecond
@@ -872,46 +951,6 @@ const (
 	deepIdleRescan     = 60 * time.Second
 	idleDeleteInterval = 10 * time.Second
 )
-
-func pollDelayFor(current time.Duration) time.Duration {
-	if current < 0 {
-		current = 0
-	}
-	switch idle.CurrentState() {
-	case idle.Idle:
-		if idlePollDelay > current {
-			return idlePollDelay
-		}
-	case idle.DeepIdle:
-		if deepIdlePollDelay > current {
-			return deepIdlePollDelay
-		}
-	}
-	return current
-}
-
-func rescanEvery() time.Duration {
-	switch idle.CurrentState() {
-	case idle.Idle:
-		if idleRescanDelay > idleRescanInterval {
-			return idleRescanDelay
-		}
-	case idle.DeepIdle:
-		if deepIdleRescan > idleRescanInterval {
-			return deepIdleRescan
-		}
-	}
-	return idleRescanInterval
-}
-
-func deleteEvery() time.Duration {
-	if idle.CurrentState() >= idle.Idle {
-		if idleDeleteInterval > pendingDeleteInterval {
-			return idleDeleteInterval
-		}
-	}
-	return pendingDeleteInterval
-}
 
 func nextPollDelay(cur, base, max time.Duration) time.Duration {
 	if base <= 0 {
@@ -947,7 +986,7 @@ func (p *Pipe) receiveLoop(ctx context.Context) {
 		if p.idleHead(lastProgress) {
 			p.rescanReadHead()
 		}
-		if idle.CurrentState() == idle.DeepIdle && !sawTraffic && p.pendingDeleteEmpty() && !inError && !p.Degraded() {
+		if p.idleState() == idle.DeepIdle && !sawTraffic && p.pendingDeleteEmpty() && !inError && !p.Degraded() {
 
 			return true
 		}
@@ -971,7 +1010,8 @@ func (p *Pipe) receiveLoop(ctx context.Context) {
 		errorDelay = 0
 		if delivered > 0 {
 			sawTraffic = true
-			delay = base
+
+			delay = 0
 			lastProgress = time.Now()
 			return true
 		}
@@ -997,12 +1037,16 @@ func (p *Pipe) receiveLoop(ctx context.Context) {
 			return stealth.JitterSpec{Base: cur, Min: cur, Max: cur}
 		}
 		cur := delay
-		if idle.CurrentState() >= idle.Idle {
-			cur = pollDelayFor(cur)
+		if p.idleState() >= idle.Idle {
+			cur = p.pollDelayFor(cur)
+		}
+		if cur <= 0 {
+
+			return stealth.JitterSpec{Base: 0, Min: 0, Max: 0}
 		}
 		if base >= 800*time.Millisecond {
 			max := maxPollBackoff
-			if idle.CurrentState() >= idle.Idle {
+			if p.idleState() >= idle.Idle {
 
 				if cur+cur/2 > max {
 					max = cur + cur/2
@@ -1035,7 +1079,7 @@ func (p *Pipe) idleHead(lastProgress time.Time) bool {
 	p.headMu.Lock()
 	hasHead := p.lastKey != ""
 	p.headMu.Unlock()
-	window := rescanEvery()
+	window := p.rescanEvery()
 	if !hasHead || time.Since(lastProgress) < window {
 		return false
 	}

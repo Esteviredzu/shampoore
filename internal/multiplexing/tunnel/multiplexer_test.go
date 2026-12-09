@@ -155,6 +155,7 @@ func testConfig() Config {
 	return Config{
 		FlushThreshold: 1 << 20,
 		FlushInterval:  5 * time.Millisecond,
+		WaitOpenAck:    true,
 	}
 }
 

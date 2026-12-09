@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"sync"
 	"testing"
 	"time"
 
@@ -203,5 +204,125 @@ func TestSecurePipeLegacyRoleAutoDetection(t *testing.T) {
 	}
 	if !bytes.Equal(got, []byte("legacy")) {
 		t.Fatalf("legacy receive got %q", got)
+	}
+}
+
+func TestSecurePipeCachesAEADForSendSalt(t *testing.T) {
+	inner := newTestPipe()
+	p := mustSecurePipe(t, inner, "secret", RoleClient)
+	state := p.sendState.Load()
+	if state == nil || state.aead == nil || len(state.salt) == 0 {
+		t.Fatal("send cipher state was not initialized")
+	}
+	for i := 0; i < 4; i++ {
+		if err := p.SendMessage(context.Background(), []byte("x"), ""); err != nil {
+			t.Fatalf("send %d: %v", i, err)
+		}
+	}
+	if got := p.sendState.Load(); got != state {
+		t.Fatal("send AEAD was rebuilt for messages with the same salt")
+	}
+}
+
+func TestSecurePipeCachesAEADForRecvSalt(t *testing.T) {
+	clientInner := newTestPipe()
+	client := mustSecurePipe(t, clientInner, "secret", RoleClient)
+	serverInner := newTestPipe()
+	server := mustSecurePipe(t, serverInner, "secret", RoleServer)
+
+	send := func(payload string) {
+		t.Helper()
+		if err := client.SendMessage(context.Background(), []byte(payload), ""); err != nil {
+			t.Fatalf("client send: %v", err)
+		}
+		clientInner.mu.Lock()
+		blob := append([]byte(nil), clientInner.sent[len(clientInner.sent)-1]...)
+		clientInner.mu.Unlock()
+		serverInner.recvCh <- blob
+		got, err := server.ReceiveMessage(context.Background())
+		if err != nil {
+			t.Fatalf("server receive: %v", err)
+		}
+		if string(got) != payload {
+			t.Fatalf("server got %q, want %q", got, payload)
+		}
+	}
+
+	send("one")
+	state := server.recvState
+	if state == nil || state.aead == nil {
+		t.Fatal("receive cipher state was not cached")
+	}
+	send("two")
+	if got := server.recvState; got != state {
+		t.Fatal("receive AEAD was rebuilt for messages with the same salt")
+	}
+}
+
+func TestSecurePipeRotatesRecvAEADOnSaltChange(t *testing.T) {
+	clientInner := newTestPipe()
+	client := mustSecurePipe(t, clientInner, "secret", RoleClient)
+	serverInner := newTestPipe()
+	server := mustSecurePipe(t, serverInner, "secret", RoleServer)
+
+	deliver := func() {
+		t.Helper()
+		if err := client.SendMessage(context.Background(), []byte("x"), ""); err != nil {
+			t.Fatalf("send: %v", err)
+		}
+		clientInner.mu.Lock()
+		blob := append([]byte(nil), clientInner.sent[len(clientInner.sent)-1]...)
+		clientInner.mu.Unlock()
+		serverInner.recvCh <- blob
+		if _, err := server.ReceiveMessage(context.Background()); err != nil {
+			t.Fatalf("receive: %v", err)
+		}
+	}
+
+	deliver()
+	first := server.recvState
+	if first == nil {
+		t.Fatal("receive state missing")
+	}
+
+	client.sendMu.Lock()
+	if err := client.initSendLocked("secret"); err != nil {
+		client.sendMu.Unlock()
+		t.Fatalf("rotate: %v", err)
+	}
+	client.sendMu.Unlock()
+	deliver()
+	if server.recvState == first {
+		t.Fatal("receive AEAD was not rotated after the peer salt changed")
+	}
+}
+
+func TestSecurePipeSendsOnePreludePerRetryWindow(t *testing.T) {
+	inner := newTestPipe()
+	p := mustSecurePipe(t, inner, "secret", RoleClient)
+	p.identity = PipeIdentity{UserID: "alice"}
+
+	const writers = 16
+	var wg sync.WaitGroup
+	for i := 0; i < writers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_ = p.SendMessage(context.Background(), []byte("x"), "")
+		}()
+	}
+	wg.Wait()
+
+	inner.mu.Lock()
+	preludes := 0
+	for _, frame := range inner.sent {
+		if bytes.HasPrefix(frame, []byte("SPV3")) {
+			preludes++
+		}
+	}
+	inner.mu.Unlock()
+
+	if preludes != 1 {
+		t.Fatalf("emitted %d handshake preludes, want exactly 1", preludes)
 	}
 }

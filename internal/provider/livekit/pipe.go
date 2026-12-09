@@ -21,11 +21,15 @@ import (
 
 const (
 	maxPacketSize = 12_000
-	recvQueueSize = 4096
 
-	recvOverflowWait = 50 * time.Millisecond
+	recvQueueSize = 1024
 
 	resetDedupWindow = 250 * time.Millisecond
+)
+
+var (
+	recvOverflowWait = 5 * time.Second
+	recvOverflowTick = 10 * time.Millisecond
 )
 
 var (
@@ -75,6 +79,9 @@ type Pipe struct {
 	resetMu   sync.Mutex
 	lastReset time.Time
 
+	ready     chan struct{}
+	readyOnce sync.Once
+
 	ctxMu     sync.Mutex
 	ctx       context.Context
 	cancel    context.CancelFunc
@@ -101,14 +108,25 @@ func newPipe(
 		recvCh:            make(chan []byte, recvQueueSize),
 		resetCh:           make(chan error, 1),
 		closed:            make(chan struct{}),
+		ready:             make(chan struct{}),
 		heartbeatInterval: pipeHeartbeatInterval,
 		heartbeatTimeout:  pipeHeartbeatTimeout,
 	}
 	p.lastRecv.Store(time.Now().UnixNano())
+	if local != nil {
+		p.readyOnce.Do(func() { close(p.ready) })
+	}
 	if remoteID != "" {
 		p.SetRemoteID(remoteID)
 	}
 	return p
+}
+
+func (p *Pipe) Ready() <-chan struct{} {
+	if p == nil {
+		return nil
+	}
+	return p.ready
 }
 
 func (p *Pipe) SetDeadHandler(fn func()) {
@@ -209,6 +227,9 @@ func (p *Pipe) UpdateLocal(l *lksdk.LocalParticipant) {
 	p.localMu.Lock()
 	p.local = l
 	p.localMu.Unlock()
+	if l != nil {
+		p.readyOnce.Do(func() { close(p.ready) })
+	}
 }
 
 func (p *Pipe) SetRemoteID(id string) { p.remoteID.Store(&id) }
@@ -365,20 +386,30 @@ func (p *Pipe) PushIncoming(data []byte, senderIdentity string) {
 }
 
 func (p *Pipe) pushWithBackpressure(data []byte) {
-	timer := time.NewTimer(recvOverflowWait)
-	defer timer.Stop()
-
-	select {
-	case p.recvCh <- data:
-		n := int64(len(data))
-		p.ctr.UsefulRecv.Add(n)
-		p.ctr.NetworkRecv.Add(n)
-		p.ctr.MessagesRecv.Add(1)
-		p.ctr.FramesRecv.Add(1)
-	case <-p.closed:
-	case <-timer.C:
-		p.dropped.Add(1)
-		p.SignalReset(fmt.Errorf("%w: livekit: receive queue overflow", transport.ErrTransportReset))
+	deadline := time.Now().Add(recvOverflowWait)
+	for {
+		select {
+		case p.recvCh <- data:
+			n := int64(len(data))
+			p.ctr.UsefulRecv.Add(n)
+			p.ctr.NetworkRecv.Add(n)
+			p.ctr.MessagesRecv.Add(1)
+			p.ctr.FramesRecv.Add(1)
+			return
+		case <-p.closed:
+			return
+		default:
+		}
+		if time.Now().After(deadline) {
+			p.dropped.Add(1)
+			p.SignalReset(fmt.Errorf("%w: livekit: receive queue overflow", transport.ErrTransportReset))
+			return
+		}
+		select {
+		case <-p.closed:
+			return
+		case <-time.After(recvOverflowTick):
+		}
 	}
 }
 
@@ -394,6 +425,14 @@ func (p *Pipe) SendMessage(ctx context.Context, data []byte, _ string) error {
 	case <-p.closed:
 		return io.EOF
 	default:
+	}
+
+	select {
+	case <-p.ready:
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-p.closed:
+		return io.EOF
 	}
 
 	p.localMu.RLock()

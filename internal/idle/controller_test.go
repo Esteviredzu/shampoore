@@ -317,3 +317,31 @@ func TestRunSamplesUntilContextCancel(t *testing.T) {
 		t.Fatal("Run never sampled")
 	}
 }
+
+func TestInteractiveTrafficKeepsSessionActive(t *testing.T) {
+	clock := newFakeClock()
+	c := newTestController(clock)
+
+	for i := 0; i < 24; i++ {
+		clock.Advance(5 * time.Second)
+		c.ObserveInteractive(1, 0)
+		c.Tick()
+	}
+	if got := c.State(); got != Active {
+		t.Fatalf("state with interactive traffic = %v, want active", got)
+	}
+}
+
+func TestPassiveTrafficStillGoesIdle(t *testing.T) {
+	clock := newFakeClock()
+	c := newTestController(clock)
+
+	for i := 0; i < 24; i++ {
+		clock.Advance(5 * time.Second)
+		c.Observe(1, 0)
+		c.Tick()
+	}
+	if got := c.State(); got < Idle {
+		t.Fatalf("state with passive keepalive traffic = %v, want idle or deeper", got)
+	}
+}

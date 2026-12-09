@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 
+	"github.com/Esteviredzu/shampoore/internal/idle"
 	"github.com/Esteviredzu/shampoore/internal/logging"
 	"github.com/Esteviredzu/shampoore/internal/transport"
 )
@@ -34,9 +35,29 @@ func (p *transportPipe) WalkLayers() []transport.Layer {
 	return nil
 }
 
+func (p *transportPipe) NotifyNetworkChanged() {
+	if n, ok := p.t.(interface{ NotifyNetworkChanged() }); ok {
+		n.NotifyNetworkChanged()
+	}
+}
+
+func (p *transportPipe) OnPeerSilent() bool {
+	if n, ok := p.t.(interface{ OnPeerSilent() bool }); ok {
+		return n.OnPeerSilent()
+	}
+	return false
+}
+
+func (p *transportPipe) SetIdleController(c *idle.Controller) {
+	if n, ok := p.t.(interface{ SetIdleController(*idle.Controller) }); ok {
+		n.SetIdleController(c)
+	}
+}
+
 type secureTransport struct {
-	pipe  transport.Pipe
-	inner transport.Transport
+	pipe   transport.Pipe
+	inner  transport.Transport
+	server bool
 }
 
 func (t *secureTransport) Start(ctx context.Context) error { return t.pipe.Start(ctx) }
@@ -73,6 +94,54 @@ func (t *secureTransport) WalkLayers() []transport.Layer {
 	return nil
 }
 
+func (t *secureTransport) NotifyNetworkChanged() {
+	if n, ok := t.inner.(interface{ NotifyNetworkChanged() }); ok {
+		n.NotifyNetworkChanged()
+		return
+	}
+	if n, ok := t.pipe.(interface{ NotifyNetworkChanged() }); ok {
+		n.NotifyNetworkChanged()
+	}
+}
+
+func (t *secureTransport) Ready() <-chan struct{} {
+	if r, ok := t.inner.(interface{ Ready() <-chan struct{} }); ok {
+		if ch := r.Ready(); ch != nil {
+			return ch
+		}
+	}
+	return readyOf(t.pipe)
+}
+
+func (t *secureTransport) OnPeerSilent() bool {
+	if n, ok := t.inner.(interface{ OnPeerSilent() bool }); ok {
+		if n.OnPeerSilent() {
+			return true
+		}
+	}
+
+	if t.server {
+		if t.inner != nil {
+			go func() { _ = t.inner.Stop(context.Background()) }()
+			return true
+		}
+	}
+	if n, ok := t.pipe.(interface{ OnPeerSilent() bool }); ok {
+		return n.OnPeerSilent()
+	}
+	return false
+}
+
+func (t *secureTransport) SetIdleController(c *idle.Controller) {
+	if n, ok := t.inner.(interface{ SetIdleController(*idle.Controller) }); ok {
+		n.SetIdleController(c)
+		return
+	}
+	if n, ok := t.pipe.(interface{ SetIdleController(*idle.Controller) }); ok {
+		n.SetIdleController(c)
+	}
+}
+
 func WrapTransport(inner transport.Transport, password, role string, logger logging.ContextLogger) (transport.Transport, error) {
 	return WrapTransportWithIdentity(inner, password, role, logger, PipeIdentity{})
 }
@@ -89,7 +158,7 @@ func WrapTransportWithIdentity(inner transport.Transport, password, role string,
 	if err != nil {
 		return nil, err
 	}
-	return &secureTransport{pipe: pipe, inner: inner}, nil
+	return &secureTransport{pipe: pipe, inner: inner, server: role == RoleServer}, nil
 }
 
 func IsAuthenticated(tr transport.Transport) bool {

@@ -35,6 +35,8 @@ const (
 	clientQueueCap = 256
 )
 
+var clientSendTimeout = 2 * time.Second
+
 type Server struct {
 	password       string
 	maxMessageSize int64
@@ -92,12 +94,30 @@ func (c *client) enqueue(msg clientMessage) bool {
 		return false
 	default:
 	}
+
+	timeout := clientSendTimeout
+	if timeout < 0 {
+		timeout = 0
+	}
+	if timeout == 0 {
+		select {
+		case c.send <- msg:
+			return true
+		case <-c.done:
+			return false
+		default:
+			return false
+		}
+	}
+
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
 	select {
 	case c.send <- msg:
 		return true
 	case <-c.done:
 		return false
-	default:
+	case <-timer.C:
 		return false
 	}
 }

@@ -63,3 +63,16 @@ func (r *rateLimited) Authenticated() bool {
 	}
 	return false
 }
+
+func (r *rateLimited) NotifyNetworkChanged() {
+	if n, ok := r.Transport.(interface{ NotifyNetworkChanged() }); ok {
+		n.NotifyNetworkChanged()
+	}
+}
+
+func (r *rateLimited) OnPeerSilent() bool {
+	if n, ok := r.Transport.(interface{ OnPeerSilent() bool }); ok {
+		return n.OnPeerSilent()
+	}
+	return false
+}

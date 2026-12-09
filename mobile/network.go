@@ -7,6 +7,8 @@ import (
 
 var networkChangeDebounce = 400 * time.Millisecond
 
+var networkChangeStartupGrace = 5 * time.Second
+
 var (
 	networkChangeMu    sync.Mutex
 	networkChangeTimer *time.Timer
@@ -18,6 +20,7 @@ func NotifyNetworkChanged() {
 	rt := currentRuntime
 	st := state
 	gen := sessionGen
+	startedAt := sessionStartedAt
 	stateMu.Unlock()
 	if rt == nil {
 		return
@@ -27,9 +30,23 @@ func NotifyNetworkChanged() {
 	default:
 		return
 	}
+	if networkChangeStartupGrace > 0 && !startedAt.IsZero() {
+		if within := networkChangeStartupGrace - time.Since(startedAt); within > 0 {
+
+			scheduleNetworkChange(gen, within)
+			return
+		}
+	}
 	if networkChangeDebounce <= 0 {
 		applyNetworkChange(gen)
 		return
+	}
+	scheduleNetworkChange(gen, networkChangeDebounce)
+}
+
+func scheduleNetworkChange(gen uint64, delay time.Duration) {
+	if delay <= 0 {
+		delay = time.Millisecond
 	}
 
 	networkChangeMu.Lock()
@@ -38,7 +55,7 @@ func NotifyNetworkChanged() {
 	if networkChangeTimer != nil {
 		networkChangeTimer.Stop()
 	}
-	networkChangeTimer = time.AfterFunc(networkChangeDebounce, func() {
+	networkChangeTimer = time.AfterFunc(delay, func() {
 		networkChangeMu.Lock()
 		stale := seq != networkChangeSeq
 		if !stale {

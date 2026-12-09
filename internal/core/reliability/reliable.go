@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -12,6 +14,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/Esteviredzu/shampoore/internal/core/security"
+	"github.com/Esteviredzu/shampoore/internal/idle"
 	"github.com/Esteviredzu/shampoore/internal/logging"
 	"github.com/Esteviredzu/shampoore/internal/transport"
 )
@@ -239,6 +242,23 @@ func (s *ReliableSession) MaxMessageSize() int {
 	return s.pipe.MaxMessageSize()
 }
 
+func (s *ReliableSession) SetIdleController(c *idle.Controller) {
+	if n, ok := s.pipe.(interface{ SetIdleController(*idle.Controller) }); ok {
+		n.SetIdleController(c)
+	}
+}
+
+func (s *ReliableSession) Ready() <-chan struct{} {
+	if r, ok := s.pipe.(interface{ Ready() <-chan struct{} }); ok {
+		if ch := r.Ready(); ch != nil {
+			return ch
+		}
+	}
+	ch := make(chan struct{})
+	close(ch)
+	return ch
+}
+
 func (s *ReliableSession) BytesDelivered() int64 {
 	return s.bytesDelivered.Load()
 }
@@ -404,7 +424,7 @@ func (s *ReliableSession) Send(ctx context.Context, data []byte) error {
 	}
 	keys := make([]string, chunks)
 	for i := range keys {
-		keys[i] = fmt.Sprintf("d:%s:%d:%d", s.ownSessionID, seq, i)
+		keys[i] = transferKey("d", s.ownSessionID, "", seq, i)
 	}
 
 	s.pendingPackets[seq] = &pendingPacket{
@@ -608,6 +628,15 @@ func (s *ReliableSession) receiveLoop() {
 
 		raw, err := s.pipe.ReceiveMessage(s.ctx)
 		if err != nil {
+			if errors.Is(err, security.ErrHandshakeRequired) {
+
+				select {
+				case <-time.After(20 * time.Millisecond):
+				case <-s.ctx.Done():
+					return
+				}
+				continue
+			}
 			if errors.Is(err, transport.ErrPipeReset) {
 				s.logger.Warn("reliable: pipe reset")
 				s.handlePipeReset()
@@ -657,8 +686,7 @@ func (s *ReliableSession) dispatch(pkt *DecodedPacket) {
 		if pkt.SessionID == s.ownSessionID {
 			return
 		}
-		key := fmt.Sprintf("d:%s:%d:%d",
-			pkt.SessionID, pkt.Sequence, pkt.ChunkIndex)
+		key := transferKey("d", pkt.SessionID, "", pkt.Sequence, pkt.ChunkIndex)
 		if s.acceptRemoteSession(pkt.SessionID) {
 			s.processChunk(pkt)
 		}
@@ -670,8 +698,7 @@ func (s *ReliableSession) dispatch(pkt *DecodedPacket) {
 		if pkt.SessionID != s.ownSessionID {
 			return
 		}
-		key := fmt.Sprintf("a:%s:%s:%d",
-			pkt.SenderSessionID, pkt.SessionID, pkt.Sequence)
+		key := transferKey("a", pkt.SenderSessionID, pkt.SessionID, pkt.Sequence, 0)
 		if s.acceptRemoteSession(pkt.SenderSessionID) {
 			s.processACK(pkt.Sequence)
 		}
@@ -767,7 +794,7 @@ func (s *ReliableSession) sendACKSafe(targetSessionID string, sequence int) {
 	if err != nil {
 		return
 	}
-	key := fmt.Sprintf("a:%s:%s:%d", s.ownSessionID, targetSessionID, sequence)
+	key := transferKey("a", s.ownSessionID, targetSessionID, sequence, 0)
 	if err := s.pipe.SendMessage(s.ctx, ack, key); err != nil {
 		s.logger.Warn("reliable: ACK send failed seq ", sequence, ": ", err)
 	}
@@ -777,6 +804,25 @@ func (s *ReliableSession) safeDelete(key string) {
 	if err := s.pipe.DeleteMessage(s.ctx, key); err != nil {
 		s.logger.Warn("reliable: delete failed for ", key, ": ", err)
 	}
+}
+
+func transferKey(kind, first, second string, seq, chunk int) string {
+	var b strings.Builder
+	b.Grow(len(kind) + 1 + len(first) + 1 + len(second) + 1 + 24)
+	b.WriteString(kind)
+	b.WriteByte(':')
+	b.WriteString(first)
+	b.WriteByte(':')
+	if second != "" || kind == "a" {
+		b.WriteString(second)
+		b.WriteByte(':')
+	}
+	b.WriteString(strconv.Itoa(seq))
+	if kind == "d" {
+		b.WriteByte(':')
+		b.WriteString(strconv.Itoa(chunk))
+	}
+	return b.String()
 }
 
 func (s *ReliableSession) processChunk(pkt *DecodedPacket) {
@@ -807,6 +853,17 @@ func (s *ReliableSession) processChunk(pkt *DecodedPacket) {
 	}
 	if pkt.ChunkIndex < 0 || pkt.ChunkIndex >= pkt.TotalChunks {
 		s.recvMu.Unlock()
+		return
+	}
+	if pkt.TotalChunks == 1 {
+		if len(pkt.Data) > maxAssembledMessageSize {
+			s.recvMu.Unlock()
+			return
+		}
+		s.completedPackets[seq] = pkt.Data
+		ready := s.flushCompletedLocked(pkt.SessionID)
+		s.recvMu.Unlock()
+		s.deliverCompleted(ready)
 		return
 	}
 	chunks, ok := s.incomingChunks[seq]

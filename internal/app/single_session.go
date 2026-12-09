@@ -29,6 +29,9 @@ type SingleSessionServer struct {
 	done    <-chan struct{}
 	started bool
 	wg      sync.WaitGroup
+
+	doneCh   chan struct{}
+	doneOnce sync.Once
 }
 
 func NewSingleSessionServer(
@@ -51,6 +54,7 @@ func NewSingleSessionServer(
 		muxCfg:   cfg,
 		registry: registry,
 		userIDs:  out,
+		doneCh:   make(chan struct{}),
 	}
 }
 
@@ -77,6 +81,29 @@ func (s *SingleSessionServer) SetTransportSink(sink SessionTransportSink) {
 	s.mu.Lock()
 	s.sink = sink
 	s.mu.Unlock()
+}
+
+func (s *SingleSessionServer) Done() <-chan struct{} {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	done := s.doneCh
+	s.mu.Unlock()
+	return done
+}
+
+func (s *SingleSessionServer) signalDone() {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	ch := s.doneCh
+	s.mu.Unlock()
+	if ch == nil {
+		return
+	}
+	s.doneOnce.Do(func() { close(ch) })
 }
 
 func (s *SingleSessionServer) identity() string {
@@ -150,12 +177,26 @@ func (s *SingleSessionServer) Start(ctx context.Context) error {
 	}
 	s.mu.Unlock()
 
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+		select {
+		case <-mux.Done():
+			s.signalDone()
+		case <-sessionCtx.Done():
+		}
+	}()
+
 	if handler != nil {
 		s.wg.Add(1)
 		go func() {
 			defer s.wg.Done()
-			if err := handler(sessionCtx, mux); err != nil && sessionCtx.Err() == nil {
-				s.logger.Warn("single-session: handler: ", err)
+			err := handler(sessionCtx, mux)
+			if sessionCtx.Err() == nil {
+				if err != nil {
+					s.logger.Warn("single-session: handler: ", err)
+				}
+				s.signalDone()
 			}
 		}()
 	}

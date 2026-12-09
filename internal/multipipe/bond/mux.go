@@ -59,9 +59,12 @@ func (tt *transportTube) Degraded() bool {
 
 const recreateDelay = 200 * time.Millisecond
 
+var startReadyBudget = 4 * time.Second
+
 type startResult struct {
-	idx int
-	err error
+	idx   int
+	err   error
+	ready bool
 }
 
 type connManager struct {
@@ -463,23 +466,48 @@ func (m *Mux) Start(ctx context.Context) error {
 			if err == nil && logger != nil {
 				logger.Debug("bond: subflow ", names[i], " started in ", time.Since(begin))
 			}
-			results <- startResult{idx: i, err: err}
+			ready := false
+			if err == nil {
+				readyCtx, cancelReady := context.WithTimeout(runCtx, startReadyBudget)
+				if waitErr := transport.WaitReady(readyCtx, secured[i]); waitErr == nil {
+					ready = true
+				} else if logger != nil {
+					logger.Debug("bond: subflow ", names[i], " not ready yet: ", waitErr)
+				}
+				cancelReady()
+			}
+			results <- startResult{idx: i, err: err, ready: ready}
 		}()
 	}
 
 	readyNames := make([]string, 0, len(secured))
 	readyTubes := make([]tubeLike, 0, len(secured))
 	readyTransports := make([]transport.Transport, 0, len(secured))
-	pending := len(secured)
+	started := make([]int, 0, len(secured))
+	received := 0
+	remaining := len(secured)
 	var firstErr error
 
+	budget := time.NewTimer(startReadyBudget)
+	defer budget.Stop()
+
 wait:
-	for pending > 0 {
+	for received < len(secured) {
+		if len(readyNames) > 0 {
+			break
+		}
 		select {
 		case <-runCtx.Done():
 			break wait
+		case <-budget.C:
+			if logger != nil {
+				logger.Debug("bond: no subflow became ready within ", startReadyBudget,
+					"; using the started set")
+			}
+			break wait
 		case res := <-results:
-			pending--
+			received++
+			remaining = len(secured) - received
 			if res.err != nil {
 				if firstErr == nil {
 					firstErr = fmt.Errorf("bond: start transport %s: %w", names[res.idx], res.err)
@@ -490,12 +518,26 @@ wait:
 				stopTransport(secured[res.idx])
 				continue
 			}
+			if !res.ready {
+
+				started = append(started, res.idx)
+				continue
+			}
 			readyNames = append(readyNames, names[res.idx])
 			readyTubes = append(readyTubes, &transportTube{t: secured[res.idx]})
 			readyTransports = append(readyTransports, secured[res.idx])
 			break wait
 		}
 	}
+
+	if len(readyNames) == 0 {
+		for _, idx := range started {
+			readyNames = append(readyNames, names[idx])
+			readyTubes = append(readyTubes, &transportTube{t: secured[idx]})
+			readyTransports = append(readyTransports, secured[idx])
+		}
+	}
+	pending := remaining
 
 	if len(readyNames) == 0 {
 		runCancel()

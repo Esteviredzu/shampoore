@@ -77,6 +77,9 @@ func TestSlowPeerDoesNotBlockRoom(t *testing.T) {
 }
 
 func TestSlowPeerQueueOverflowClosesClient(t *testing.T) {
+	prev := clientSendTimeout
+	clientSendTimeout = 25 * time.Millisecond
+	t.Cleanup(func() { clientSendTimeout = prev })
 
 	c := &client{
 		send: make(chan clientMessage, 1),
@@ -85,12 +88,37 @@ func TestSlowPeerQueueOverflowClosesClient(t *testing.T) {
 	if !c.enqueue(clientMessage{typ: websocket.BinaryMessage, data: []byte("x")}) {
 		t.Fatal("enqueue failed on an empty queue")
 	}
+	start := time.Now()
 	if c.enqueue(clientMessage{typ: websocket.BinaryMessage, data: []byte("y")}) {
 		t.Fatal("enqueue accepted a message beyond the queue capacity")
+	}
+	if elapsed := time.Since(start); elapsed < 15*time.Millisecond {
+		t.Fatalf("enqueue did not apply backpressure before failing: %s", elapsed)
 	}
 
 	c.close()
 	if c.enqueue(clientMessage{typ: websocket.BinaryMessage}) {
 		t.Fatal("enqueue accepted a message on a closed client")
+	}
+}
+
+func TestEnqueueWaitsForQueueSpace(t *testing.T) {
+	prev := clientSendTimeout
+	clientSendTimeout = time.Second
+	t.Cleanup(func() { clientSendTimeout = prev })
+
+	c := &client{
+		send: make(chan clientMessage, 1),
+		done: make(chan struct{}),
+	}
+	if !c.enqueue(clientMessage{typ: websocket.BinaryMessage, data: []byte("x")}) {
+		t.Fatal("enqueue failed on an empty queue")
+	}
+	go func() {
+		time.Sleep(20 * time.Millisecond)
+		<-c.send
+	}()
+	if !c.enqueue(clientMessage{typ: websocket.BinaryMessage, data: []byte("y")}) {
+		t.Fatal("enqueue did not wait for a free queue slot")
 	}
 }

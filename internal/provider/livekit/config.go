@@ -12,7 +12,7 @@ const (
 	defaultDataTopic      = "shampoore"
 	defaultRoomPrefix     = "shampoore"
 	defaultIdleTimeout    = 5 * time.Minute
-	defaultClientTokenTTL = 10 * time.Minute
+	defaultClientTokenTTL = 2 * time.Hour
 	defaultServerTokenTTL = time.Hour
 	defaultSyncInterval   = 30 * time.Second
 )

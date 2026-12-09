@@ -140,3 +140,38 @@ func TestRebuildSessionMuxSwapsMultiplexerWithoutTouchTUN(t *testing.T) {
 		t.Fatal("stats still reference the dead multiplexer")
 	}
 }
+
+func TestNetworkChangeStartupGraceDefersThenApplies(t *testing.T) {
+	resetMobileState(t)
+	networkChangeStartupGrace = 150 * time.Millisecond
+	networkChangeDebounce = 0
+	bundle := &fakeBundle{
+		transport: &fakeTransport{},
+		provider:  &fakeProvider{},
+		mux:       &fakeMux{},
+	}
+	installFakeBuilder(t, func() *fakeBundle { return bundle })
+	startTUNFD = runFakeTUN
+
+	if got := StartClientVPN(testSource, 0, 1500); got != "" {
+		t.Fatalf("StartClientVPN returned %q", got)
+	}
+	t.Cleanup(func() {
+		StopClient()
+		waitForState(t, StateIdle, 3*time.Second)
+	})
+
+	NotifyNetworkChanged()
+	time.Sleep(60 * time.Millisecond)
+	if got := bundle.transport.resetCalls.Load(); got != 0 {
+		t.Fatalf("startup callback reset the transport %d times inside the grace", got)
+	}
+
+	deadline := time.Now().Add(3 * time.Second)
+	for bundle.transport.resetCalls.Load() == 0 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if got := bundle.transport.resetCalls.Load(); got != 1 {
+		t.Fatalf("transport received %d resets after the grace, want 1", got)
+	}
+}

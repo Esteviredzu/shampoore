@@ -9,9 +9,11 @@ import (
 )
 
 type rateLimitTestTransport struct {
-	max  int
-	mu   sync.Mutex
-	sent int
+	max      int
+	mu       sync.Mutex
+	sent     int
+	notified int
+	silent   int
 }
 
 func (t *rateLimitTestTransport) Start(context.Context) error { return nil }
@@ -38,6 +40,59 @@ func (t *rateLimitTestTransport) sentCount() int {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	return t.sent
+}
+
+func (t *rateLimitTestTransport) NotifyNetworkChanged() {
+	t.mu.Lock()
+	t.notified++
+	t.mu.Unlock()
+}
+
+func (t *rateLimitTestTransport) notifiedCount() int {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.notified
+}
+
+func (t *rateLimitTestTransport) OnPeerSilent() bool {
+	t.mu.Lock()
+	t.silent++
+	t.mu.Unlock()
+	return true
+}
+
+func (t *rateLimitTestTransport) silentCount() int {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.silent
+}
+
+func TestRateLimitedForwardsOnPeerSilent(t *testing.T) {
+	inner := &rateLimitTestTransport{max: 16 * 1024}
+	limited := NewRateLimited(inner, 1_024)
+	notifier, ok := limited.(interface{ OnPeerSilent() bool })
+	if !ok {
+		t.Fatal("rateLimited does not expose OnPeerSilent")
+	}
+	if !notifier.OnPeerSilent() {
+		t.Fatal("OnPeerSilent did not report the notification as handled")
+	}
+	if got := inner.silentCount(); got != 1 {
+		t.Fatalf("inner transport peer-silent called %d times, want 1", got)
+	}
+}
+
+func TestRateLimitedForwardsNotifyNetworkChanged(t *testing.T) {
+	inner := &rateLimitTestTransport{max: 16 * 1024}
+	limited := NewRateLimited(inner, 1_024)
+	notifier, ok := limited.(interface{ NotifyNetworkChanged() })
+	if !ok {
+		t.Fatal("rateLimited does not expose NotifyNetworkChanged")
+	}
+	notifier.NotifyNetworkChanged()
+	if got := inner.notifiedCount(); got != 1 {
+		t.Fatalf("inner transport notified %d times, want 1", got)
+	}
 }
 
 func TestRateLimitedAllowsTransportMaxMessage(t *testing.T) {

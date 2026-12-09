@@ -106,8 +106,18 @@ func (r *Runtime) Start(ctx context.Context) error {
 		}
 	}
 	r.started = true
+	r.bindIdleController()
 	r.SetIdleSampling(ctx)
 	return nil
+}
+
+func (r *Runtime) bindIdleController() {
+	if r == nil || r.Idle == nil || r.Transport == nil {
+		return
+	}
+	if b, ok := r.Transport.(interface{ SetIdleController(*idle.Controller) }); ok {
+		b.SetIdleController(r.Idle)
+	}
 }
 
 func (r *Runtime) Stop(ctx context.Context) error {

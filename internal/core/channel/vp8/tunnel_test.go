@@ -7,6 +7,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pion/interceptor"
+	"github.com/pion/rtp"
 	"github.com/pion/webrtc/v4"
 )
 
@@ -95,6 +97,86 @@ func TestRebindOnClosedTunnelFails(t *testing.T) {
 	}
 	if err := tun.Rebind(nil, nil); err == nil {
 		t.Fatal("expected rebind without a track to fail")
+	}
+}
+
+type blockingTrackWriter struct {
+	err     error
+	release chan struct{}
+}
+
+func (w *blockingTrackWriter) WriteRTP(*rtp.Header, []byte) (int, error) {
+	if w.release != nil {
+		<-w.release
+	}
+	return 0, w.err
+}
+
+func (w *blockingTrackWriter) Write([]byte) (int, error) {
+	return 0, w.err
+}
+
+type fakeTrackContext struct {
+	codec  webrtc.RTPCodecParameters
+	writer webrtc.TrackLocalWriter
+}
+
+func (c fakeTrackContext) CodecParameters() []webrtc.RTPCodecParameters {
+	return []webrtc.RTPCodecParameters{c.codec}
+}
+func (c fakeTrackContext) HeaderExtensions() []webrtc.RTPHeaderExtensionParameter { return nil }
+func (c fakeTrackContext) SSRC() webrtc.SSRC                                      { return 1234 }
+func (c fakeTrackContext) SSRCRetransmission() webrtc.SSRC                        { return 0 }
+func (c fakeTrackContext) SSRCForwardErrorCorrection() webrtc.SSRC                { return 0 }
+func (c fakeTrackContext) WriteStream() webrtc.TrackLocalWriter {
+	return c.writer
+}
+func (c fakeTrackContext) ID() string { return "test" }
+func (c fakeTrackContext) RTCPReader() interceptor.RTCPReader {
+	return nil
+}
+
+func TestWriteRawVP8FailureReportsSessionError(t *testing.T) {
+	tun, err := AttachTunnel(nil, nil, nil)
+	if err != nil {
+		t.Fatalf("attach tunnel: %v", err)
+	}
+	defer func() {
+		if err := tun.Close(); err != nil {
+			t.Errorf("close: %v", err)
+		}
+	}()
+
+	track := newTestTrack(t)
+	writer := &blockingTrackWriter{err: errors.New("write failed")}
+	ctx := fakeTrackContext{
+		codec: webrtc.RTPCodecParameters{
+			RTPCodecCapability: webrtc.RTPCodecCapability{
+				MimeType:  webrtc.MimeTypeVP8,
+				ClockRate: 90000,
+			},
+			PayloadType: 96,
+		},
+		writer: writer,
+	}
+	if _, err := track.Bind(ctx); err != nil {
+		t.Fatalf("bind track: %v", err)
+	}
+	tun.trackMu.Lock()
+	tun.pubTrack = track
+	tun.trackMu.Unlock()
+
+	payload := []byte{0x11, 0x00, 0x00, 0x9d, 0x01, 0x2a, 0x80, 0x02, 0xe0, 0x01}
+	if err := tun.WriteRawVP8(payload); err == nil {
+		t.Fatal("expected a write error")
+	}
+	select {
+	case err := <-tun.Errors():
+		if err == nil {
+			t.Fatal("nil session error after a write failure")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("write failure did not report a session error")
 	}
 }
 

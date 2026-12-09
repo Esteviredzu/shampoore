@@ -48,7 +48,8 @@ var (
 	currentMuxDone <-chan struct{}
 	stateListener  StateListener
 
-	sessionGen uint64
+	sessionGen       uint64
+	sessionStartedAt time.Time
 
 	startCancel context.CancelFunc
 	startDone   chan struct{}
@@ -63,6 +64,31 @@ var startTUNFD = runtime.StartTUNFD
 var stopRequested atomic.Bool
 
 var autoRecoveryMaxAttempts = 3
+
+var (
+	autoRecoveryBackoff = []time.Duration{
+		time.Second,
+		2 * time.Second,
+		4 * time.Second,
+		8 * time.Second,
+		16 * time.Second,
+		30 * time.Second,
+	}
+	autoRecoveryWindow = 5 * time.Minute
+)
+
+func autoRecoveryDelay(attempt int) time.Duration {
+	if len(autoRecoveryBackoff) == 0 {
+		return 0
+	}
+	if attempt < 0 {
+		attempt = 0
+	}
+	if attempt >= len(autoRecoveryBackoff) {
+		return autoRecoveryBackoff[len(autoRecoveryBackoff)-1]
+	}
+	return autoRecoveryBackoff[attempt]
+}
 
 var (
 	statsMu        sync.Mutex
@@ -340,6 +366,7 @@ func startClientLoad(load func() (*app.Settings, error), mode runMode, vpnFD int
 	stateMu.Lock()
 	sessionGen++
 	gen := sessionGen
+	sessionStartedAt = time.Now()
 	startCancel = rootCancel
 	startDone = sessionDone
 	stateMu.Unlock()
@@ -621,6 +648,7 @@ func monitorRuntime(sess *clientSession, healthDone <-chan struct{}) {
 
 	var fatalErr error
 	recoveries := 0
+	recoveryStarted := time.Time{}
 loop:
 	for {
 		fatalErr = nil
@@ -637,19 +665,34 @@ loop:
 			recoverableFailure = true
 		}
 
-		if recoverableFailure && sess.tunMode && recoveries < autoRecoveryMaxAttempts && !stopRequested.Load() {
-			newMux, newDetach, newDone, newHealthDone, err := rebuildSessionMux(sess, fatalErr)
-			if err == nil {
-				recoveries++
-				mux, detachMux, muxDone, healthDone = newMux, newDetach, newDone, newHealthDone
+		if recoverableFailure && sess.tunMode && autoRecoveryMaxAttempts > 0 && !stopRequested.Load() {
+			now := time.Now()
 
-				select {
-				case <-sess.fatalCh:
-				default:
-				}
-				continue
+			if recoveryStarted.IsZero() || now.Sub(recoveryStarted) >= autoRecoveryWindow {
+				recoveryStarted = now
+				recoveries = 0
 			}
-			fatalErr = err
+			if recoveries < autoRecoveryMaxAttempts || now.Sub(recoveryStarted) < autoRecoveryWindow {
+				if wait := autoRecoveryDelay(recoveries); wait > 0 {
+					select {
+					case <-ctx.Done():
+						break loop
+					case <-time.After(wait):
+					}
+				}
+				newMux, newDetach, newDone, newHealthDone, err := rebuildSessionMux(sess, fatalErr)
+				if err == nil {
+					recoveries++
+					mux, detachMux, muxDone, healthDone = newMux, newDetach, newDone, newHealthDone
+
+					select {
+					case <-sess.fatalCh:
+					default:
+					}
+					continue
+				}
+				fatalErr = err
+			}
 		}
 		break
 	}
@@ -710,6 +753,15 @@ func rebuildSessionMux(
 	if sess.healthCtl != nil {
 		sess.healthCtl.stop()
 		sess.healthCtl = nil
+	}
+
+	if sess.mux != nil {
+		stopCtx, cancelStop := context.WithTimeout(context.Background(), 5*time.Second)
+		if err := sess.mux.Stop(stopCtx); err != nil && sess.logger != nil {
+			sess.logger.Warn("mobile: stop dead multiplexer: ", err)
+		}
+		cancelStop()
+		sess.mux = nil
 	}
 
 	newMux := sess.rt.NewMux()

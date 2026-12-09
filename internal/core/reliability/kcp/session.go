@@ -6,14 +6,15 @@ import (
 	"errors"
 	"io"
 	"log"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
 
-	"github.com/google/uuid"
 	kcp "github.com/xtaci/kcp-go/v5"
 
 	"github.com/Esteviredzu/shampoore/internal/core/security"
+	"github.com/Esteviredzu/shampoore/internal/idle"
 	"github.com/Esteviredzu/shampoore/internal/logging"
 	"github.com/Esteviredzu/shampoore/internal/transport"
 )
@@ -73,6 +74,7 @@ type Session struct {
 	lastResetAt time.Time
 
 	outMu          sync.Mutex
+	outKeySeq      atomic.Uint64
 	outCount       int
 	pendingOutput  []pendingChunk
 	pendingBytes   int
@@ -188,6 +190,23 @@ func (s *Session) MaxMessageSize() int {
 	return s.pipe.MaxMessageSize()
 }
 
+func (s *Session) SetIdleController(c *idle.Controller) {
+	if n, ok := s.pipe.(interface{ SetIdleController(*idle.Controller) }); ok {
+		n.SetIdleController(c)
+	}
+}
+
+func (s *Session) Ready() <-chan struct{} {
+	if r, ok := s.pipe.(interface{ Ready() <-chan struct{} }); ok {
+		if ch := r.Ready(); ch != nil {
+			return ch
+		}
+	}
+	ch := make(chan struct{})
+	close(ch)
+	return ch
+}
+
 func (s *Session) BytesDelivered() int64 {
 	return s.bytesDelivered.Load()
 }
@@ -254,7 +273,7 @@ func (s *Session) output(buf []byte, size int) {
 			log.Printf("[kcp] output #%d size=%d", n, end-start)
 		}
 
-		s.enqueuePending(data, uuid.NewString())
+		s.enqueuePending(data, "o:"+strconv.FormatUint(s.outKeySeq.Add(1), 10))
 		start = end
 	}
 }
@@ -424,6 +443,15 @@ func (s *Session) recvLoop() {
 			if s.ctx.Err() != nil {
 				return
 			}
+			if errors.Is(err, security.ErrHandshakeRequired) {
+
+				select {
+				case <-time.After(20 * time.Millisecond):
+				case <-s.ctx.Done():
+					return
+				}
+				continue
+			}
 			s.logger.Warn("kcp: recv error: ", err)
 			return
 		}
@@ -557,11 +585,9 @@ func (s *Session) Receive(ctx context.Context) ([]byte, error) {
 			continue
 		}
 
-		out := make([]byte, n)
-		copy(out, buf[:n])
 		s.bytesDelivered.Add(int64(n))
 		s.ctr.UsefulRecv.Add(int64(n))
-		return out, nil
+		return buf[:n], nil
 	}
 }
 

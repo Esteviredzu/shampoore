@@ -41,8 +41,8 @@ const (
 
 	defaultNackInterval = 200 * time.Millisecond
 
-	maxSentChunks = 4096
-	maxSentBytes  = 16 * 1024 * 1024
+	maxSentChunks = 8192
+	maxSentBytes  = 64 * 1024 * 1024
 
 	minDynamicWindowBytes  = 512 * 1024
 	maxDynamicWindowBytes  = 32 * 1024 * 1024
@@ -50,13 +50,15 @@ const (
 	maxDynamicWindowChunks = 8192
 
 	ackStrideChunks = 32
-	ackDelayMax     = 20 * time.Millisecond
+	ackDelayMax     = 10 * time.Millisecond
 
 	tlpCheckInterval    = 50 * time.Millisecond
 	tlpOverheadMaxRatio = 0.05
 
 	hedgeAfterFactor = 1.5
 	hedgeLossCeiling = 0.20
+
+	hedgeProgressWindow = 250 * time.Millisecond
 
 	idleLoopSleep = 250 * time.Millisecond
 
@@ -86,7 +88,9 @@ const (
 
 	deadTubeProbeInterval = time.Second
 
-	deadLivenessProbe    = 30 * time.Second
+	deadLivenessProbe = 30 * time.Second
+
+	parkedProbeBackoff   = 10 * time.Second
 	stragglerQuarantine  = 15 * time.Second
 	maxRetransmitWorkers = 4
 	minRetransmitGap     = 20 * time.Millisecond
@@ -484,6 +488,13 @@ func newBondConn(
 		bc.wg.Add(1)
 		go bc.keepaliveSubflowLoop(sf)
 	}
+
+	for _, sf := range bc.sched.list() {
+		sf := sf
+		if !bc.spawnTracked(func() { bc.warmupProbe(sf) }) {
+			break
+		}
+	}
 	bc.wg.Add(1)
 	go bc.superviseLoop()
 	return bc
@@ -669,11 +680,34 @@ func (bc *BondConn) livenessLoop() {
 				bc.logger.Warn("bond: subflow ", sf.name,
 					" accepted sends but stopped answering pings; parking it")
 			}
-			bc.sched.MarkDead(sf, nil)
+
+			if !bc.sched.hasRecentInbound(sf, timeout) {
+				bc.sched.MarkParked(sf, parkedProbeBackoff)
+			}
 			bc.signalSched()
 			bc.signalSendWindow()
 		}
 	}
+}
+
+func (bc *BondConn) warmupProbe(sf *subflow) {
+	if sf == nil || bc.ctx.Err() != nil || bc.isClosed() || bc.terminalErr() != nil {
+		return
+	}
+	if bc.sched.isDead(sf) {
+		return
+	}
+	tube := sf.loadTube()
+	if tube == nil {
+		return
+	}
+	sf.lastProbe.Store(time.Now().UnixNano())
+	ack, ackSession := bc.outboundAck()
+	frame := encodeControlFrame(controlPing, bc.session, ack, ackSession, encodePingArgs(sf.probeSeq.Add(1), bc.elapsedMs()))
+	ctx, cancel := context.WithTimeout(bc.ctx, keepaliveSendTimeout)
+
+	_ = tube.Send(ctx, frame)
+	cancel()
 }
 
 func (bc *BondConn) sendKeepalive(sf *subflow, markDead bool) {
@@ -1203,6 +1237,7 @@ func (bc *BondConn) readLoop(sf *subflow) {
 		resets = 0
 		progressed = true
 
+		bc.sched.NoteRecv(sf, time.Now())
 		bc.markAlive(sf)
 
 		if len(data) == 0 {
@@ -1610,12 +1645,18 @@ func (bc *BondConn) dynamicWindowLimits() (maxChunks, maxBytes int) {
 		return maxChunks, maxBytes
 	}
 
+	subs := bc.sched.list()
 	totalBW, activeMaxRTT, measured := bc.sched.totalBandwidthAndActiveMaxRTT()
 	if !measured || totalBW <= 0 {
+
 		return maxChunks, maxBytes
 	}
 
 	bdpBytes := int(2.0 * totalBW * activeMaxRTT.Seconds())
+
+	if floor := minDynamicWindowBytes * len(subs); floor > bdpBytes {
+		bdpBytes = floor
+	}
 	if bdpBytes < minDynamicWindowBytes {
 		bdpBytes = minDynamicWindowBytes
 	}
@@ -1632,6 +1673,10 @@ func (bc *BondConn) dynamicWindowLimits() (maxChunks, maxBytes int) {
 	}
 	if bdpChunks > maxDynamicWindowChunks {
 		bdpChunks = maxDynamicWindowChunks
+	}
+
+	if floor := minDynamicWindowChunks * len(subs); bdpChunks < floor {
+		bdpChunks = floor
 	}
 	if bdpChunks > bc.maxReorder {
 		bdpChunks = bc.maxReorder
@@ -2047,6 +2092,12 @@ func (bc *BondConn) checkSpeculativeTLP() {
 	overBudget := primaryBytes > 0 &&
 		float64(retransBytes) >= float64(primaryBytes)*tlpOverheadMaxRatio
 
+	hedgeLoadLimit := maxSentChunks
+	if chunks, _ := bc.dynamicWindowLimits(); chunks > 0 {
+		hedgeLoadLimit = chunks
+	}
+	loaded := len(bc.unacked)*2 >= hedgeLoadLimit
+
 	start := bc.sentAck
 	end := bc.highestSackedSeq
 	if end < start {
@@ -2076,7 +2127,8 @@ func (bc *BondConn) checkSpeculativeTLP() {
 		overdue := age > rto
 
 		byAge := false
-		if !overdue && origSF.metrics.lossRate() <= hedgeLossCeiling {
+		if !overdue && origSF.metrics.lossRate() <= hedgeLossCeiling &&
+			!bc.sched.isDelivering(origSF, now, hedgeProgressWindow) {
 			srtt, rttvar, minRTT, samples := origSF.metrics.rttStats(now)
 			if samples > 0 {
 				hedgeAfter := time.Duration(float64(minRTT) * hedgeAfterFactor)
@@ -2097,6 +2149,10 @@ func (bc *BondConn) checkSpeculativeTLP() {
 		holPressure := seq == bc.sentAck &&
 			reorderSpan > (bc.maxReorder*65)/100 && age > 50*time.Millisecond
 		if !overdue && !holPressure && !byAge {
+			continue
+		}
+
+		if byAge && loaded && seq != bc.sentAck {
 			continue
 		}
 
@@ -2215,7 +2271,10 @@ func (bc *BondConn) handleNack(seqs []uint32) {
 				}
 
 				if now.Sub(sentAt) > 2*bc.sched.rtoFor(origSF) {
-					bc.sched.Quarantine(origSF, stragglerQuarantine)
+
+					if !bc.sched.hasRecentInbound(origSF, stragglerQuarantine/3) {
+						bc.sched.Quarantine(origSF, stragglerQuarantine)
+					}
 				}
 			}
 

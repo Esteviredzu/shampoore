@@ -58,15 +58,21 @@ type YandexPipe struct {
 	cfg     PipeConfig
 	session string
 
+	clientMu    sync.Mutex
+	connector   func(context.Context) (*BoardClient, error)
+	clientReady chan struct{}
+	clientOnce  sync.Once
+	clientErr   error
+
 	messages   chan []byte
 	receiveErr error
 	resetCh    chan struct{}
 
-	flushMu        sync.Mutex
-	outboundMu     sync.Mutex
-	outboundBuf    map[string]string
-	outboundOrder  []string
-	outboundTicker *time.Ticker
+	flushMu       sync.Mutex
+	outboundMu    sync.Mutex
+	outboundBuf   map[string]string
+	outboundOrder []string
+	flushWake     chan struct{}
 
 	deleteMu     sync.Mutex
 	deleteBuf    []string
@@ -94,6 +100,21 @@ type outboundBatch struct {
 }
 
 func NewYandexPipe(client *BoardClient, logger logging.ContextLogger, cfg PipeConfig) *YandexPipe {
+	p := newYandexPipe(logger, cfg)
+	p.client = client
+	if client != nil {
+		p.clientOnce.Do(func() { close(p.clientReady) })
+	}
+	return p
+}
+
+func NewYandexPipeLazy(connect func(context.Context) (*BoardClient, error), logger logging.ContextLogger, cfg PipeConfig) *YandexPipe {
+	p := newYandexPipe(logger, cfg)
+	p.connector = connect
+	return p
+}
+
+func newYandexPipe(logger logging.ContextLogger, cfg PipeConfig) *YandexPipe {
 	if cfg.QueueSize <= 0 {
 		cfg.QueueSize = 65536
 	}
@@ -110,16 +131,16 @@ func NewYandexPipe(client *BoardClient, logger logging.ContextLogger, cfg PipeCo
 		cfg.DeleteFlushMs = 2000
 	}
 	return &YandexPipe{
-		client:         client,
-		logger:         logger,
-		cfg:            cfg,
-		session:        uuid.NewString(),
-		messages:       make(chan []byte, cfg.QueueSize),
-		resetCh:        make(chan struct{}, 1),
-		flushDone:      make(chan struct{}),
-		outboundBuf:    make(map[string]string),
-		outboundTicker: time.NewTicker(time.Duration(cfg.SendFlushMs) * time.Millisecond),
-		statsTicker:    time.NewTicker(statsInterval),
+		logger:      logger,
+		cfg:         cfg,
+		session:     uuid.NewString(),
+		messages:    make(chan []byte, cfg.QueueSize),
+		resetCh:     make(chan struct{}, 1),
+		flushDone:   make(chan struct{}),
+		outboundBuf: make(map[string]string),
+		flushWake:   make(chan struct{}, 1),
+		clientReady: make(chan struct{}),
+		statsTicker: time.NewTicker(statsInterval),
 	}
 }
 
@@ -130,11 +151,101 @@ func (p *YandexPipe) Start(ctx context.Context) error {
 	p.ctx, p.cancel = context.WithCancel(ctx)
 	p.started = true
 
+	if p.connector != nil {
+		go p.ensureClient()
+	}
 	go p.receiveLoop()
 	go p.outboundFlushLoop()
 	go p.deleteFlushLoop()
 	go p.statsLoop()
+	go p.watchIdleFlush()
 	return nil
+}
+
+func (p *YandexPipe) Ready() <-chan struct{} {
+	if p == nil {
+		return nil
+	}
+	return p.clientReady
+}
+
+func (p *YandexPipe) currentClient() *BoardClient {
+	p.clientMu.Lock()
+	defer p.clientMu.Unlock()
+	return p.client
+}
+
+func (p *YandexPipe) ensureClient() {
+	delay := time.Second
+	for {
+		if p.ctx == nil || p.ctx.Err() != nil {
+			return
+		}
+		client, err := p.connector(p.ctx)
+		if err == nil && client != nil {
+			p.clientMu.Lock()
+			p.client = client
+			p.clientErr = nil
+			p.clientMu.Unlock()
+			p.clientOnce.Do(func() { close(p.clientReady) })
+			client.StartPeriodicHeartbeat(p.ctx)
+			select {
+			case p.flushWake <- struct{}{}:
+			default:
+			}
+			if p.logger != nil {
+				p.logger.Info("yandex-pipe: bootstrap complete; pipe ready")
+			}
+			return
+		}
+		p.clientMu.Lock()
+		p.clientErr = err
+		p.clientMu.Unlock()
+		if p.logger != nil {
+			p.logger.Warn("yandex-pipe: bootstrap failed, retrying: ", err)
+		}
+		select {
+		case <-time.After(delay):
+		case <-p.ctx.Done():
+			return
+		}
+		if delay *= 2; delay > 30*time.Second {
+			delay = 30 * time.Second
+		}
+	}
+}
+
+func (p *YandexPipe) waitClient(ctx context.Context) (*BoardClient, error) {
+	if client := p.currentClient(); client != nil {
+		return client, nil
+	}
+	select {
+	case <-p.clientReady:
+		if client := p.currentClient(); client != nil {
+			return client, nil
+		}
+		return nil, errors.New("yandex-pipe: client unavailable")
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-p.ctx.Done():
+		return nil, errors.New("yandex-pipe: closed")
+	}
+}
+
+func (p *YandexPipe) watchIdleFlush() {
+	changes := idle.Current().Changes()
+	for {
+		select {
+		case <-p.ctx.Done():
+			return
+		case <-changes:
+			changes = idle.Current().Changes()
+			select {
+			case p.flushWake <- struct{}{}:
+			default:
+			}
+		}
+	}
 }
 
 func (p *YandexPipe) Stop(ctx context.Context) error {
@@ -154,16 +265,16 @@ func (p *YandexPipe) Stop(ctx context.Context) error {
 	}
 	p.deleteMu.Unlock()
 
-	if p.client != nil {
-		_ = p.client.Close()
+	if client := p.currentClient(); client != nil {
+		_ = client.Close()
 	}
 
 	return nil
 }
 
 func (p *YandexPipe) NotifyNetworkChanged() {
-	if p.client != nil {
-		p.client.NotifyNetworkChanged()
+	if client := p.currentClient(); client != nil {
+		client.NotifyNetworkChanged()
 	}
 }
 
@@ -198,6 +309,10 @@ func (p *YandexPipe) SendMessage(ctx context.Context, data []byte, key string) e
 	p.ctr.MessagesSent.Add(1)
 
 	idle.Observe(int64(len(data)), 0)
+	select {
+	case p.flushWake <- struct{}{}:
+	default:
+	}
 	return nil
 }
 
@@ -247,11 +362,10 @@ func (p *YandexPipe) sendFlushEvery() time.Duration {
 }
 
 func (p *YandexPipe) outboundFlushLoop() {
-	defer p.outboundTicker.Stop()
-	stealth.RunJitterLoopDynamic(p.ctx, func() stealth.JitterSpec {
+	stealth.RunJitterLoopWakeDynamic(p.ctx, func() stealth.JitterSpec {
 		base := p.sendFlushEvery()
 		return stealth.JitterSpec{Base: base, Spread: 0.2, Min: base}
-	}, func(ctx context.Context) bool {
+	}, p.flushWake, func(ctx context.Context) bool {
 		select {
 		case <-p.flushDone:
 			return false
@@ -327,6 +441,12 @@ func (p *YandexPipe) flushOutbound(ctx context.Context) error {
 	p.flushMu.Lock()
 	defer p.flushMu.Unlock()
 
+	client := p.currentClient()
+	if client == nil {
+
+		return nil
+	}
+
 	for {
 		batch := p.snapshotOutbound()
 		if batch.orderLen == 0 {
@@ -343,8 +463,8 @@ func (p *YandexPipe) flushOutbound(ctx context.Context) error {
 		for i, id := range batch.ids {
 			obj := createBoardObject(
 				id, batch.values[i],
-				p.client.creds.Participant,
-				p.client.creds.Dashboard,
+				client.creds.Participant,
+				client.creds.Dashboard,
 			)
 			objects = append(objects, obj)
 			valueChanges[id] = false
@@ -354,7 +474,7 @@ func (p *YandexPipe) flushOutbound(ctx context.Context) error {
 		}
 
 		cnt := len(objects)
-		if _, err := p.client.SendObjects(ctx, objects, valueChanges, false); err != nil {
+		if _, err := client.SendObjects(ctx, objects, valueChanges, false); err != nil {
 			p.logger.Warn("yandex-pipe: outbound flush failed (",
 				cnt, " objects): ", err)
 			return err
@@ -369,12 +489,18 @@ func (p *YandexPipe) flushOutbound(ctx context.Context) error {
 func (p *YandexPipe) receiveLoop() {
 	defer close(p.messages)
 
+	client, err := p.waitClient(p.ctx)
+	if err != nil {
+		p.receiveErr = err
+		return
+	}
+
 	for {
 		select {
 		case <-p.ctx.Done():
 			p.receiveErr = io.EOF
 			return
-		case event, ok := <-p.client.EventQueue():
+		case event, ok := <-client.EventQueue():
 			if !ok {
 				p.receiveErr = io.EOF
 				return
@@ -471,6 +597,10 @@ func (p *YandexPipe) flushDeletesLocked(ctx context.Context) error {
 	if len(p.deleteBuf) == 0 {
 		return nil
 	}
+	client := p.currentClient()
+	if client == nil {
+		return nil
+	}
 
 	batchSize := p.cfg.DeleteBatch
 	if batchSize <= 0 {
@@ -490,12 +620,12 @@ func (p *YandexPipe) flushDeletesLocked(ctx context.Context) error {
 		for _, id := range ids {
 			objects = append(objects, createBoardObject(
 				id, "",
-				p.client.creds.Participant,
-				p.client.creds.Dashboard,
+				client.creds.Participant,
+				client.creds.Dashboard,
 			))
 		}
 
-		if err := p.client.DropObjects(ctx, objects); err != nil {
+		if err := client.DropObjects(ctx, objects); err != nil {
 			p.logger.Warn("yandex-pipe: drop batch failed (", n, " objects): ", err)
 			return err
 		}
@@ -533,6 +663,10 @@ func (p *YandexPipe) extractValues(event any) [][]byte {
 	}
 
 	var result [][]byte
+	participant := ""
+	if client := p.currentClient(); client != nil {
+		participant = client.creds.Participant
+	}
 	for _, obj := range objects {
 		m, ok := obj.(map[string]any)
 		if !ok {
@@ -543,7 +677,7 @@ func (p *YandexPipe) extractValues(event any) [][]byte {
 			continue
 		}
 
-		if creator, _ := attrs["creatorHash"].(string); creator == p.client.creds.Participant {
+		if creator, _ := attrs["creatorHash"].(string); creator == participant {
 			continue
 		}
 

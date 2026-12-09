@@ -55,5 +55,16 @@ func (t *pipeTransport) WalkLayers() []transport.Layer {
 	return nil
 }
 
+func (t *pipeTransport) Ready() <-chan struct{} {
+	if r, ok := t.pipe.(interface{ Ready() <-chan struct{} }); ok {
+		if ch := r.Ready(); ch != nil {
+			return ch
+		}
+	}
+	ch := make(chan struct{})
+	close(ch)
+	return ch
+}
+
 var _ transport.Transport = (*pipeTransport)(nil)
 var _ transport.Telemetry = (*pipeTransport)(nil)

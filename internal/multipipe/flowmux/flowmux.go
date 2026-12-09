@@ -2,6 +2,7 @@ package flowmux
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"math/rand/v2"
@@ -30,6 +31,7 @@ const (
 	logEvery = 15
 
 	subflowFailCooldown = 5 * time.Second
+	subflowSoftCooldown = time.Second
 
 	rttMedianWindow   = 5
 	bwPeakTicks       = 3
@@ -50,6 +52,8 @@ const (
 	stragglerRTTFastCap = 200 * time.Millisecond
 	stragglerAbsolute   = 400 * time.Millisecond
 
+	stragglerRTTMargin = 150 * time.Millisecond
+
 	stragglerRTTFloor = 40 * time.Millisecond
 
 	lossyErrorRate = 1.0
@@ -58,10 +62,6 @@ const (
 const defaultSubflowOpenTimeout = 5 * time.Second
 
 var subflowOpenTimeout = defaultSubflowOpenTimeout
-
-func subflowStartStagger() time.Duration {
-	return 300*time.Millisecond + time.Duration(rand.Int64N(int64(1200*time.Millisecond)))
-}
 
 type Config struct {
 	FlushThreshold int
@@ -81,7 +81,7 @@ func DefaultConfig() Config {
 		FlushThreshold: 12000,
 		FlushInterval:  20 * time.Millisecond,
 		FlushJitter:    10 * time.Millisecond,
-		SampleInterval: 2 * time.Second,
+		SampleInterval: time.Second,
 		StatsTTL:       transport.DefaultStatsCacheTTL,
 	}
 }
@@ -248,45 +248,66 @@ func (m *FlowMux) Start(ctx context.Context) error {
 	}
 	m.doneMu.Unlock()
 
-	live := make([]*subflow, 0, len(m.subflowList()))
+	subs := m.subflowList()
+	type startResult struct {
+		idx int
+		sf  *subflow
+		err error
+	}
+	results := make(chan startResult, len(subs))
+	var starters sync.WaitGroup
+	for i, sf := range subs {
+		i, sf := i, sf
+		starters.Add(1)
+		go func() {
+			defer starters.Done()
+			results <- startResult{idx: i, sf: sf, err: sf.mux.Start(startCtx)}
+		}()
+	}
+	starters.Wait()
+	close(results)
+
+	startErrs := make([]error, len(subs))
 	var firstErr error
-	for idx, sf := range m.subflowList() {
-		if idx > 0 {
-			select {
-			case <-startCtx.Done():
-				m.stateMu.Lock()
-				m.starting = false
-				cancel := m.cancel
-				m.cancel, m.ctx = nil, nil
-				m.stateMu.Unlock()
-				if cancel != nil {
-					cancel()
-				}
-				for _, started := range live {
-					stopCtx, stopCancel := context.WithTimeout(context.Background(), subflowOpenTimeout)
-					_ = started.mux.Stop(stopCtx)
-					stopCancel()
-				}
-				return startCtx.Err()
-			case <-time.After(subflowStartStagger()):
-			}
-		}
-		if err := sf.mux.Start(startCtx); err != nil {
+	for res := range results {
+		if res.err != nil {
+			startErrs[res.idx] = res.err
 			if m.logger != nil {
-				m.logger.Warn("flowmux: subflow ", sf.name, " failed to start, dropping it: ", err)
+				m.logger.Warn("flowmux: subflow ", res.sf.name, " failed to start, dropping it: ", res.err)
 			}
 			if firstErr == nil {
-				firstErr = fmt.Errorf("flowmux: start %s: %w", sf.name, err)
+				firstErr = fmt.Errorf("flowmux: start %s: %w", res.sf.name, res.err)
 			}
 			stopCtx, cancelStop := context.WithTimeout(context.Background(), subflowOpenTimeout)
-			_ = sf.mux.Stop(stopCtx)
+			_ = res.sf.mux.Stop(stopCtx)
 			cancelStop()
 			continue
 		}
 		if m.logger != nil {
-			m.logger.Info("flowmux: subflow ", sf.name, " started")
+			m.logger.Info("flowmux: subflow ", res.sf.name, " started")
 		}
-		live = append(live, sf)
+	}
+	live := make([]*subflow, 0, len(subs))
+	for i, sf := range subs {
+		if startErrs[i] == nil {
+			live = append(live, sf)
+		}
+	}
+	if startCtx.Err() != nil {
+		m.stateMu.Lock()
+		m.starting = false
+		cancel := m.cancel
+		m.cancel, m.ctx = nil, nil
+		m.stateMu.Unlock()
+		if cancel != nil {
+			cancel()
+		}
+		for _, started := range live {
+			stopCtx, stopCancel := context.WithTimeout(context.Background(), subflowOpenTimeout)
+			_ = started.mux.Stop(stopCtx)
+			stopCancel()
+		}
+		return startCtx.Err()
 	}
 	if len(live) == 0 {
 		m.stateMu.Lock()
@@ -515,6 +536,8 @@ func (m *FlowMux) OpenStream(ctx context.Context, meta map[string]any) (multiple
 	}
 	tried := make(map[*subflow]struct{}, len(subs))
 	var lastErr error
+	waited := false
+retry:
 	for {
 		sf := m.pickSubflowExcluding(tried)
 		if sf == nil {
@@ -540,12 +563,39 @@ func (m *FlowMux) OpenStream(ctx context.Context, meta map[string]any) (multiple
 		lastErr = err
 		sf.inflight.Add(-1)
 		sf.recordError(1.0)
-		sf.failUntil.Store(time.Now().Add(subflowFailCooldown).UnixNano())
+
+		cooldown := subflowSoftCooldown
+		if errors.Is(err, transport.ErrTransportReset) {
+			cooldown = subflowFailCooldown
+		}
+		sf.failUntil.Store(time.Now().Add(cooldown).UnixNano())
 		if m.logger != nil {
 			m.logger.Warn("flowmux: open on ", sf.name, " failed, trying another subflow: ", err)
 		}
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
+		}
+	}
+	if lastErr == nil && !waited {
+		now := time.Now().UnixNano()
+		if m.allCoolingDown(now) {
+
+			wait := m.earliestCooldown(now)
+			if wait > 0 {
+				if wait > subflowFailCooldown {
+					wait = subflowFailCooldown
+				}
+				timer := time.NewTimer(wait)
+				select {
+				case <-ctx.Done():
+					timer.Stop()
+					return nil, ctx.Err()
+				case <-timer.C:
+				}
+				waited = true
+				tried = make(map[*subflow]struct{}, len(subs))
+				goto retry
+			}
 		}
 	}
 	if lastErr == nil {
@@ -555,6 +605,21 @@ func (m *FlowMux) OpenStream(ctx context.Context, meta map[string]any) (multiple
 		lastErr = fmt.Errorf("flowmux: no healthy subflow")
 	}
 	return nil, fmt.Errorf("flowmux: open failed on all subflows: %w", lastErr)
+}
+
+func (m *FlowMux) earliestCooldown(now int64) time.Duration {
+	var best time.Duration
+	for _, sf := range m.subflowList() {
+		until := sf.failUntil.Load()
+		if until <= now {
+			continue
+		}
+		d := time.Duration(until - now)
+		if best == 0 || d < best {
+			best = d
+		}
+	}
+	return best
 }
 
 func (m *FlowMux) pickSubflowExcluding(tried map[*subflow]struct{}) *subflow {
@@ -888,7 +953,7 @@ func (m *FlowMux) latencyAwareCandidates(candidates []*subflow) []*subflow {
 	}
 	var threshold time.Duration
 	if best < stragglerRTTFastCap {
-		threshold = time.Duration(float64(best) * stragglerRTTFactor)
+		threshold = time.Duration(float64(best)*stragglerRTTFactor) + stragglerRTTMargin
 	} else {
 		threshold = stragglerAbsolute
 	}

@@ -313,3 +313,51 @@ func TestPingWatchdogResetsSilentSession(t *testing.T) {
 		t.Fatal("silent peer did not ask the transport to reconnect")
 	}
 }
+
+func TestOpenStreamPipelinesWithoutWaitingForAck(t *testing.T) {
+	tr := newFakeTransport()
+	cfg := testConfig()
+	cfg.WaitOpenAck = false
+	m := New(tr, testLogger{}, cfg)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := m.Start(ctx); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	defer func() { _ = m.Stop(context.Background()) }()
+
+	m.peerModern.Store(true)
+
+	start := time.Now()
+	stream, err := m.OpenStream(ctx, map[string]any{"host": "example.com", "port": 443})
+	if err != nil {
+		t.Fatalf("open stream: %v", err)
+	}
+	defer stream.Close()
+	if elapsed := time.Since(start); elapsed > 250*time.Millisecond {
+		t.Fatalf("pipelined open took %s, want no open-ack wait", elapsed)
+	}
+	if _, err := stream.Write([]byte("pipelined")); err != nil {
+		t.Fatalf("pipelined write: %v", err)
+	}
+	deadline := time.Now().Add(500 * time.Millisecond)
+	var opens, datas int
+	for {
+		opens, datas = 0, 0
+		for _, frame := range tr.sentFrames(t) {
+			switch frame.Type {
+			case FrameOpen:
+				opens++
+			case FrameData:
+				datas++
+			}
+		}
+		if opens == 1 && datas == 1 {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("sent frames: open=%d data=%d, want 1/1", opens, datas)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"sync/atomic"
 
+	"github.com/Esteviredzu/shampoore/internal/idle"
 	"github.com/Esteviredzu/shampoore/internal/transport"
 )
 
@@ -59,6 +60,12 @@ func (t *siloTransport) WalkLayers() []transport.Layer {
 		return tw.WalkLayers()
 	}
 	return nil
+}
+
+func (t *siloTransport) SetIdleController(c *idle.Controller) {
+	if n, ok := t.pipe.(interface{ SetIdleController(*idle.Controller) }); ok {
+		n.SetIdleController(c)
+	}
 }
 
 func (t *siloTransport) NotifyNetworkChanged() {

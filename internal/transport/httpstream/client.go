@@ -132,9 +132,10 @@ func NewClient(profile MimicProfile, cfg ClientConfig) (*Client, error) {
 	}
 
 	httpClient := cfg.HTTPClient
-	fp := utlsdial.Resolve(utlsdial.Profile(profile.UTLSProfile)).WithALPN(utlsdial.HTTP1ALPN)
+
+	fp := utlsdial.Resolve(utlsdial.Profile(profile.UTLSProfile)).WithALPN(utlsdial.HTTPTransportALPN)
 	if httpClient == nil {
-		tr := utlsdial.NewHTTP1TransportFP(fp)
+		tr := utlsdial.NewHTTPTransportFP(fp)
 		httpClient = &http.Client{Transport: tr}
 	}
 
@@ -335,14 +336,14 @@ func (c *Client) BytesDelivered() int64 { return c.bytesDelivered.Load() }
 func (c *Client) BytesAcked() int64     { return c.bytesAcked.Load() }
 
 func (c *Client) NotifyNetworkChanged() {
-	c.cancelDownlink()
 
-	c.resetUplinkContext(c.transportContext())
+	c.cancelDownlink()
 	c.noteWake()
 	select {
 	case c.netWake <- struct{}{}:
 	default:
 	}
+
 	c.httpClient.CloseIdleConnections()
 	if c.logger != nil {
 		c.logger.Info("httpstream: network changed, reconnecting downlink")
@@ -742,6 +743,19 @@ func (c *Client) runDownlink(ctx context.Context, _ context.Context) {
 			if time.Since(started) >= defaultStableSessionLifetime {
 				delay = base
 			}
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(5 * time.Millisecond):
+			}
+			continue
+		}
+
+		if errors.Is(err, context.Canceled) && ctx.Err() == nil {
+			if c.logger != nil {
+				c.logger.Debug("httpstream: downlink cancelled; reconnecting")
+			}
+			delay = base
 			select {
 			case <-ctx.Done():
 				return

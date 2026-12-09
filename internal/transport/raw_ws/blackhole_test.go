@@ -92,14 +92,14 @@ func TestDetachedSessionUnblocksReceive(t *testing.T) {
 	waitForAccepts(t, &accepted, 2)
 }
 
-func TestForcedRotationWhileBusy(t *testing.T) {
+func TestForcedRotationWaitsForQuiet(t *testing.T) {
 	var accepted atomic.Int32
 	srv := holdWebSocket(t, &accepted)
 
 	tr := newTestTransport(srv.URL, false)
 	tr.rotationMin = 40 * time.Millisecond
 	tr.rotationMax = 60 * time.Millisecond
-	tr.rotateIdle = time.Minute
+	tr.rotateIdle = 200 * time.Millisecond
 	tr.readIdleTimeout = 100 * time.Millisecond
 	tr.pingInterval = 20 * time.Millisecond
 	tr.pingDeadline = 20 * time.Millisecond
@@ -109,15 +109,19 @@ func TestForcedRotationWhileBusy(t *testing.T) {
 	defer stopWithTimeout(t, tr)
 
 	waitForActiveSession(t, tr)
-	deadline := time.Now().Add(1500 * time.Millisecond)
-	for time.Now().Before(deadline) {
 
+	busyUntil := time.Now().Add(1200 * time.Millisecond)
+	for time.Now().Before(busyUntil) {
 		_ = tr.Send(context.Background(), []byte("tick"))
 		time.Sleep(10 * time.Millisecond)
 	}
-	if got := accepted.Load(); got < 2 {
-		t.Fatalf("busy session was never rotated, accepted connections: %d", got)
+	if got := accepted.Load(); got != 1 {
+		t.Fatalf("busy session was rotated mid-stream, accepted connections: %d", got)
 	}
+
+	waitUntil(t, 5*time.Second, "rotation after the stream went quiet", func() bool {
+		return accepted.Load() >= 2
+	})
 }
 
 func TestSilentSessionDropsAndReconnects(t *testing.T) {

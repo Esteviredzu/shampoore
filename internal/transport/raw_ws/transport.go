@@ -82,6 +82,8 @@ const (
 	deepFlushInterval = 250 * time.Millisecond
 
 	idleReadIdleFactor = 3
+
+	rotationDrainGrace = 100 * time.Millisecond
 )
 
 func durationMs(ms int) time.Duration {
@@ -488,8 +490,9 @@ func (t *wsTransport) connectAndServe(parent context.Context, reconnect bool) (b
 				rotate.Reset(t.nextRotationDelay())
 				continue
 			}
-			if !forced && (!t.idle() || cur.queueLen() > 0) {
-				rotate.Reset(t.nextRotationDelay())
+			if !t.rotationQuiescent() {
+
+				rotate.Reset(t.busyRotationRetry())
 				continue
 			}
 			next, derr := t.dialSession(parent)
@@ -498,9 +501,9 @@ func (t *wsTransport) connectAndServe(parent context.Context, reconnect bool) (b
 				rotate.Reset(t.rotationRetryDelay())
 				continue
 			}
-			if !forced && (!t.idle() || cur.queueLen() > 0) {
+			if !t.rotationQuiescent() {
 				next.close()
-				rotate.Reset(t.nextRotationDelay())
+				rotate.Reset(t.busyRotationRetry())
 				continue
 			}
 
@@ -823,6 +826,18 @@ func (t *wsTransport) idle() bool {
 	return time.Since(time.Unix(0, last)) >= window
 }
 
+func (t *wsTransport) rotationQuiescent() bool {
+	if !t.idle() || t.pendingSends.Load() > 0 {
+		return false
+	}
+	snap := idle.Current().Snapshot()
+	return snap.ActiveStreams == 0 && snap.QueuedBytes == 0
+}
+
+func (t *wsTransport) busyRotationRetry() time.Duration {
+	return time.Second
+}
+
 func (t *wsTransport) drainAndCloseSession(sess *wsSession, timeout time.Duration) {
 	if sess == nil {
 		return
@@ -842,6 +857,14 @@ func (t *wsTransport) drainAndCloseSession(sess *wsSession, timeout time.Duratio
 			return
 		case <-tick.C:
 		}
+	}
+
+	grace := time.NewTimer(rotationDrainGrace)
+	defer grace.Stop()
+	select {
+	case <-grace.C:
+	case <-deadline.C:
+	case <-sess.ctx.Done():
 	}
 	t.closeSession(sess)
 }
@@ -1330,11 +1353,6 @@ func (t *wsTransport) readLoop(ctx context.Context, sess *wsSession) {
 
 		_ = conn.SetReadDeadline(time.Now().Add(t.pingWait()))
 
-		if !t.isActive(sess) {
-
-			sess.fail(fmt.Errorf("%w: raw_ws: session replaced", transport.ErrTransportReset))
-			return
-		}
 		t.bytesDelivered.Add(int64(len(data)))
 		t.ctr.NetworkRecv.Add(int64(len(data)))
 

@@ -108,3 +108,17 @@ func TestWatchSubflowsRemovesDeadTube(t *testing.T) {
 		t.Fatal("removeSubflow(nil) must be a no-op")
 	}
 }
+
+func TestLatencyFilterKeepsA180msTubeNextToA40msTube(t *testing.T) {
+	m := testFlowMux(t,
+		[]transport.Transport{fakeTransport{}, fakeTransport{}}, []string{"raw_ws", "jellyfin"})
+	for i, sf := range m.subflows {
+		sf.healthMu.Lock()
+		sf.medianRTT = []time.Duration{40 * time.Millisecond, 180 * time.Millisecond}[i]
+		sf.healthMu.Unlock()
+	}
+	got := m.latencyAwareCandidates(m.subflows)
+	if len(got) != 2 {
+		t.Fatalf("kept %d/2 candidates: a 180ms tube was filtered next to a 40ms tube", len(got))
+	}
+}

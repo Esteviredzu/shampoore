@@ -75,6 +75,7 @@ type RemoteHandler struct {
 	blockUnknown  bool
 	exitUpstreams map[string]string
 	lookupIP      func(context.Context, string) ([]net.IP, error)
+	dns           *dnsCache
 
 	mu      sync.Mutex
 	streams map[multiplexing.Stream]struct{}
@@ -221,13 +222,18 @@ func (s *RemoteHandler) resolveDestinationIPs(ctx context.Context, host string) 
 	if ip := net.ParseIP(host); ip != nil {
 		return []net.IP{ip}, nil
 	}
+	if ips, ok, err := s.dns.get(host); ok {
+		return ips, err
+	}
 	lookup := s.lookupIP
 	if lookup == nil {
 		lookup = lookupHostIPs
 	}
 	rctx, cancel := context.WithTimeout(ctx, remoteResolveTimeout)
 	defer cancel()
-	return lookup(rctx, host)
+	ips, err := lookup(rctx, host)
+	s.dns.put(host, ips, err)
+	return ips, err
 }
 
 func (s *RemoteHandler) geoActive() bool {
@@ -308,6 +314,7 @@ func NewRemoteHandler(
 		chunkSize: chunkSize,
 		ipv4Only:  ipv4Only,
 		lookupIP:  lookupHostIPs,
+		dns:       newDNSCache(),
 		streams:   make(map[multiplexing.Stream]struct{}),
 		ctx:       sctx,
 		cancel:    cancel,

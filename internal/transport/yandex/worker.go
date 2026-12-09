@@ -17,10 +17,12 @@ type WorkerConfig struct {
 }
 
 type CleanupWorker struct {
-	creds  *Credentials
-	logger logging.ContextLogger
-	cfg    WorkerConfig
+	hash        string
+	utlsProfile string
+	logger      logging.ContextLogger
+	cfg         WorkerConfig
 
+	creds  *Credentials
 	client *BoardClient
 
 	mu   sync.Mutex
@@ -31,7 +33,7 @@ type CleanupWorker struct {
 	wg     sync.WaitGroup
 }
 
-func NewCleanupWorker(creds *Credentials, logger logging.ContextLogger, cfg WorkerConfig) *CleanupWorker {
+func NewCleanupWorker(hash, utlsProfile string, logger logging.ContextLogger, cfg WorkerConfig) *CleanupWorker {
 	if cfg.Threshold <= 0 {
 		cfg.Threshold = 30 * time.Second
 	}
@@ -42,14 +44,21 @@ func NewCleanupWorker(creds *Credentials, logger logging.ContextLogger, cfg Work
 		cfg.BatchSize = 200
 	}
 	return &CleanupWorker{
-		creds:  creds,
-		logger: logger,
-		cfg:    cfg,
-		seen:   make(map[string]time.Time),
+		hash:        hash,
+		utlsProfile: utlsProfile,
+		logger:      logger,
+		cfg:         cfg,
+		seen:        make(map[string]time.Time),
 	}
 }
 
 func (w *CleanupWorker) Start(ctx context.Context) error {
+
+	creds, err := Bootstrap(ctx, w.hash, w.utlsProfile)
+	if err != nil {
+		return err
+	}
+	w.creds = creds
 	boardCfg := BoardConfig{QueueSize: 65536, UTLSProfile: w.cfg.UTLSProfile, Session: w.creds.session}
 	client := NewBoardClient(w.logger, w.creds, boardCfg)
 	if err := client.Connect(ctx); err != nil {

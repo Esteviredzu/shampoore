@@ -49,6 +49,8 @@ type Provider struct {
 	stopped  atomic.Bool
 	stopOnce sync.Once
 	wg       sync.WaitGroup
+
+	connectedOnce atomic.Bool
 }
 
 func NewProvider(
@@ -73,6 +75,7 @@ func NewProvider(
 		logger:       logger,
 		identity:     identity,
 		disconnected: make(chan struct{}, 1),
+		pipe:         newPipe(nil, cfg.DataTopic, ""),
 	}
 	p.ctx, p.cancel = context.WithCancel(ctx)
 
@@ -94,16 +97,48 @@ func (p *Provider) start(ctx context.Context) error {
 		p.started.Store(false)
 		return err
 	}
-	if err := p.connect(); err != nil {
-		if stopErr := p.Stop(context.Background()); stopErr != nil {
-			p.logger.Warn("livekit: cleanup after failed start: ", stopErr)
-		}
-		return err
-	}
 
-	p.wg.Add(1)
-	go p.supervise()
+	go p.connectLoop()
 	return nil
+}
+
+func (p *Provider) connectLoop() {
+	delay := reconnectBaseDelay
+	for {
+		if p.stopped.Load() || p.ctx.Err() != nil {
+			return
+		}
+		if err := p.connect(); err != nil {
+			if p.logger != nil {
+				p.logger.Warn("livekit: connect: ", err)
+			}
+			timer := time.NewTimer(delay)
+			select {
+			case <-timer.C:
+			case <-p.ctx.Done():
+				timer.Stop()
+				return
+			}
+			if delay *= 2; delay > reconnectMaxDelay {
+				delay = reconnectMaxDelay
+			}
+			continue
+		}
+		p.connectedOnce.Store(true)
+		p.wg.Add(1)
+		go p.supervise()
+		return
+	}
+}
+
+func (p *Provider) Ready() <-chan struct{} {
+	p.pipeMu.Lock()
+	pipe := p.pipe
+	p.pipeMu.Unlock()
+	if pipe == nil {
+		return nil
+	}
+	return pipe.Ready()
 }
 
 func (p *Provider) connect() error {
@@ -177,9 +212,10 @@ func (p *Provider) connect() error {
 
 	room := lksdk.NewRoom(cb)
 	ctx, cancel := context.WithTimeout(p.ctx, connectTimeout)
-	err = room.JoinWithContextAndToken(ctx, signalURL, token,
-		lksdk.WithConnectTimeout(connectTimeout),
-	)
+	opts := []lksdk.ConnectOption{lksdk.WithConnectTimeout(connectTimeout)}
+
+	opts = append(opts, lksdk.WithICEProxyDialer(netdial.NewProtectedDialer()))
+	err = room.JoinWithContextAndToken(ctx, signalURL, token, opts...)
 	cancel()
 	if err != nil {
 		return fmt.Errorf("livekit: connect: %w", err)
@@ -196,7 +232,7 @@ func (p *Provider) connect() error {
 	p.roomMu.Unlock()
 
 	p.pipeMu.Lock()
-	reused := p.pipe != nil
+	reused := p.connectedOnce.Load()
 	if p.pipe == nil {
 		p.pipe = newPipe(room.LocalParticipant, p.cfg.DataTopic, "")
 	} else {

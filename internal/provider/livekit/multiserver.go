@@ -25,6 +25,7 @@ import (
 	"github.com/Esteviredzu/shampoore/internal/multiplexing/tunnel"
 	"github.com/Esteviredzu/shampoore/internal/net/stealth"
 	"github.com/Esteviredzu/shampoore/internal/net/utlsdial"
+	"github.com/Esteviredzu/shampoore/internal/netdial"
 )
 
 const (
@@ -216,9 +217,10 @@ func connectLiveKitRoomWithSession(ctx context.Context, url, token string, event
 		return nil, err
 	}
 	room := lksdk.NewRoom(cb)
-	err := room.JoinWithContextAndToken(ctx, url, token,
-		lksdk.WithConnectTimeout(connectTimeout),
-	)
+	opts := []lksdk.ConnectOption{lksdk.WithConnectTimeout(connectTimeout)}
+
+	opts = append(opts, lksdk.WithICEProxyDialer(netdial.NewProtectedDialer()))
+	err := room.JoinWithContextAndToken(ctx, url, token, opts...)
 	if err != nil {
 		return nil, err
 	}

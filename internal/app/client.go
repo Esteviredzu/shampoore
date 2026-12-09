@@ -60,26 +60,24 @@ func BuildClient(
 		return nil, nil, err
 	}
 	rt.Idle = ctl
-	if rt.StreamMux != nil {
-		rt.attachIdleTelemetry()
-		return rt, rt.StreamMux, nil
-	}
-	muxCfg := tunnel.Config{
-		FlushThreshold: rt.MuxConfig.FlushThreshold,
-		FlushInterval:  time.Duration(rt.MuxConfig.FlushMs) * time.Millisecond,
-		FlushJitter:    time.Duration(rt.MuxConfig.FlushJitterMs) * time.Millisecond,
-		UserID:         rt.MuxConfig.UserID,
-		ExitNodeID:     rt.MuxConfig.ExitNodeID,
-		OnSessionError: cfg.OnSessionError,
-		Idle:           ctl,
-	}
-	mux := tunnel.New(rt.Transport, logger, muxCfg)
-	rt.StreamMux = mux
-	rt.NewMux = func() multiplexing.StreamMultiplexer {
-		return tunnel.New(rt.Transport, logger, muxCfg)
+	if rt.NewMux == nil && rt.StreamMux == nil {
+		muxCfg := tunnel.Config{
+			FlushThreshold: rt.MuxConfig.FlushThreshold,
+			FlushInterval:  time.Duration(rt.MuxConfig.FlushMs) * time.Millisecond,
+			FlushJitter:    time.Duration(rt.MuxConfig.FlushJitterMs) * time.Millisecond,
+			UserID:         rt.MuxConfig.UserID,
+			ExitNodeID:     rt.MuxConfig.ExitNodeID,
+			OnSessionError: cfg.OnSessionError,
+			Idle:           ctl,
+		}
+		mux := tunnel.New(rt.Transport, logger, muxCfg)
+		rt.StreamMux = mux
+		rt.NewMux = func() multiplexing.StreamMultiplexer {
+			return tunnel.New(rt.Transport, logger, muxCfg)
+		}
 	}
 	rt.attachIdleTelemetry()
-	return rt, mux, nil
+	return rt, rt.StreamMux, nil
 }
 
 func (r *Runtime) attachIdleTelemetry() {

@@ -11,6 +11,8 @@ type BuildResult struct {
 
 	StreamMux multiplexing.StreamMultiplexer
 
+	NewMux func() multiplexing.StreamMultiplexer
+
 	Provider    Provider
 	BypassHosts []string
 	Side        []SideService

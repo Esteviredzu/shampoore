@@ -27,6 +27,8 @@ const (
 	reconnectMaxDelay     = 30 * time.Second
 
 	maxBoardFrameBytes = 32 << 20
+
+	boardWriteTimeout = 10 * time.Second
 )
 
 type BoardConfig struct {
@@ -260,10 +262,15 @@ func (c *BoardClient) sendRaw(ctx context.Context, data string) error {
 	if ws == nil {
 		return errors.New("websocket not connected")
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	writeCtx, cancel := context.WithTimeout(ctx, boardWriteTimeout)
+	defer cancel()
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
 	c.logger.Trace(">>> RAW: ", data)
-	return ws.Write(ctx, websocket.MessageText, []byte(data))
+	return ws.Write(writeCtx, websocket.MessageText, []byte(data))
 }
 
 func (c *BoardClient) recvRaw(ctx context.Context) (string, error) {
@@ -289,9 +296,7 @@ func (c *BoardClient) recvRaw(ctx context.Context) (string, error) {
 }
 
 func boardReadTimeout() time.Duration {
-	if idle.CurrentState() == idle.DeepIdle {
-		return 0
-	}
+
 	return 3 * boardHeartbeatDelay()
 }
 
@@ -560,16 +565,6 @@ func (c *BoardClient) StartPeriodicHeartbeat(ctx context.Context) {
 			case <-changes:
 
 				changes = idle.Current().Changes()
-				if idle.CurrentState() == idle.DeepIdle {
-
-					if !timer.Stop() {
-						select {
-						case <-timer.C:
-						default:
-						}
-					}
-					continue
-				}
 				if !timer.Stop() {
 					select {
 					case <-timer.C:
@@ -578,9 +573,7 @@ func (c *BoardClient) StartPeriodicHeartbeat(ctx context.Context) {
 				}
 				timer.Reset(boardHeartbeatDelay())
 			case <-timer.C:
-				if idle.CurrentState() == idle.DeepIdle {
-					continue
-				}
+
 				packetID := c.nextPacketID()
 				if err := c.SendHeartbeat(ctx, packetID); err != nil {
 					if c.logger != nil {
@@ -595,7 +588,8 @@ func (c *BoardClient) StartPeriodicHeartbeat(ctx context.Context) {
 
 func boardHeartbeatDelay() time.Duration {
 	base := 20 * time.Second
-	if idle.CurrentState() == idle.Idle {
+	switch idle.CurrentState() {
+	case idle.Idle, idle.DeepIdle:
 		base = 60 * time.Second
 	}
 	delta := int64(base / 5)

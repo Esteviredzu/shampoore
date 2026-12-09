@@ -28,7 +28,7 @@ const (
 	dialTimeout         = 30 * time.Second
 	tlsHandshakeTimeout = 10 * time.Second
 	wsHandshakeTimeout  = 10 * time.Second
-	idleConnTimeout     = 90 * time.Second
+	idleConnTimeout     = 10 * time.Minute
 	keepAlivePeriod     = 30 * time.Second
 
 	happyEyeballsDelay = 250 * time.Millisecond

@@ -142,9 +142,11 @@ func resetMobileState(t *testing.T) {
 	StopClient()
 	cancelPendingNetworkChange()
 	networkChangeDebounce = 0
+	networkChangeStartupGrace = 0
 
 	stateMu.Lock()
 	state = StateIdle
+	sessionStartedAt = time.Time{}
 	stateMessage = ""
 	cancel = nil
 	done = nil

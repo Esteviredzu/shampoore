@@ -265,8 +265,8 @@ func TestProfileMatchesHAR(t *testing.T) {
 	if profile.UplinkBatchWindow != 15*time.Millisecond || profile.MaxUplinkBatchBytes != 32<<10 {
 		t.Fatalf("uplink batch = %s/%d", profile.UplinkBatchWindow, profile.MaxUplinkBatchBytes)
 	}
-	if profile.DownlinkReplayBytes != 16<<20 || profile.AckInterval != 12*time.Second || profile.MaxUplinkInflight != 2 {
-		t.Fatalf("replay/ack/inflight = %d/%s/%d, want 16MiB/12s/2 (stable tuning)",
+	if profile.DownlinkReplayBytes != 16<<20 || profile.AckInterval != 500*time.Millisecond || profile.MaxUplinkInflight != 2 {
+		t.Fatalf("replay/ack/inflight = %d/%s/%d, want 16MiB/500ms/2 (7e0ee8b tuning)",
 			profile.DownlinkReplayBytes, profile.AckInterval, profile.MaxUplinkInflight)
 	}
 	if len(profile.Padding.TargetBuckets) != 0 {
