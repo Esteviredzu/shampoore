@@ -8,10 +8,11 @@ import (
 
 	"github.com/Esteviredzu/shampoore/internal/capability"
 	"github.com/Esteviredzu/shampoore/internal/logging"
+	"github.com/Esteviredzu/shampoore/internal/transport/mimic"
 )
 
 func TestBrokerSidecarDeclaresOptions(t *testing.T) {
-	sidecars := relayProvider{}.RelaySidecars()
+	sidecars := mimic.NewRelayProvider(spec()).RelaySidecars()
 	if len(sidecars) != 1 {
 		t.Fatalf("sidecars = %d, want the broker", len(sidecars))
 	}
@@ -20,9 +21,9 @@ func TestBrokerSidecarDeclaresOptions(t *testing.T) {
 		t.Fatalf("sidecar name = %q", sc.Name)
 	}
 	want := map[string]bool{
-		brokerListenKey:   false,
-		brokerSecretKey:   false,
-		brokerUpstreamKey: false,
+		"jellyfin-listen":   false,
+		"jellyfin-secret":   false,
+		"jellyfin-upstream": false,
 	}
 	for _, opt := range sc.Options {
 		if _, ok := want[opt]; !ok {
@@ -38,7 +39,7 @@ func TestBrokerSidecarDeclaresOptions(t *testing.T) {
 }
 
 func TestBrokerSidecarDisabledWithoutListen(t *testing.T) {
-	sc := relayProvider{}.RelaySidecars()[0]
+	sc := mimic.NewRelayProvider(spec()).RelaySidecars()[0]
 	env := capability.SidecarEnv{
 		Get:    func(string) string { return "" },
 		Logger: logging.New("test", false),
@@ -49,11 +50,11 @@ func TestBrokerSidecarDisabledWithoutListen(t *testing.T) {
 }
 
 func TestBrokerSidecarStartsAndStops(t *testing.T) {
-	sc := relayProvider{}.RelaySidecars()[0]
+	sc := mimic.NewRelayProvider(spec()).RelaySidecars()[0]
 	values := map[string]string{
-		brokerListenKey:   "127.0.0.1:0",
-		brokerSecretKey:   "sidecar-secret",
-		brokerUpstreamKey: "http://127.0.0.1:8096",
+		"jellyfin-listen":   "127.0.0.1:0",
+		"jellyfin-secret":   "sidecar-secret",
+		"jellyfin-upstream": "http://127.0.0.1:8096",
 	}
 	env := capability.SidecarEnv{
 		Get:    func(key string) string { return values[key] },
@@ -79,8 +80,8 @@ func TestBrokerSidecarStartsAndStops(t *testing.T) {
 }
 
 func TestBrokerSidecarRequiresSecret(t *testing.T) {
-	sc := relayProvider{}.RelaySidecars()[0]
-	values := map[string]string{brokerListenKey: "127.0.0.1:0"}
+	sc := mimic.NewRelayProvider(spec()).RelaySidecars()[0]
+	values := map[string]string{"jellyfin-listen": "127.0.0.1:0"}
 	env := capability.SidecarEnv{
 		Get:    func(key string) string { return values[key] },
 		Logger: logging.New("test", false),

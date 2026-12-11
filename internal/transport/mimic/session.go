@@ -1,11 +1,10 @@
-package jellyfin
+package mimic
 
 import (
 	"context"
 	"fmt"
 	"time"
 
-	"github.com/Esteviredzu/shampoore/internal/app"
 	"github.com/Esteviredzu/shampoore/internal/auth"
 	"github.com/Esteviredzu/shampoore/internal/core/security"
 	"github.com/Esteviredzu/shampoore/internal/multiplexing/tunnel"
@@ -13,13 +12,13 @@ import (
 	"github.com/Esteviredzu/shampoore/internal/transport/httpstream"
 )
 
-const sessionStopTimeout = 5 * time.Second
+const SessionStopTimeout = 5 * time.Second
 
-func buildUserRegistry(specs []auth.UserSpec) (*auth.UserRegistry, error) {
+func BuildUserRegistry(kind string, specs []auth.UserSpec) (*auth.UserRegistry, error) {
 	registry := auth.NewRegistry()
 	for _, spec := range specs {
 		if err := registry.Upsert(spec); err != nil {
-			return nil, fmt.Errorf("jellyfin: user %q: %w", spec.UserID, err)
+			return nil, fmt.Errorf("%s: user %q: %w", kind, spec.UserID, err)
 		}
 	}
 	return registry, nil
@@ -34,10 +33,10 @@ func (s *Server) effectiveRegistry() *auth.UserRegistry {
 
 func (s *Server) handleSession(ctx context.Context, sess *httpstream.Session) error {
 	info := sess.Info()
-	s.logger.Info("jellyfin: session started (namespace=", info.Namespace,
+	s.logger.Info(s.spec.Kind+": session started (namespace=", info.Namespace,
 		" user=", info.UserID, " sid=", shortSession(info.SessionID), ")")
 
-	var tr transport.Transport = jellyfinTransport{Transport: sess}
+	var tr transport.Transport = mimicTransport{Transport: sess, kind: s.spec.Kind}
 	registry := s.effectiveRegistry()
 	var resolver func(string) (string, error)
 	requireHandshake := false
@@ -52,14 +51,14 @@ func (s *Server) handleSession(ctx context.Context, sess *httpstream.Session) er
 		RequireHandshake: requireHandshake,
 	}, s.logger)
 	if err != nil {
-		return fmt.Errorf("jellyfin: wrap session: %w", err)
+		return fmt.Errorf("%s: wrap session: %w", s.spec.Kind, err)
 	}
 	tr = secured
 
 	if sink := s.transportSink(); sink != nil {
 		release, done := sink(info.UserID, tr)
 		if release == nil {
-			s.logger.Debug("jellyfin: session for ", info.UserID,
+			s.logger.Debug(s.spec.Kind+": session for ", info.UserID,
 				" was not accepted by the aggregator")
 			return nil
 		}
@@ -83,13 +82,13 @@ func (s *Server) handleSession(ctx context.Context, sess *httpstream.Session) er
 
 	mux := tunnel.New(tr, s.logger, cfg)
 	if err := mux.Start(ctx); err != nil {
-		return fmt.Errorf("jellyfin: mux start: %w", err)
+		return fmt.Errorf("%s: mux start: %w", s.spec.Kind, err)
 	}
 	defer func() {
-		stopCtx, cancel := context.WithTimeout(context.Background(), sessionStopTimeout)
+		stopCtx, cancel := context.WithTimeout(context.Background(), SessionStopTimeout)
 		defer cancel()
 		if err := mux.Stop(stopCtx); err != nil {
-			s.logger.Debug("jellyfin: mux stop: ", err)
+			s.logger.Debug(s.spec.Kind+": mux stop: ", err)
 		}
 	}()
 
@@ -107,5 +106,3 @@ func shortSession(id string) string {
 	}
 	return id[:8]
 }
-
-var _ app.SessionServer = (*Server)(nil)

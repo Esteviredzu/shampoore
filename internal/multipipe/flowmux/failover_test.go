@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Esteviredzu/shampoore/internal/multipipe/status"
 	"github.com/Esteviredzu/shampoore/internal/multiplexing/tunnel"
 	"github.com/Esteviredzu/shampoore/internal/transport"
 )
@@ -57,8 +58,22 @@ func TestStartSkipsSubflowThatFailsToStart(t *testing.T) {
 	}
 	defer func() { _ = m.Stop(context.Background()) }()
 
-	if len(m.subflows) != 1 || m.subflows[0].name != "live" {
-		t.Fatalf("live subflows = %d, want only %q", len(m.subflows), "live")
+	waitForSettledPool(t, m)
+
+	if len(m.subflowList()) != 2 {
+		t.Fatalf("pool = %d, want both tubes (a failed tube must not be dropped)", len(m.subflowList()))
+	}
+	var dead *subflow
+	for _, sf := range m.subflowList() {
+		if sf.name == "dead" {
+			dead = sf
+		}
+	}
+	if dead == nil || dead.stateName() != status.StateDead {
+		t.Fatalf("failed tube state = %q, want %q", dead.stateName(), status.StateDead)
+	}
+	if cands := m.candidates(time.Now().UnixNano()); len(cands) != 1 || cands[0].name != "live" {
+		t.Fatalf("candidates = %d, want only the live tube", len(cands))
 	}
 	stream, err := m.OpenStream(ctx, map[string]any{"host": "example.com", "port": 443})
 	if err != nil {
@@ -94,6 +109,7 @@ func TestOpenStreamFailsOverToHealthySubflow(t *testing.T) {
 		t.Fatalf("start: %v", err)
 	}
 	defer func() { _ = m.Stop(context.Background()) }()
+	waitForSettledPool(t, m)
 
 	stream, err := m.OpenStream(ctx, map[string]any{"host": "example.com", "port": 443})
 	if err != nil {
@@ -272,6 +288,25 @@ func TestCandidatesSkipDegradedSubflow(t *testing.T) {
 	if sf := m.pickSubflow(); sf == nil || sf.name != "healthy" {
 		t.Fatalf("pickSubflow = %v, want healthy", sf)
 	}
+}
+
+func waitForSettledPool(t *testing.T, m *FlowMux) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		settled := true
+		for _, sf := range m.subflowList() {
+			switch sf.stateName() {
+			case status.StatePending, status.StateConnecting:
+				settled = false
+			}
+		}
+		if settled {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("flowmux pool never settled: %+v", m.MultipipeStatus().Subflows)
 }
 
 func subflowNames(subs []*subflow) []string {

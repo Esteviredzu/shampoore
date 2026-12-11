@@ -154,9 +154,7 @@ func TestMultiServerIgnoresForeignRouteNamespace(t *testing.T) {
 		_ = server.Stop(stopCtx)
 	})
 	waitUntil(t, 5*time.Second, "alice session", func() bool {
-		server.mu.Lock()
-		defer server.mu.Unlock()
-		return server.sessions["alice"] != nil
+		return server.HasSession("alice")
 	})
 
 	batch := appendBatchMessage(nil, []byte("frame"))

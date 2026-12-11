@@ -1,4 +1,4 @@
-package jellyfin
+package mimic
 
 import (
 	"context"
@@ -19,12 +19,14 @@ import (
 )
 
 const (
-	defaultFlushThreshold = 12000
-	defaultFlushInterval  = 20 * time.Millisecond
+	DefaultFlushThreshold = 12000
+	DefaultFlushInterval  = 20 * time.Millisecond
 )
 
 type Server struct {
+	spec     Spec
 	cfg      Config
+	profile  httpstream.MimicProfile
 	logger   logging.ContextLogger
 	registry *auth.UserRegistry
 	password string
@@ -43,22 +45,24 @@ type Server struct {
 	wg          sync.WaitGroup
 }
 
-func newServer(cfg Config, logger logging.ContextLogger, registry *auth.UserRegistry, password string) (*Server, error) {
-	cfg = cfg.withDefaults()
-	if err := cfg.validateForRole("server"); err != nil {
-		return nil, err
+func NewServer(spec Spec, profile httpstream.MimicProfile, cfg Config, logger logging.ContextLogger, registry *auth.UserRegistry, password string) (*Server, error) {
+	cfg = cfg.WithDefaults()
+	if err := cfg.ValidateForRole("server"); err != nil {
+		return nil, fmt.Errorf("%s: %w", spec.Kind, err)
 	}
 	if logger == nil {
-		logger = logging.New("jellyfin", false)
+		logger = logging.New(spec.Kind, false)
 	}
 	return &Server{
+		spec:     spec,
 		cfg:      cfg,
+		profile:  profile,
 		logger:   logger,
 		registry: registry,
 		password: strings.TrimSpace(password),
 		muxCfg: tunnel.Config{
-			FlushThreshold: defaultFlushThreshold,
-			FlushInterval:  defaultFlushInterval,
+			FlushThreshold: DefaultFlushThreshold,
+			FlushInterval:  DefaultFlushInterval,
 			FlushJitter:    10 * time.Millisecond,
 			Registry:       registry,
 		},
@@ -69,7 +73,7 @@ func (s *Server) Handler() http.Handler {
 	engine, err := s.ensureEngine()
 	if err != nil {
 		return http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-			http.Error(w, "jellyfin: not configured", http.StatusInternalServerError)
+			http.Error(w, s.spec.Kind+": not configured", http.StatusInternalServerError)
 		})
 	}
 	return engine
@@ -98,7 +102,7 @@ func (s *Server) ensureEngine() (*httpstream.Handler, error) {
 	if s.engine != nil {
 		return s.engine, nil
 	}
-	profile := profileFor(s.cfg.UTLSProfile)
+	profile := s.profile
 	cfg := httpstream.ServerConfig{
 		Secret:            s.cfg.Secret,
 		Namespace:         s.cfg.Namespace,
@@ -106,7 +110,7 @@ func (s *Server) ensureEngine() (*httpstream.Handler, error) {
 		PinnedExitNodeID:  s.exitNodeID,
 		RequireUser:       s.cfg.Multiuser,
 		ReapStaleSessions: true,
-		FallbackHandler:   newFallbackHandler(s.cfg.UpstreamURL, s.logger),
+		FallbackHandler:   s.spec.Fallback(s.cfg.UpstreamURL, s.logger),
 		Logger:            s.logger,
 
 		DownlinkReplayBytes: profile.DownlinkReplayBytes,
@@ -119,7 +123,7 @@ func (s *Server) ensureEngine() (*httpstream.Handler, error) {
 	}
 	engine := httpstream.NewHandler(profile, cfg, s.handleSession)
 	if err := engine.Err(); err != nil {
-		return nil, fmt.Errorf("jellyfin: %w", err)
+		return nil, fmt.Errorf("%s: %w", s.spec.Kind, err)
 	}
 	s.engine = engine
 	return engine, nil
@@ -186,7 +190,7 @@ func (s *Server) Start(ctx context.Context) error {
 			s.cancel = nil
 		}
 		s.mu.Unlock()
-		return fmt.Errorf("jellyfin: listen %s: %w", listen, err)
+		return fmt.Errorf("%s: listen %s: %w", s.spec.Kind, listen, err)
 	}
 	httpSrv := &http.Server{
 		Handler:           engine,
@@ -206,10 +210,10 @@ func (s *Server) Start(ctx context.Context) error {
 	go func() {
 		defer s.wg.Done()
 		if serveErr := httpSrv.Serve(listener); serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
-			s.logger.Warn("jellyfin: http server stopped: ", serveErr)
+			s.logger.Warn(s.spec.Kind+": http server stopped: ", serveErr)
 		}
 	}()
-	s.logger.Info("jellyfin: HTTP listener on ", listener.Addr().String())
+	s.logger.Info(s.spec.Kind+": HTTP listener on ", listener.Addr().String())
 	return nil
 }
 
@@ -231,7 +235,7 @@ func (s *Server) Stop(ctx context.Context) error {
 			defer stopCancel()
 		}
 		if err := httpSrv.Shutdown(ctx); err != nil {
-			s.logger.Debug("jellyfin: http shutdown: ", err)
+			s.logger.Debug(s.spec.Kind+": http shutdown: ", err)
 		}
 	}
 	if cancel != nil {
@@ -239,7 +243,7 @@ func (s *Server) Stop(ctx context.Context) error {
 	}
 	if engine != nil {
 		if err := engine.Close(); err != nil {
-			s.logger.Debug("jellyfin: engine close: ", err)
+			s.logger.Debug(s.spec.Kind+": engine close: ", err)
 		}
 	}
 	s.wg.Wait()
@@ -251,20 +255,26 @@ func (s *Server) WalkLayers() []transport.Layer {
 	if err != nil {
 		return nil
 	}
-	return renameLayers(engine.WalkLayers())
+	return RenameLayers(engine.WalkLayers(), s.spec.Kind, s.spec.Engine)
 }
 
-type jellyfinTransport struct {
+type mimicTransport struct {
 	transport.Transport
+	kind   string
+	engine string
 }
 
-func (t jellyfinTransport) WalkLayers() []transport.Layer {
+func (t mimicTransport) WalkLayers() []transport.Layer {
 	if tel, ok := t.Transport.(transport.Telemetry); ok {
-		return renameLayers(tel.WalkLayers())
+		return RenameLayers(tel.WalkLayers(), t.kind, t.engine)
 	}
 	return nil
 }
 
-var _ app.SessionServer = (*Server)(nil)
-var _ app.AggregableSession = (*Server)(nil)
-var _ transport.Telemetry = (*Server)(nil)
+var (
+	_ app.SessionServer     = (*Server)(nil)
+	_ app.AggregableSession = (*Server)(nil)
+	_ transport.Telemetry   = (*Server)(nil)
+	_ transport.Telemetry   = mimicTransport{}
+	_ transport.Transport   = mimicTransport{}
+)

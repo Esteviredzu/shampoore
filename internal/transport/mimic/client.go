@@ -1,4 +1,4 @@
-package jellyfin
+package mimic
 
 import (
 	"fmt"
@@ -12,12 +12,14 @@ import (
 
 type Client struct {
 	*httpstream.Client
+	kind   string
+	engine string
 }
 
-func newClient(cfg Config, exitNodeID string, httpClient *http.Client, logger logging.ContextLogger) (*Client, error) {
-	cfg = cfg.withDefaults()
+func NewClient(kind, engine string, profile httpstream.MimicProfile, cfg Config, exitNodeID string, httpClient *http.Client, logger logging.ContextLogger) (*Client, error) {
+	cfg = cfg.WithDefaults()
 	if strings.TrimSpace(cfg.URL) == "" {
-		return nil, fmt.Errorf("jellyfin: url is required")
+		return nil, fmt.Errorf("%s: url is required", kind)
 	}
 	engineCfg := httpstream.ClientConfig{
 		BaseURL:           cfg.URL,
@@ -30,44 +32,46 @@ func newClient(cfg Config, exitNodeID string, httpClient *http.Client, logger lo
 		Logger:            logger,
 		AllowInsecureHTTP: cfg.AllowInsecureHTTP,
 	}
-	engine, err := httpstream.NewClient(profileFor(cfg.UTLSProfile), engineCfg)
+	engineClient, err := httpstream.NewClient(profile, engineCfg)
 	if err != nil {
-		return nil, fmt.Errorf("jellyfin: %w", err)
+		return nil, fmt.Errorf("%s: %w", kind, err)
 	}
-	return &Client{Client: engine}, nil
+	return &Client{Client: engineClient, kind: kind, engine: engine}, nil
 }
 
 func (c *Client) WalkLayers() []transport.Layer {
 	if c == nil || c.Client == nil {
 		return nil
 	}
-	return renameLayers(c.Client.WalkLayers())
+	return RenameLayers(c.Client.WalkLayers(), c.kind, c.engine)
 }
 
-type notifyTransport struct {
+type NotifyTransport struct {
 	transport.Transport
 	notify func()
 }
 
-func (t notifyTransport) NotifyNetworkChanged() {
+func (t NotifyTransport) NotifyNetworkChanged() {
 	if t.notify != nil {
 		t.notify()
 	}
 }
 
-func (t notifyTransport) WalkLayers() []transport.Layer {
+func (t NotifyTransport) WalkLayers() []transport.Layer {
 	if tel, ok := t.Transport.(transport.Telemetry); ok {
 		return tel.WalkLayers()
 	}
 	return nil
 }
 
-func renameLayers(layers []transport.Layer) []transport.Layer {
+func RenameLayers(layers []transport.Layer, kind, engine string) []transport.Layer {
 	for i := range layers {
-		layers[i].Type = "jellyfin"
+		layers[i].Type = kind
+		layers[i].Engine = engine
 	}
 	return layers
 }
 
 var _ transport.Transport = (*Client)(nil)
 var _ transport.Telemetry = (*Client)(nil)
+var _ transport.Transport = NotifyTransport{}

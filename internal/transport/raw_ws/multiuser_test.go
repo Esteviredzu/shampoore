@@ -442,8 +442,10 @@ func TestMultiServerRestartsUserSessionAfterClientDisconnects(t *testing.T) {
 		"mux_flush_ms":        5,
 		"mux_flush_threshold": 12000,
 	})
-	server.muxCfg.PingInterval = 25 * time.Millisecond
-	server.muxCfg.PingTimeout = 400 * time.Millisecond
+	server.ConfigureMux(func(cfg *tunnel.Config, _ string) {
+		cfg.PingInterval = 25 * time.Millisecond
+		cfg.PingTimeout = 400 * time.Millisecond
+	})
 	server.SetSessionHandler(echoHandler)
 
 	ctx, cancel := context.WithCancel(context.Background())

@@ -34,6 +34,7 @@ func (s Snapshot) Efficiency() float64 {
 type Layer struct {
 	Kind     string
 	Type     string
+	Engine   string
 	Name     string
 	Snapshot Snapshot
 }
@@ -121,6 +122,7 @@ func (m *RateMeter) Update(s Snapshot) Rates {
 type SubflowStats struct {
 	Name         string  `json:"name"`
 	Type         string  `json:"type"`
+	Engine       string  `json:"engine,omitempty"`
 	WireSent     int64   `json:"wire_sent"`
 	WireRecv     int64   `json:"wire_recv"`
 	UsefulSent   int64   `json:"useful_sent"`
@@ -316,6 +318,9 @@ func (a *StatsAggregator) aggregate(layers []Layer, now time.Time) AggregatedSta
 			sf.WireRecv += l.Snapshot.NetworkRecv
 			if sf.Type == "" {
 				sf.Type = l.Type
+			}
+			if sf.Engine == "" {
+				sf.Engine = l.Engine
 			}
 		}
 		subs = append(subs, sf)

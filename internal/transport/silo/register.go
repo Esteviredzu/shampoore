@@ -26,9 +26,18 @@ func init() {
 		"mux_flush_threshold": 12000,
 	}
 
+	if err := app.RegisterEngine(app.EngineDescriptor{
+		Kind:        "sobj",
+		DisplayName: "Secure object storage",
+		Description: "S3-compatible object store polled as a byte channel",
+	}); err != nil {
+		panic(err)
+	}
+
 	err := app.RegisterDescriptor(app.Descriptor{
 		Kind:        "silo",
 		DisplayName: "Silo S3",
+		Engine:      "sobj",
 		Description: "Tunnel over Silo object storage",
 		Fields: []app.Field{
 			{Key: "endpoint", Label: "Домен / Endpoint", Type: app.FieldTypeText, Required: true, Placeholder: "s3.example.com"},

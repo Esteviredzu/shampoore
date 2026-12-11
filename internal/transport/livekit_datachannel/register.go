@@ -26,9 +26,17 @@ var defaults = app.Values{
 }
 
 func init() {
+	if err := app.RegisterEngine(app.EngineDescriptor{
+		Kind:        "rtc",
+		DisplayName: "WebRTC datachannel",
+		Description: "Reliable ordered SCTP datachannel over a WebRTC room",
+	}); err != nil {
+		panic(err)
+	}
 	err := app.RegisterDescriptor(app.Descriptor{
 		Kind:        "livekit_datachannel",
 		DisplayName: "LiveKit",
+		Engine:      "rtc",
 		Description: "LiveKit Reliable DataChannel",
 		Fields: []app.Field{
 			{

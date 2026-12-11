@@ -10,6 +10,129 @@
 
 ---
 
+## 0. Быстрый путь: HTTPS-мимикрия
+
+Если ваш транспорт — это «HTTPS-трафик, который выглядит как чужой сервис»
+(Jellyfin сегодня, Navidrome/Nextcloud завтра), вам **не** нужен собственный
+клиент, exit, multiuser-сервер, broker, sidecar и link codec. Всё это уже есть в
+`internal/transport/mimic`; профиль — это один `mimic.Spec`:
+
+```go
+// internal/transport/navidrome/register.go
+package navidrome
+
+import (
+	_ "embed"
+
+	"github.com/Esteviredzu/shampoore/internal/app"
+	"github.com/Esteviredzu/shampoore/internal/logging"
+	"github.com/Esteviredzu/shampoore/internal/transport/httpstream"
+	"github.com/Esteviredzu/shampoore/internal/transport/mimic"
+)
+
+//go:embed relay_compose.yml.tmpl
+var relayCompose string
+
+func init() {
+	if err := mimic.Register(mimic.Spec{
+		Kind:        "navidrome",
+		DisplayName: "Navidrome",
+		Engine:      "shttps",
+		SecretKey:   "navidrome_secret", // ключ в панели/relay
+		SecretField: "secret",           // ключ в transport JSON и ссылке
+		SecretLabel: "Navidrome Session Secret",
+		DomainField: "url", DefaultScheme: "https",
+		Profile: httpstream.MimicProfile{
+			Name: "navidrome",
+			DownlinkSpecs: []httpstream.RequestSpec{{Method: "GET", Paths: []string{"/rest/stream/{id}"}}},
+			UplinkSpecs:   []httpstream.RequestSpec{{Method: "POST", Paths: []string{"/rest/scrobble"}}},
+			// ... остальные параметры профиля
+		},
+		Fallback: func(upstream string, logger logging.ContextLogger) http.Handler {
+			return mimic.ProxyHandler(upstream, logger, nil)
+		},
+		DefaultUpstreamURL:  "http://navidrome:4533",
+		DefaultBrokerListen: ":8097",
+		SidecarUpstream:     "http://%s:4533",
+		RelayUpstream:        "navidrome-broker:8097",
+		RelayUpstreamPattern: "%s-broker:8097",
+		RelayPortSpan:        2,
+		RelaySignalPortIndex: 1,
+		RelayCompose:         relayCompose,
+	}); err != nil {
+		panic(err)
+	}
+}
+```
+
+Плюс одна blank-import строка в `internal/transport/all/all.go`. Всё остальное
+(подпись секретов, `shampoore://`, t64, relay-композа, sidecar-флаги, поля формы,
+multiuser, bond/flowmux) появляется само.
+
+Правила, которые стоит помнить:
+
+- `Kind` никогда не переименовывается: он в БД, ссылках и `t64`.
+- `SecretKey` — ключ в хранилище/panel/relay; `SecretField` — ключ в transport
+  JSON и ссылке. Они могут совпадать, но для совместимости со старыми
+  конфигами `jellyfin` держит `jellyfin_secret` / `secret`.
+- `RelayUpstream` обязан быть `host:port` (из него выводится базовый порт
+  инстанса), а шаблон имени инстанса — в `RelayUpstreamPattern`.
+- Ничего из `internal/app`, `panel`, `panelstore`, `routeplan`, `provisioner`
+  править не нужно.
+
+## 0.05. Движки: где лежит низкий уровень
+
+`internal/transport/engine/<id>` — дом низкоуровневого канала (`sws`,
+`shttps`, `sobj`, `rtc`, `board`, `meet`). Правила:
+
+- движок **не** регистрирует `app.Descriptor` и не попадает в
+  `internal/transport/all`;
+- метаданные движка объявляет транспорт через `Descriptor.Engine`, а сам
+  пакет `engine/<id>` — стабильная точка импорта его кода;
+- `TestEveryEngineHasAPackage` в `internal/architecture` держит соответствие
+  «зарегистрированный engine ↔ каталог», поэтому новый движок без пакета не
+  пройдёт сборку тестов.
+
+Готовый пример мультипрофильного движка — `engine/meet`: два telemost-транспорта
+различаются только `Carrier` и `KCPDefaults`, а signaling, KCP-обёртка,
+телеметрия и серверный `SingleSessionServer` живут в движке.
+
+## 0.1. Мультиюзер-режим: ничего не пишите сами
+
+Если единица работы вашего транспорта — «одна сессия на активного
+пользователя» (`raw_ws`, `silo`, любой профиль `mimic`), не копируйте
+reconcile-цикл. `internal/transport/muserserver` уже умеет:
+
+- подписку на `auth.UserRegistry` (старт/стоп/рестарт при смене ключа);
+- jitter-retry с backoff;
+- SPV3-агрегатор (`SetTransportSink`) и собственный `tunnel.New`, если
+  агрегатора нет;
+- телеметрию (`WalkLayers`: один `mux`-слой + `pipe` на пользователя).
+
+Ваш пакет пишет только `Dial`:
+
+```go
+srv := muserserver.New(muserserver.Spec{
+	Name:     "my_transport",
+	Registry: registry,
+	Mux:      tunnel.Config{FlushThreshold: 12000, FlushInterval: 20 * time.Millisecond},
+	Key: func(fallback, userID string) (string, error) {
+		return auth.NewRegistryPasswordResolver(registry, fallback)(userID)
+	},
+	Dial: func(ctx context.Context, sess muserserver.UserSession) (transport.Transport, error) {
+		// sess.Key и sess.ResolvePassword уже разрешены из реестра.
+		tr := newTransport(cfg, logger)
+		return security.WrapServerTransport(tr, security.ServerWrapOptions{
+			Password: sess.Key, UserID: sess.UserID,
+			ResolvePassword: sess.ResolvePassword, RequireHandshake: true,
+		}, logger)
+	},
+}, logger)
+```
+
+Исключение — WebRTC: у таких транспортов единица работы это комната с
+remote-участниками, поэтому `livekit` держит собственный `MultiServer`.
+
 ## 1. Plug-and-Play: ровно два шага
 
 ### Шаг 1. Создайте пакет

@@ -282,7 +282,7 @@ func (p *YandexPipe) SessionID() string   { return p.session }
 func (p *YandexPipe) MaxMessageSize() int { return maxValueSize }
 
 func (p *YandexPipe) WalkLayers() []transport.Layer {
-	return []transport.Layer{{Kind: "pipe", Type: "yandex", Snapshot: p.ctr.Snapshot()}}
+	return []transport.Layer{{Kind: "pipe", Type: "yandex", Engine: "board", Snapshot: p.ctr.Snapshot()}}
 }
 
 func (p *YandexPipe) SendMessage(ctx context.Context, data []byte, key string) error {

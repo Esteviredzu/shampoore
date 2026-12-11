@@ -3,12 +3,14 @@ package bond
 import (
 	"context"
 	"fmt"
+	"sort"
 	"sync"
 	"time"
 
 	"github.com/Esteviredzu/shampoore/internal/app"
 	"github.com/Esteviredzu/shampoore/internal/auth"
 	"github.com/Esteviredzu/shampoore/internal/logging"
+	"github.com/Esteviredzu/shampoore/internal/multipipe/status"
 	"github.com/Esteviredzu/shampoore/internal/multiplexing"
 	"github.com/Esteviredzu/shampoore/internal/multiplexing/tunnel"
 	"github.com/Esteviredzu/shampoore/internal/transport"
@@ -286,7 +288,7 @@ func (s *Server) attachTube(agg *aggregate, tube string, raw transport.Transport
 			return
 		}
 		if cm != nil {
-			cm.addTube(tube, &transportTube{t: wrapped})
+			cm.addTube(tube, &transportTube{t: wrapped}, true)
 			s.noteLiveTube(agg)
 			return
 		}
@@ -529,6 +531,8 @@ func (s *Server) WalkLayers() []transport.Layer {
 	}
 	s.mu.Unlock()
 
+	sort.Slice(tubes, func(i, j int) bool { return tubes[i].name < tubes[j].name })
+
 	var appSent, appRecv, wireSent, wireRecv int64
 	for _, mux := range muxes {
 		tel, ok := mux.(transport.Telemetry)
@@ -558,17 +562,24 @@ func (s *Server) WalkLayers() []transport.Layer {
 			Timestamp:   time.Now(),
 		},
 	})
-	for _, t := range tubes {
+	labels := make([]string, len(tubes))
+	for i, t := range tubes {
+		labels[i] = t.name
+	}
+	display := status.DisplayNames(labels)
+	for i, t := range tubes {
 		tel, ok := t.tr.(transport.Telemetry)
 		if !ok {
 			continue
 		}
+		kind := display[i]
 		for _, l := range tel.WalkLayers() {
 			if l.Kind != "pipe" {
 				continue
 			}
-			if l.Name == "" {
-				l.Name = t.name
+			l.Name = kind
+			if l.Type == "" {
+				l.Type = status.Canonical(t.name)
 			}
 			layers = append(layers, l)
 		}

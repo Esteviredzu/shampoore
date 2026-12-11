@@ -42,9 +42,17 @@ var defaults = func() app.Values {
 }()
 
 func init() {
+	if err := app.RegisterEngine(app.EngineDescriptor{
+		Kind:        "sws",
+		DisplayName: "Secure WebSocket",
+		Description: "Full-duplex WebSocket channel with framed, padded, batched payloads",
+	}); err != nil {
+		panic(err)
+	}
 	err := app.RegisterDescriptor(app.Descriptor{
 		Kind:        "raw_ws",
-		DisplayName: "Raw WebSocket",
+		DisplayName: "Secure WebSocket",
+		Engine:      "sws",
 		Description: "Binary WebSocket tunnel through a relay server",
 		Fields: []app.Field{
 			{

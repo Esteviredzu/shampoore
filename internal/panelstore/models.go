@@ -152,6 +152,11 @@ type Route struct {
 	Topology    string          `json:"topology,omitempty"`
 	DeployNodes []RouteNodeView `json:"deploy_nodes,omitempty"`
 
+	Engine string `json:"engine,omitempty"`
+
+	TransportLabel string `json:"transport_label,omitempty"`
+	EngineLabel    string `json:"engine_label,omitempty"`
+
 	InMulti      bool              `json:"in_multi,omitempty"`
 	MultiParents []RouteParentView `json:"multi_parents,omitempty"`
 }

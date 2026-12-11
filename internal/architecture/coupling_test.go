@@ -239,13 +239,25 @@ func TestCompositionRootCoversEveryTransport(t *testing.T) {
 	}
 	all := string(allSource)
 
-	sharedEngines := map[string]struct{}{"httpstream": {}}
+	sharedHosts := map[string]struct{}{
+		"httpstream":  {},
+		"mimic":       {},
+		"muserserver": {},
+
+		"engine": {},
+	}
 	for _, entry := range entries {
 		name := entry.Name()
 		if !entry.IsDir() || name == "all" {
 			continue
 		}
-		if _, ok := sharedEngines[name]; ok {
+		if _, ok := sharedHosts[name]; ok {
+			if _, err := os.Stat("../transport/" + name + "/register.go"); err == nil {
+				t.Errorf("internal/transport/%s is a shared host and must not register a descriptor", name)
+			}
+			if strings.Contains(all, modulePath+"/internal/transport/"+name+`"`) {
+				t.Errorf("the composition root must not import the shared host %s", name)
+			}
 			continue
 		}
 		if _, err := os.Stat("../transport/" + name + "/register.go"); err != nil {
@@ -316,5 +328,79 @@ func TestNoVendorNamesInCore(t *testing.T) {
 	})
 	if walkErr != nil {
 		t.Fatal(walkErr)
+	}
+}
+
+func TestEveryTransportDeclaresAKnownEngine(t *testing.T) {
+	engines := app.AllEngines()
+	if len(engines) == 0 {
+		t.Fatal("no engines are registered")
+	}
+	known := make(map[string]struct{}, len(engines))
+	for _, e := range engines {
+		if strings.TrimSpace(e.Kind) == "" {
+			t.Errorf("engine with empty kind: %+v", e)
+		}
+		if strings.TrimSpace(e.DisplayName) == "" {
+			t.Errorf("engine %q has an empty display name", e.Kind)
+		}
+		if _, dup := known[e.Kind]; dup {
+			t.Errorf("engine %q is registered twice", e.Kind)
+		}
+		known[e.Kind] = struct{}{}
+	}
+
+	used := map[string]int{}
+	for _, d := range app.AllDescriptors() {
+		if d.Caps.Multi != nil {
+			if d.Engine != "" {
+				t.Errorf("%s is an aggregator and must not declare an engine (got %q)", d.Kind, d.Engine)
+			}
+			continue
+		}
+		engine := strings.TrimSpace(d.Engine)
+		if engine == "" {
+			t.Errorf("%s: transport has no Engine", d.Kind)
+			continue
+		}
+		if _, ok := known[engine]; !ok {
+			t.Errorf("%s: unknown engine %q", d.Kind, engine)
+			continue
+		}
+		if _, ok := d.EngineInfo(); !ok {
+			t.Errorf("%s: EngineInfo() does not resolve %q", d.Kind, engine)
+		}
+		if app.EngineLabel(d.Kind) == "" {
+			t.Errorf("%s: EngineLabel() is empty for engine %q", d.Kind, engine)
+		}
+		used[engine]++
+	}
+	for engine := range known {
+		if used[engine] == 0 {
+			t.Errorf("engine %q is registered but no transport uses it", engine)
+		}
+	}
+}
+
+func TestEveryEngineHasAPackage(t *testing.T) {
+	entries, err := os.ReadDir("../transport/engine")
+	if err != nil {
+		t.Fatal(err)
+	}
+	packages := make(map[string]struct{}, len(entries))
+	for _, entry := range entries {
+		if entry.IsDir() {
+			packages[entry.Name()] = struct{}{}
+		}
+	}
+	for _, e := range app.AllEngines() {
+		if _, ok := packages[e.Kind]; !ok {
+			t.Errorf("engine %q has no internal/transport/engine/%s package", e.Kind, e.Kind)
+		}
+	}
+	for name := range packages {
+		if _, ok := app.EngineFor(name); !ok {
+			t.Errorf("internal/transport/engine/%s is not a registered engine", name)
+		}
 	}
 }

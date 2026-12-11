@@ -300,6 +300,15 @@ func (a *API) listRoutes(w http.ResponseWriter, r *http.Request) {
 
 func (a *API) decorateRoute(ctx context.Context, route panelstore.Route, nodes routeplan.NodeSet, routesByID map[int64]panelstore.Route) panelstore.Route {
 	view := route
+	view.TransportLabel = app.TransportLabel(route.TransportType)
+	if descriptor, ok := app.DescriptorFor(route.TransportType); ok && descriptor.Caps.Multi != nil {
+
+		view.Engine = ""
+		view.EngineLabel = ""
+	} else {
+		view.Engine = app.DescriptorEngine(route.TransportType)
+		view.EngineLabel = app.EngineLabel(route.TransportType)
+	}
 	routes := make([]panelstore.Route, 0, len(routesByID))
 	for _, item := range routesByID {
 		routes = append(routes, item)

@@ -739,7 +739,7 @@ func (p *Pipe) maxObjectReadBytes() int64 {
 }
 
 func (p *Pipe) WalkLayers() []transport.Layer {
-	return []transport.Layer{{Kind: "pipe", Type: "silo", Snapshot: p.ctr.Snapshot()}}
+	return []transport.Layer{{Kind: "pipe", Type: "silo", Engine: "sobj", Snapshot: p.ctr.Snapshot()}}
 }
 
 func (p *Pipe) SendMessage(ctx context.Context, data []byte, _ string) error {

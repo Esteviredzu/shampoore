@@ -13,7 +13,7 @@ import (
 	"github.com/google/uuid"
 )
 
-const maxQueuedBytes = 32 * 1024 * 1024
+const maxQueuedBytes = 16 * 1024 * 1024
 
 type TunnelStream struct {
 	mux      *TunnelMultiplexer

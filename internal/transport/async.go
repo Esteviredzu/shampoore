@@ -41,6 +41,8 @@ type AsyncStart struct {
 	err     error
 	running bool
 	done    bool
+	stopped bool
+	gen     uint64
 }
 
 func NewAsyncStart(inner Transport) *AsyncStart {
@@ -52,24 +54,36 @@ func (a *AsyncStart) Start(ctx context.Context) error {
 		return nil
 	}
 	a.mu.Lock()
-	if a.running || (a.done && a.err == nil) {
+	if a.running {
+		a.mu.Unlock()
+		return nil
+	}
+
+	if a.done && a.err == nil && !a.stopped {
 		a.mu.Unlock()
 		return nil
 	}
 	ready := a.ready
-	if a.done {
-
+	if a.done || a.stopped {
 		ready = make(chan struct{})
 		a.ready = ready
 		a.done = false
 	}
+	a.stopped = false
 	a.running = true
 	a.err = nil
+	a.gen++
+	gen := a.gen
 	a.mu.Unlock()
 
 	go func() {
 		err := a.inner.Start(ctx)
 		a.mu.Lock()
+
+		if a.gen != gen {
+			a.mu.Unlock()
+			return
+		}
 		a.err = err
 		a.running = false
 		a.done = true
@@ -129,7 +143,20 @@ func (a *AsyncStart) Receive(ctx context.Context) ([]byte, error) {
 	return a.inner.Receive(ctx)
 }
 
-func (a *AsyncStart) Stop(ctx context.Context) error { return a.inner.Stop(ctx) }
+func (a *AsyncStart) Stop(ctx context.Context) error {
+	if a == nil {
+		return nil
+	}
+	a.mu.Lock()
+
+	a.stopped = true
+	a.done = false
+	a.running = false
+	a.gen++
+	a.ready = make(chan struct{})
+	a.mu.Unlock()
+	return a.inner.Stop(ctx)
+}
 
 func (a *AsyncStart) MaxMessageSize() int   { return a.inner.MaxMessageSize() }
 func (a *AsyncStart) BytesDelivered() int64 { return a.inner.BytesDelivered() }

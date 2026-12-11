@@ -119,3 +119,56 @@ func TestAsyncStartSurfacesFailureAndAllowsRetry(t *testing.T) {
 		t.Fatalf("Send after a successful retry: %v", err)
 	}
 }
+
+type countingTransport struct {
+	starts atomic.Int32
+}
+
+func (t *countingTransport) Start(context.Context) error {
+	t.starts.Add(1)
+	return nil
+}
+func (t *countingTransport) Stop(context.Context) error         { return nil }
+func (t *countingTransport) Send(context.Context, []byte) error { return nil }
+func (t *countingTransport) Receive(ctx context.Context) ([]byte, error) {
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+func (t *countingTransport) MaxMessageSize() int   { return 4096 }
+func (t *countingTransport) BytesDelivered() int64 { return 0 }
+func (t *countingTransport) BytesAcked() int64     { return 0 }
+
+func TestAsyncStartBootstrapsAgainAfterStop(t *testing.T) {
+	inner := &countingTransport{}
+	tr := NewAsyncStart(inner)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	if err := tr.Start(ctx); err != nil {
+		t.Fatalf("first Start: %v", err)
+	}
+	<-tr.Ready()
+	if got := inner.starts.Load(); got != 1 {
+		t.Fatalf("starts after the first bootstrap = %d, want 1", got)
+	}
+
+	if err := tr.Start(ctx); err != nil {
+		t.Fatalf("redundant Start: %v", err)
+	}
+	<-tr.Ready()
+	if got := inner.starts.Load(); got != 1 {
+		t.Fatalf("redundant Start bootstrapped again: %d", got)
+	}
+
+	if err := tr.Stop(ctx); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+	if err := tr.Start(ctx); err != nil {
+		t.Fatalf("restart Start: %v", err)
+	}
+	<-tr.Ready()
+	if got := inner.starts.Load(); got != 2 {
+		t.Fatalf("starts after Stop+Start = %d, want 2 (the restart was swallowed)", got)
+	}
+}

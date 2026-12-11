@@ -18,12 +18,12 @@
     command:
       - /opt/shampoore/bin/shampoore-relay
       - "-listen="
-      - -jellyfin-listen
-      - ":8097"
-      - -jellyfin-secret
+      - -{{ .Prefix }}-listen
+      - "{{ .BrokerListen }}"
+      - -{{ .Prefix }}-secret
       - "{{ .Secret }}"
-      - -jellyfin-upstream
-      - "http://{{ .Name }}:8096"
+      - -{{ .Prefix }}-upstream
+      - "{{ .SidecarUpstream }}"
     depends_on:
       - {{ .Name }}
     volumes:

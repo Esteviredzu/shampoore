@@ -33,6 +33,8 @@ const (
 
 	slowArrivalSkew = 150 * time.Millisecond
 
+	slowArrivalSkewIdle = 2 * time.Second
+
 	stragglerRTTFactor = 6.0
 
 	stragglerRTTMargin = 150 * time.Millisecond
@@ -317,10 +319,22 @@ type subflow struct {
 	deadUntil     atomic.Int64
 	errorCount    atomic.Int64
 	sentBytes     atomic.Int64
+	recvBytes     atomic.Int64
 	inflight      atomic.Int32
 	queuedBytes   atomic.Int64
 	inflightBytes atomic.Int64
 	probeSeq      atomic.Uint32
+
+	parked atomic.Bool
+
+	everReady atomic.Bool
+
+	restartPending atomic.Bool
+	restarting     atomic.Bool
+	restartBackoff atomic.Int64
+
+	errMu   sync.Mutex
+	lastErr string
 
 	reviveAt      atomic.Int64
 	reviveBackoff atomic.Int64
@@ -552,9 +566,12 @@ func newScheduler(names []string, tubes []tubeLike) *scheduler {
 	return s
 }
 
-func (s *scheduler) MarkDead(sf *subflow, _ error) {
+func (s *scheduler) MarkDead(sf *subflow, err error) {
 
 	sf.metrics.recordLoss()
+	if err != nil {
+		sf.setLastError(err)
+	}
 	n := sf.errorCount.Add(1)
 	shift := n - 1
 	if shift < 0 {
@@ -586,16 +603,48 @@ func (s *scheduler) MarkParked(sf *subflow, d time.Duration) {
 	}
 
 	sf.errorCount.Add(1)
+	sf.parked.Store(true)
 	sf.deadUntil.Store(time.Now().Add(d).UnixNano())
 }
 
 func (s *scheduler) MarkAlive(sf *subflow) {
 	sf.errorCount.Store(0)
 	sf.deadUntil.Store(0)
+	sf.parked.Store(false)
 	sf.confirmed.Store(true)
+	sf.everReady.Store(true)
 	sf.reviveBackoff.Store(0)
 	sf.reviveAt.Store(0)
 	sf.quarantineUntil.Store(0)
+	sf.clearLastError()
+}
+
+func (sf *subflow) setLastError(err error) {
+	if sf == nil || err == nil {
+		return
+	}
+	msg := err.Error()
+	sf.errMu.Lock()
+	sf.lastErr = msg
+	sf.errMu.Unlock()
+}
+
+func (sf *subflow) clearLastError() {
+	if sf == nil {
+		return
+	}
+	sf.errMu.Lock()
+	sf.lastErr = ""
+	sf.errMu.Unlock()
+}
+
+func (sf *subflow) lastError() string {
+	if sf == nil {
+		return ""
+	}
+	sf.errMu.Lock()
+	defer sf.errMu.Unlock()
+	return sf.lastErr
 }
 
 func (s *scheduler) NotePong(sf *subflow, at time.Time) {
@@ -908,7 +957,8 @@ func (s *scheduler) activeRTTSamples(now time.Time, nowNs int64) []time.Duration
 		if samples == 0 {
 			continue
 		}
-		if sf.inflightBytes.Load() <= 0 && sf.queuedBytes.Load() <= 0 {
+
+		if sf.inflightBytes.Load() <= 0 {
 			continue
 		}
 
@@ -1160,9 +1210,35 @@ func (s *scheduler) pickDelayAwarePass(subs []*subflow, now time.Time, nowNs int
 		}
 	}
 
+	cursorStart := int(s.cursor.Add(1)-1) % len(cands)
+	if fastestOpen {
+		var starved *candInfo
+		for offset := 0; offset < len(cands); offset++ {
+			c := &cands[(cursorStart+offset)%len(cands)]
+			if c.capped || c.demoted {
+				continue
+			}
+			if c.arrival <= minArrival+1e-6 {
+				continue
+			}
+			if c.arrival-minArrival > slowArrivalSkewIdle.Seconds() {
+				continue
+			}
+			if c.sf.queuedBytes.Load() > 0 || c.sf.inflightBytes.Load() > 0 {
+				continue
+			}
+			if starved == nil || c.arrival < starved.arrival {
+				starved = c
+			}
+		}
+		if starved != nil {
+			return starved.sf
+		}
+	}
+
 	bestIdx := -1
 	bestArrival := math.MaxFloat64
-	start := int(s.cursor.Add(1)-1) % len(cands)
+	start := cursorStart
 	for offset := 0; offset < len(cands); offset++ {
 		idx := (start + offset) % len(cands)
 		c := cands[idx]
@@ -1171,7 +1247,12 @@ func (s *scheduler) pickDelayAwarePass(subs []*subflow, now time.Time, nowNs int
 		}
 		deltaT := c.arrival - minArrival
 
-		if fastestOpen && deltaT > slowArrivalSkew.Seconds() {
+		skew := slowArrivalSkew.Seconds()
+		idleTube := c.sf.queuedBytes.Load() == 0 && c.sf.inflightBytes.Load() < int64(minInflightChunks*chunkSize)
+		if idleTube {
+			skew = slowArrivalSkewIdle.Seconds()
+		}
+		if fastestOpen && deltaT > skew {
 			continue
 		}
 		if maxReorder > 0 && len(cands) > 1 {
@@ -1179,7 +1260,10 @@ func (s *scheduler) pickDelayAwarePass(subs []*subflow, now time.Time, nowNs int
 			if deltaT > 0 && otherBW > 0 {
 				estReorderChunks := (deltaT * otherBW) / float64(chunkSize)
 				if estReorderChunks > float64(maxReorder)*reorderGuardRatio {
-					if c.sf.inflightBytes.Load() > 0 || c.sf.queuedBytes.Load() > 0 || (deltaT > 0.25 && minArrival < 0.1) {
+					skippedForReorder := c.sf.inflightBytes.Load() > 0 || c.sf.queuedBytes.Load() > 0 ||
+						(deltaT > 0.25 && minArrival < 0.1)
+
+					if skippedForReorder && !idleTube {
 						continue
 					}
 				}
@@ -1399,6 +1483,7 @@ type SubflowSnapshot struct {
 	QueueCap      int
 	QueuedBytes   int64
 	SentBytes     int64
+	RecvBytes     int64
 	Dead          bool
 	Pending       int
 	Confirmed     bool
@@ -1410,6 +1495,18 @@ type SubflowSnapshot struct {
 	LossRate float64
 
 	StragglerPenalty float64
+
+	Penalty   float64
+	LastError string
+
+	Parked  bool
+	Demoted bool
+
+	EverReady bool
+
+	Degraded bool
+
+	Restarting bool
 }
 
 func (s *scheduler) Snapshot() []SubflowSnapshot {
@@ -1444,13 +1541,17 @@ func (s *scheduler) Snapshot() []SubflowSnapshot {
 		if fastSRTT > 0 && srtt > fastSRTT {
 			penalty = float64(srtt)/float64(fastSRTT) - 1.0
 		}
+		dead := sf.deadUntil.Load() > nowNs
+		parked := sf.parked.Load() && dead
+		lastErr := sf.lastError()
 		out = append(out, SubflowSnapshot{
 			Name:             sf.name,
 			QueueLen:         len(sf.queue),
 			QueueCap:         cap(sf.queue),
 			QueuedBytes:      sf.queuedBytes.Load(),
 			SentBytes:        sf.sentBytes.Load(),
-			Dead:             sf.deadUntil.Load() > nowNs,
+			RecvBytes:        sf.recvBytes.Load(),
+			Dead:             dead,
 			Pending:          int(sf.inflight.Load()),
 			Confirmed:        sf.confirmed.Load(),
 			SRTT:             srtt,
@@ -1459,6 +1560,13 @@ func (s *scheduler) Snapshot() []SubflowSnapshot {
 			InflightBytes:    sf.inflightBytes.Load(),
 			LossRate:         sf.metrics.lossRate(),
 			StragglerPenalty: penalty,
+			Penalty:          penalty,
+			LastError:        lastErr,
+			Parked:           parked,
+			Demoted:          s.demoted(sf, subs, now, nowNs),
+			EverReady:        sf.everReady.Load(),
+			Degraded:         sf.degraded(),
+			Restarting:       sf.restarting.Load() || sf.restartPending.Load(),
 		})
 	}
 	return out

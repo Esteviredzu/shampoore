@@ -3,6 +3,7 @@ package panel
 import (
 	"encoding/json"
 	"sort"
+	"strings"
 
 	"github.com/Esteviredzu/shampoore/internal/app"
 	"github.com/Esteviredzu/shampoore/internal/capability"
@@ -26,6 +27,8 @@ type Template struct {
 	DisplayName   string               `json:"display_name"`
 	Description   string               `json:"description"`
 	Kind          string               `json:"kind"`
+	Engine        string               `json:"engine,omitempty"`
+	EngineDisplay string               `json:"engine_display_name,omitempty"`
 	Example       string               `json:"example"`
 	Fields        []app.Field          `json:"fields,omitempty"`
 	DomainField   string               `json:"domain_field,omitempty"`
@@ -42,11 +45,14 @@ func LoadTemplates() []Template {
 	out := make([]Template, 0)
 	for _, d := range app.AllDescriptors() {
 		ex := buildExample(d)
+		engine := strings.TrimSpace(d.Engine)
 		out = append(out, Template{
 			ID:            d.Kind,
 			DisplayName:   d.DisplayName,
 			Description:   d.Description,
 			Kind:          d.Kind,
+			Engine:        engine,
+			EngineDisplay: app.EngineName(engine),
 			Example:       ex,
 			Fields:        publicFields(d.Fields),
 			DomainField:   d.DomainField,

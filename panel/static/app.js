@@ -885,6 +885,8 @@ function syncTransportCatalog() {
       fields: t.fields || [],
       domainField: t.domain_field || '',
       defaultScheme: t.default_scheme || '',
+      engine: t.engine || '',
+      engineLabel: t.engine_display_name || '',
       secrets: templateCaps(t).secrets || []
     }));
   ROUTE_TRANSPORT_KINDS = state.templates
@@ -897,6 +899,8 @@ function syncTransportCatalog() {
       fields: t.fields || [],
       domainField: t.domain_field || '',
       defaultScheme: t.default_scheme || '',
+      engine: t.engine || '',
+      engineLabel: t.engine_display_name || '',
       secrets: templateCaps(t).secrets || []
     }));
   NODE_SECRET_FIELDS = {};
@@ -1472,6 +1476,21 @@ function transportLabel(kind) {
   if (isMultiKind(kind)) return t('routes.multiBadge');
   const found = transportKindInfo(kind);
   return found ? found.label : kind;
+}
+
+/* Engine shown under a transport chip ("<transport> · <engine>").
+   Both fields come from /api/templates and /api/routes; nothing is hardcoded. */
+function engineLabel(kind, engineLabelValue) {
+  if (engineLabelValue) return engineLabelValue;
+  const found = transportKindInfo(kind);
+  return (found && found.engineLabel) || '';
+}
+
+function transportWithEngineChip(kind, engineLabelValue) {
+  const label = transportLabel(kind);
+  const engine = engineLabel(kind, engineLabelValue);
+  if (!engine || isMultiKind(kind)) return esc(label);
+  return `${esc(label)} <span class="table-sub" style="font-weight:400">· ${esc(engine)}</span>`;
 }
 
 function multiStrategyLabel(strategy) {
@@ -2146,7 +2165,7 @@ function renderRoutes() {
     const transportCell = isMulti
       ? `<span class="transport-chip transport-chip--multi">${esc(t('routes.multiBadge'))} · ${esc(multiStrategyLabel(route.multi_strategy))}</span>
          <div class="table-sub">${esc(subRouteNames(route.sub_route_ids))}</div>`
-      : `<span class="transport-chip">${esc(transportLabel(route.transport_type))}</span>`;
+      : `<span class="transport-chip">${transportWithEngineChip(route.transport_type, route.engine_label)}</span>`;
     return `
     <tr>
       <td><strong>${esc(route.name)}</strong><div class="table-sub">#${esc(route.id)}</div></td>

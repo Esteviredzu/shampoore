@@ -134,6 +134,8 @@ type Descriptor struct {
 	DisplayName string
 	Description string
 
+	Engine string
+
 	Fields []Field
 
 	DomainField string

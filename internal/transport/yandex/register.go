@@ -18,6 +18,14 @@ import (
 )
 
 func init() {
+	if err := app.RegisterEngine(app.EngineDescriptor{
+		Kind:        "board",
+		DisplayName: "Collaborative board",
+		Description: "Shared drawing board polled as an append-only byte channel",
+	}); err != nil {
+		panic(err)
+	}
+
 	defaults := app.Values{
 		"mux_flush_ms":        20,
 		"mux_flush_threshold": 12000,
@@ -29,6 +37,7 @@ func init() {
 	err := app.RegisterDescriptor(app.Descriptor{
 		Kind:        "yandex",
 		DisplayName: "Yandex Board",
+		Engine:      "board",
 		Description: "Yandex Board as a channel",
 		Fields: []app.Field{
 			{

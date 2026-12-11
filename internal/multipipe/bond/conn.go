@@ -26,6 +26,11 @@ type tubeLike interface {
 	MaxMessageSize() int
 }
 
+type restartableTube interface {
+	RestartTransport(ctx context.Context) error
+	TransportGeneration() uint32
+}
+
 const (
 	writeTimeout    = 5 * time.Second
 	samplePeriod    = 2 * time.Second
@@ -42,12 +47,14 @@ const (
 	defaultNackInterval = 200 * time.Millisecond
 
 	maxSentChunks = 8192
-	maxSentBytes  = 64 * 1024 * 1024
+	maxSentBytes  = 20 * 1024 * 1024
 
 	minDynamicWindowBytes  = 512 * 1024
-	maxDynamicWindowBytes  = 32 * 1024 * 1024
+	maxDynamicWindowBytes  = 20 * 1024 * 1024
 	minDynamicWindowChunks = 2048
 	maxDynamicWindowChunks = 8192
+
+	maxWindowChunks = 8192
 
 	ackStrideChunks = 32
 	ackDelayMax     = 10 * time.Millisecond
@@ -66,6 +73,8 @@ const (
 
 	maxReadyChunks = 4096
 
+	maxReadyQueueBytes = 12 * 1024 * 1024
+
 	maxConsecutiveResets = 8
 
 	keepaliveSendTimeout = 5 * time.Second
@@ -74,10 +83,14 @@ const (
 
 	warmupChunks = 8
 
-	superviseInterval  = time.Second
 	reviveBaseBackoff  = int64(300 * time.Millisecond)
 	reviveMaxBackoff   = int64(5 * time.Second)
 	retransmitWaitTick = 20 * time.Millisecond
+
+	tubeRestartBaseBackoff = 300 * time.Millisecond
+	tubeRestartMaxBackoff  = 30 * time.Second
+
+	degradedProbeInterval = 5 * time.Second
 
 	warmupRetryBackoff    = 50 * time.Millisecond
 	maxWarmupRetryBackoff = 500 * time.Millisecond
@@ -146,7 +159,21 @@ type sentEntry struct {
 
 var keepaliveInterval = 10 * time.Second
 
+var superviseInterval = time.Second
+
 var errSubflowReceiveStopped = errors.New("subflow receive stopped")
+
+func retryableTubeError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, transport.ErrTransportReset) ||
+		errors.Is(err, transport.ErrPipeReset) ||
+		errors.Is(err, io.EOF) {
+		return true
+	}
+	return false
+}
 
 var errPeerSessionReset = fmt.Errorf("%w: bond: peer session reset", transport.ErrTransportReset)
 
@@ -251,6 +278,8 @@ type BondConn struct {
 	createdAt time.Time
 
 	readySignal chan struct{}
+
+	readySpace  chan struct{}
 	nackSignal  chan struct{}
 	ackSignal   chan struct{}
 	schedSignal chan struct{}
@@ -263,6 +292,7 @@ type BondConn struct {
 
 	readyMu    sync.Mutex
 	readyQueue [][]byte
+	readyBytes int
 
 	mu               sync.Mutex
 	reorder          map[uint32][]byte
@@ -445,6 +475,7 @@ func newBondConn(
 		session:         newSessionID(),
 		createdAt:       time.Now(),
 		readySignal:     make(chan struct{}, 1),
+		readySpace:      make(chan struct{}, 1),
 		nackSignal:      make(chan struct{}, 1),
 		ackSignal:       make(chan struct{}, 1),
 		schedSignal:     make(chan struct{}, 1),
@@ -714,10 +745,14 @@ func (bc *BondConn) sendKeepalive(sf *subflow, markDead bool) {
 	if bc.ctx == nil || bc.ctx.Err() != nil || bc.isClosed() || bc.terminalErr() != nil || sf == nil {
 		return
 	}
+	dead := bc.sched.isDead(sf)
 	if sf.degraded() {
-		return
-	}
-	if bc.sched.isDead(sf) {
+
+		now := time.Now().UnixNano()
+		if last := sf.lastProbe.Load(); last != 0 && now-last < int64(degradedProbeInterval) {
+			return
+		}
+	} else if dead {
 		now := time.Now().UnixNano()
 		if last := sf.lastProbe.Load(); last != 0 && now-last < int64(deadTubeProbeInterval) {
 			return
@@ -743,20 +778,10 @@ func (bc *BondConn) sendKeepalive(sf *subflow, markDead bool) {
 		return
 	}
 	bc.sched.NoteProbeSent(sf, time.Now())
-	bc.sched.markProbeAlive(sf, bc.probeHold)
-}
 
-func (bc *BondConn) sendKeepaliveAll(markDead bool) {
-	var wg sync.WaitGroup
-	for _, sf := range bc.sched.list() {
-		sf := sf
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			bc.sendKeepalive(sf, markDead)
-		}()
+	if !dead {
+		bc.sched.markProbeAlive(sf, bc.probeHold)
 	}
-	wg.Wait()
 }
 
 func (bc *BondConn) fail(reason error) {
@@ -817,11 +842,15 @@ func (bc *BondConn) refreshMaxPayload() {
 	bc.maxPayload.Store(int64(aggregateMaxPayload(tubes)))
 }
 
-func (bc *BondConn) addSubflow(name string, tube tubeLike) bool {
+func (bc *BondConn) addSubflow(name string, tube tubeLike, everReady bool) bool {
 	if tube == nil || bc.ctx.Err() != nil || bc.isClosed() || bc.terminalErr() != nil {
 		return false
 	}
 	sf := bc.sched.addSubflow(name, tube)
+
+	if everReady {
+		sf.everReady.Store(true)
+	}
 	bc.markAlive(sf)
 	bc.refreshMaxPayload()
 	bc.startSubflowLoops(sf)
@@ -873,7 +902,7 @@ func (bc *BondConn) swapTube(name string, tube tubeLike) bool {
 		return true
 	}
 
-	return bc.addSubflow(name, tube)
+	return bc.addSubflow(name, tube, true)
 }
 
 func (bc *BondConn) superviseLoop() {
@@ -897,6 +926,24 @@ func (bc *BondConn) superviseLoop() {
 		}
 		now := time.Now().UnixNano()
 		for _, sf := range bc.sched.list() {
+
+			if sf.restartPending.Load() {
+				if sf.restarting.Load() {
+					continue
+				}
+				if sf.loadTube() == nil {
+					continue
+				}
+				if !sf.restartPending.CompareAndSwap(true, false) {
+					continue
+				}
+				if !sf.restarting.CompareAndSwap(false, true) {
+					sf.restartPending.Store(true)
+					continue
+				}
+				bc.spawnTracked(func() { bc.restartTube(sf) })
+				continue
+			}
 			if sf.readerOn.Load() {
 				continue
 			}
@@ -915,6 +962,90 @@ func (bc *BondConn) superviseLoop() {
 				bc.readers.Add(-1)
 			}
 		}
+	}
+}
+
+func (bc *BondConn) requestTubeRestart(sf *subflow) {
+	if sf == nil || bc.ctx.Err() != nil || bc.isClosed() || bc.terminalErr() != nil {
+		return
+	}
+	if _, ok := sf.loadTube().(restartableTube); !ok {
+
+		return
+	}
+	sf.restartPending.Store(true)
+	bc.signalSched()
+}
+
+func (bc *BondConn) restartTube(sf *subflow) {
+	defer sf.restarting.Store(false)
+	if sf == nil || bc.ctx.Err() != nil || bc.isClosed() || bc.terminalErr() != nil {
+		return
+	}
+	tube := sf.loadTube()
+	restartable, ok := tube.(restartableTube)
+	if !ok {
+		return
+	}
+
+	backoff := time.Duration(sf.restartBackoff.Load())
+	if backoff <= 0 {
+		backoff = tubeRestartBaseBackoff
+	}
+
+	sf.cancelRead()
+
+	if bc.logger != nil {
+		bc.logger.Info("bond: restarting subflow ", sf.name, " transport after a retryable failure")
+	}
+	restartCtx, cancel := context.WithTimeout(bc.ctx, tubeRestartStopTimeout+tubeRestartMaxBackoff)
+	err := restartable.RestartTransport(restartCtx)
+	cancel()
+	if bc.ctx.Err() != nil || bc.isClosed() || bc.terminalErr() != nil {
+		return
+	}
+	if err != nil {
+
+		backoff *= 2
+		if backoff > tubeRestartMaxBackoff {
+			backoff = tubeRestartMaxBackoff
+		}
+		sf.restartBackoff.Store(int64(backoff))
+		sf.setLastError(fmt.Errorf("bond: restart %s: %w", sf.name, err))
+		if bc.logger != nil {
+			bc.logger.Warn("bond: restart of ", sf.name, " failed; retrying in ", backoff, ": ", err)
+		}
+		bc.markDead(sf, err)
+		sf.restartPending.Store(true)
+		sf.reviveAt.Store(time.Now().Add(backoff).UnixNano())
+		return
+	}
+
+	sf.restartBackoff.Store(0)
+	sf.reviveBackoff.Store(0)
+	sf.reviveAt.Store(0)
+
+	sf.confirmed.Store(false)
+	sf.deadUntil.Store(0)
+	sf.parked.Store(false)
+	sf.quarantineUntil.Store(0)
+	bc.refreshMaxPayload()
+	bc.signalSched()
+	bc.signalSendWindow()
+
+	if sf.readerOn.CompareAndSwap(false, true) {
+		bc.readers.Add(1)
+		if !bc.spawn(func() { bc.readLoop(sf) }) {
+			sf.readerOn.Store(false)
+			bc.readers.Add(-1)
+		}
+	}
+
+	if !bc.spawnTracked(func() { bc.sendKeepalive(sf, false) }) && bc.logger != nil {
+		bc.logger.Debug("bond: could not send the warm-up ping for ", sf.name)
+	}
+	if bc.logger != nil {
+		bc.logger.Info("bond: subflow ", sf.name, " transport restarted")
 	}
 }
 
@@ -1096,7 +1227,10 @@ func (bc *BondConn) sendChunk(sf *subflow, chunk queuedChunk) {
 					bc.retransmitCount.Add(1)
 					path.lastDataFail.Store(0)
 				}
-				bc.markAlive(path)
+
+				if !bc.sched.isDead(path) {
+					bc.markAlive(path)
+				}
 				return
 			}
 
@@ -1170,12 +1304,29 @@ func (bc *BondConn) sendChunk(sf *subflow, chunk queuedChunk) {
 func (bc *BondConn) readLoop(sf *subflow) {
 	defer bc.wg.Done()
 	progressed := false
+
+	var exitErr error
 	defer func() {
 		bc.noteReaderExit(sf, progressed)
-		bc.markDead(sf, errSubflowReceiveStopped)
+		stopping := bc.ctx.Err() != nil || bc.isClosed() || bc.terminalErr() != nil
 
-		if bc.readers.Add(-1) == 0 && bc.terminalErr() == nil && !bc.isClosed() &&
-			bc.ctx.Err() == nil && bc.sched.allDead() && bc.logger != nil {
+		if !stopping {
+			if exitErr == nil {
+				exitErr = errSubflowReceiveStopped
+			}
+			if sf.lastError() == "" {
+
+				bc.markDead(sf, exitErr)
+			} else {
+				bc.markDead(sf, nil)
+			}
+
+			if retryableTubeError(exitErr) {
+				bc.requestTubeRestart(sf)
+			}
+		}
+
+		if bc.readers.Add(-1) == 0 && !stopping && bc.sched.allDead() && bc.logger != nil {
 			bc.logger.Warn("bond: every subflow reader stopped; waiting for a tube to recover")
 		}
 	}()
@@ -1221,8 +1372,10 @@ func (bc *BondConn) readLoop(sf *subflow) {
 					return
 				case <-time.After(delay):
 				}
+				exitErr = err
 				continue
 			}
+			exitErr = err
 			bc.markDead(sf, err)
 			if bc.logger != nil {
 
@@ -1237,6 +1390,7 @@ func (bc *BondConn) readLoop(sf *subflow) {
 		resets = 0
 		progressed = true
 
+		sf.recvBytes.Add(int64(len(data)))
 		bc.sched.NoteRecv(sf, time.Now())
 		bc.markAlive(sf)
 
@@ -1389,38 +1543,54 @@ func (bc *BondConn) deliver(seq uint32, payload []byte) {
 		newGap = true
 	}
 
-	ready := false
-	overflow := false
 	deliveredBytes := 0
+	needAck := false
+	urgentGap := false
+	ready := false
+
 	for {
-		next, ok := bc.reorder[bc.recvSeq]
-		if !ok {
+		queued := 0
+		for {
+			next, ok := bc.reorder[bc.recvSeq]
+			if !ok {
+				break
+			}
+			if !bc.enqueueReadyLocked(next) {
+				break
+			}
+			delete(bc.reorder, bc.recvSeq)
+			bc.recvSeq++
+			deliveredBytes += len(next)
+			queued++
+		}
+		if queued > 0 {
+			bc.recvAckState.Store(ackState(bc.recvSeq, bc.remoteSession))
+			ready = true
+		}
+		if len(bc.reorder) == 0 {
+			bc.gapSince = time.Time{}
+		}
+		needAck = needAck || bc.unackedRecvCount >= ackStrideChunks ||
+			(len(bc.reorder) > 0 && bc.unackedRecvCount >= ackStrideChunks/2)
+		urgentGap = urgentGap || len(bc.reorder) >= bc.maxReorder
+		_, pending := bc.reorder[bc.recvSeq]
+		bc.mu.Unlock()
+
+		if !pending {
 			break
 		}
-		delete(bc.reorder, bc.recvSeq)
-		bc.recvSeq++
-		deliveredBytes += len(next)
-		if !bc.enqueueReadyLocked(next) {
-			overflow = true
-			break
+
+		bc.waitReadySpace()
+		select {
+		case <-bc.closed:
+			return
+		case <-bc.failed:
+			return
+		case <-bc.ctx.Done():
+			return
+		default:
 		}
-		ready = true
-	}
-	if ready {
-		bc.recvAckState.Store(ackState(bc.recvSeq, bc.remoteSession))
-	}
-
-	if len(bc.reorder) == 0 {
-		bc.gapSince = time.Time{}
-	}
-	needAck := bc.unackedRecvCount >= ackStrideChunks || (len(bc.reorder) > 0 && bc.unackedRecvCount >= ackStrideChunks/2)
-
-	urgentGap := len(bc.reorder) >= bc.maxReorder
-	bc.mu.Unlock()
-
-	if overflow {
-		bc.fail(fmt.Errorf("bond: dispatch queue overflow (consumer is not reading)"))
-		return
+		bc.mu.Lock()
 	}
 
 	if deliveredBytes > 0 {
@@ -1554,7 +1724,9 @@ func (bc *BondConn) drainReadBuffer() {
 func (bc *BondConn) drainReadyQueue() {
 	bc.readyMu.Lock()
 	bc.readyQueue = nil
+	bc.readyBytes = 0
 	bc.readyMu.Unlock()
+	bc.signalReadySpace()
 }
 
 func (bc *BondConn) signalPeerReset() {
@@ -1651,7 +1823,6 @@ func (bc *BondConn) dynamicWindowLimits() (maxChunks, maxBytes int) {
 
 		return maxChunks, maxBytes
 	}
-
 	bdpBytes := int(2.0 * totalBW * activeMaxRTT.Seconds())
 
 	if floor := minDynamicWindowBytes * len(subs); floor > bdpBytes {
@@ -1678,8 +1849,8 @@ func (bc *BondConn) dynamicWindowLimits() (maxChunks, maxBytes int) {
 	if floor := minDynamicWindowChunks * len(subs); bdpChunks < floor {
 		bdpChunks = floor
 	}
-	if bdpChunks > bc.maxReorder {
-		bdpChunks = bc.maxReorder
+	if bdpChunks > maxWindowChunks {
+		bdpChunks = maxWindowChunks
 	}
 	return bdpChunks, bdpBytes
 }
@@ -2098,6 +2269,17 @@ func (bc *BondConn) checkSpeculativeTLP() {
 	}
 	loaded := len(bc.unacked)*2 >= hedgeLoadLimit
 
+	oldestPerTube := make(map[*subflow]uint32, 4)
+	for seq, entry := range bc.unacked {
+		if entry == nil || entry.sacked || entry.retransmitted || entry.sf == nil ||
+			entry.sentAt.IsZero() || len(entry.data) == 0 {
+			continue
+		}
+		if cur, ok := oldestPerTube[entry.sf]; !ok || seq < cur {
+			oldestPerTube[entry.sf] = seq
+		}
+	}
+
 	start := bc.sentAck
 	end := bc.highestSackedSeq
 	if end < start {
@@ -2106,6 +2288,17 @@ func (bc *BondConn) checkSpeculativeTLP() {
 	limit := start + maxTLPCandidates
 	if limit < start || limit > end+1 {
 		limit = end + 1
+	}
+	for _, seq := range oldestPerTube {
+		if seq >= limit && (bc.sendSeq == 0 || seq < bc.sendSeq) {
+			limit = seq + 1
+		}
+	}
+	if bc.sendSeq != 0 && limit > bc.sendSeq {
+		limit = bc.sendSeq
+	}
+	if limit < start {
+		limit = start
 	}
 	type hedge struct {
 		seq    uint32
@@ -2152,7 +2345,7 @@ func (bc *BondConn) checkSpeculativeTLP() {
 			continue
 		}
 
-		if byAge && loaded && seq != bc.sentAck {
+		if byAge && loaded && seq != bc.sentAck && oldestPerTube[origSF] != seq {
 			continue
 		}
 
@@ -2352,22 +2545,56 @@ func (bc *BondConn) handleNack(seqs []uint32) {
 func (bc *BondConn) enqueueReadyLocked(chunk []byte) bool {
 	bc.readyMu.Lock()
 	defer bc.readyMu.Unlock()
-	if len(bc.readyQueue) >= maxReadyChunks {
+	if len(bc.readyQueue) >= maxReadyChunks || bc.readyBytes+len(chunk) > maxReadyQueueBytes {
 		return false
 	}
 	bc.readyQueue = append(bc.readyQueue, chunk)
+	bc.readyBytes += len(chunk)
 	return true
+}
+
+func (bc *BondConn) waitReadySpace() {
+	for {
+		bc.readyMu.Lock()
+		full := len(bc.readyQueue) >= maxReadyChunks || bc.readyBytes >= maxReadyQueueBytes
+		bc.readyMu.Unlock()
+		if !full {
+			return
+		}
+		select {
+		case <-bc.closed:
+			return
+		case <-bc.failed:
+			return
+		case <-bc.ctx.Done():
+			return
+		case <-bc.readySpace:
+		}
+	}
+}
+
+func (bc *BondConn) signalReadySpace() {
+	select {
+	case bc.readySpace <- struct{}{}:
+	default:
+	}
 }
 
 func (bc *BondConn) dequeueReady() []byte {
 	bc.readyMu.Lock()
-	defer bc.readyMu.Unlock()
 	if len(bc.readyQueue) == 0 {
+		bc.readyMu.Unlock()
 		return nil
 	}
 	chunk := bc.readyQueue[0]
 	bc.readyQueue[0] = nil
 	bc.readyQueue = bc.readyQueue[1:]
+	bc.readyBytes -= len(chunk)
+	if bc.readyBytes < 0 {
+		bc.readyBytes = 0
+	}
+	bc.readyMu.Unlock()
+	bc.signalReadySpace()
 	return chunk
 }
 

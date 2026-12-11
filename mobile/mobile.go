@@ -473,6 +473,7 @@ func startLocked(parent context.Context, rootCancel context.CancelFunc, sessionD
 		return nil, err
 	}
 	muxDone := muxDoneOf(mux)
+	rememberSingleTransport(s.Type)
 
 	if err := mux.Start(ctx); err != nil {
 		cleanupRuntime(gen, rt, mux, nil, nil)
@@ -538,6 +539,7 @@ func startLocked(parent context.Context, rootCancel context.CancelFunc, sessionD
 	currentMux = mux
 	statsAgg = transport.NewStatsAggregator()
 	statsJSONCache.Invalidate()
+	multipipeStatusJSON.Invalidate()
 	statsMu.Unlock()
 
 	if rootCancel == nil {
@@ -631,6 +633,7 @@ func cleanupRuntime(gen uint64, rt *app.Runtime, mux, detachMux multiplexing.Str
 		currentMux = nil
 		statsAgg = nil
 		statsJSONCache.Invalidate()
+		multipipeStatusJSON.Invalidate()
 		statsMu.Unlock()
 	}
 }
@@ -803,6 +806,7 @@ func rebuildSessionMux(
 	currentMux = newMux
 	statsAgg = transport.NewStatsAggregator()
 	statsJSONCache.Invalidate()
+	multipipeStatusJSON.Invalidate()
 	statsMu.Unlock()
 
 	return newMux, detach, sess.muxDone, newHealthDone, nil
@@ -981,6 +985,11 @@ func GetStats() string {
 
 	data, err := cache.Get(func() ([]byte, error) {
 		stats := agg.Update(tel.WalkLayers())
+		for i := range stats.Subflows {
+			if stats.Subflows[i].Engine == "" {
+				stats.Subflows[i].Engine = engineForTube(stats.Subflows[i].Name)
+			}
+		}
 		out := StatsResult{
 			Running:   true,
 			Overall:   stats.Overall,

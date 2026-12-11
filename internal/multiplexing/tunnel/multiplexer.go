@@ -23,7 +23,7 @@ import (
 )
 
 const (
-	maxOutboundBuf   = 64 * 1024 * 1024
+	maxOutboundBuf   = 24 * 1024 * 1024
 	outboundQueueCap = 1024
 
 	stopFlushTimeout  = 2 * time.Second
@@ -176,6 +176,8 @@ type TunnelMultiplexer struct {
 	queuedBytes atomic.Int64
 	writerDone  chan struct{}
 
+	writeSpace chan struct{}
+
 	ctr transport.Counters
 
 	ctx    context.Context
@@ -216,6 +218,7 @@ func New(
 		incoming:      make(chan multiplexing.Stream, 64),
 		outbound:      make(chan outboundCmd, outboundQueueCap),
 		writerDone:    make(chan struct{}),
+		writeSpace:    make(chan struct{}, 1),
 		done:          make(chan struct{}),
 		idle:          cfg.Idle,
 	}
@@ -1123,11 +1126,30 @@ func (m *TunnelMultiplexer) enqueueFrame(ctx context.Context, f *TunnelFrame) er
 	}
 
 	size := int64(len(encoded))
-	queued := m.queuedBytes.Add(size)
-	if queued > maxOutboundBuf {
+	for {
+		queued := m.queuedBytes.Add(size)
+		if queued <= maxOutboundBuf {
+			break
+		}
 		m.queuedBytes.Add(-size)
-		return fmt.Errorf("tunnel: outbound buffer overflow (%d > %d)",
-			queued-size, int64(maxOutboundBuf))
+
+		select {
+		case <-m.writeSpace:
+		case <-writerDone:
+			return errWriterStopped
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+		if m.queuedBytes.Load()+size > maxOutboundBuf {
+
+			select {
+			case <-writerDone:
+				return errWriterStopped
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(writeSpaceYield):
+			}
+		}
 	}
 
 	cmd := outboundCmd{frame: encoded, epoch: epoch, data: f.Type == FrameData}
@@ -1140,6 +1162,15 @@ func (m *TunnelMultiplexer) enqueueFrame(ctx context.Context, f *TunnelFrame) er
 	case <-ctx.Done():
 		m.queuedBytes.Add(-size)
 		return ctx.Err()
+	}
+}
+
+const writeSpaceYield = 5 * time.Millisecond
+
+func (m *TunnelMultiplexer) signalWriteSpace() {
+	select {
+	case m.writeSpace <- struct{}{}:
+	default:
 	}
 }
 
@@ -1327,7 +1358,12 @@ func (m *TunnelMultiplexer) writeLoop(ctx context.Context, done chan struct{}) {
 			}
 			return nil
 		}
-		return m.sendBuffer(sendCtx, &buf)
+		err := m.sendBuffer(sendCtx, &buf)
+
+		if err == nil || m.queuedBytes.Load() < maxOutboundBuf {
+			m.signalWriteSpace()
+		}
+		return err
 	}
 
 	idleChanges := m.idleController().Changes()

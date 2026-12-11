@@ -24,6 +24,8 @@ const (
 
 	recvQueueSize = 1024
 
+	publishTimeout = 5 * time.Second
+
 	resetDedupWindow = 250 * time.Millisecond
 )
 
@@ -450,9 +452,29 @@ func (p *Pipe) SendMessage(ctx context.Context, data []byte, _ string) error {
 		opts = append(opts, lksdk.WithDataPublishDestination([]string{rid}))
 	}
 
-	if err := local.PublishDataPacket(lksdk.UserData(data), opts...); err != nil {
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- local.PublishDataPacket(lksdk.UserData(data), opts...)
+	}()
+	timer := time.NewTimer(publishTimeout)
+	defer timer.Stop()
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	select {
+	case err := <-errCh:
+		if err != nil {
+			p.reportPublishError(err)
+			return err
+		}
+	case <-timer.C:
+		err := fmt.Errorf("livekit: publish timed out after %s", publishTimeout)
 		p.reportPublishError(err)
 		return err
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-p.closed:
+		return io.EOF
 	}
 	p.lastSentNs.Store(time.Now().UnixNano())
 	n := int64(len(data))
@@ -485,7 +507,7 @@ func (p *Pipe) BytesSent() int64                            { return p.bytesSent
 func (p *Pipe) BytesRecv() int64                            { return p.bytesRecv.Load() }
 
 func (p *Pipe) WalkLayers() []transport.Layer {
-	return []transport.Layer{{Kind: "pipe", Type: "livekit", Snapshot: p.ctr.Snapshot()}}
+	return []transport.Layer{{Kind: "pipe", Type: "livekit", Engine: "rtc", Snapshot: p.ctr.Snapshot()}}
 }
 
 func (p *Pipe) Stop(_ context.Context) error {

@@ -393,6 +393,17 @@ func (t *wsTransport) runLoop() {
 			}
 		}
 		if err != nil && ctx.Err() == nil {
+			if utlsdial.HandshakeTimeout(err) {
+
+				wait := handshakeTimeoutDelay()
+				t.logger.Warn("raw_ws: tls handshake timed out, retrying in ", wait, ": ", err)
+				if t.sleepReconnect(ctx, wait) {
+					delay = base
+					continue
+				}
+				delay = handshakeTimeoutBase
+				continue
+			}
 			wait := nextBackoffDelay(delay)
 			t.logger.Warn("raw_ws: connection lost, reconnecting in ", wait, ": ", err)
 			if t.sleepReconnect(ctx, wait) {
@@ -403,6 +414,19 @@ func (t *wsTransport) runLoop() {
 			delay = nextReconnectDelay(delay, base)
 		}
 	}
+}
+
+const (
+	handshakeTimeoutBase   = 12 * time.Second
+	handshakeTimeoutJitter = 3 * time.Second
+)
+
+func handshakeTimeoutDelay() time.Duration {
+	jitter := handshakeTimeoutJitter
+	if jitter <= 0 {
+		return handshakeTimeoutBase
+	}
+	return handshakeTimeoutBase + time.Duration(rand.Int64N(int64(jitter)))
 }
 
 func (t *wsTransport) sleepReconnect(ctx context.Context, delay time.Duration) bool {
@@ -1334,7 +1358,7 @@ func (t *wsTransport) BytesAcked() int64     { return t.bytesSent.Load() }
 
 func (t *wsTransport) WalkLayers() []transport.Layer {
 	return []transport.Layer{{
-		Kind: "pipe", Type: "raw_ws", Name: "ws", Snapshot: t.ctr.Snapshot(),
+		Kind: "pipe", Type: "raw_ws", Engine: "sws", Name: "ws", Snapshot: t.ctr.Snapshot(),
 	}}
 }
 

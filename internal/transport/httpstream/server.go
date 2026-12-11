@@ -488,7 +488,7 @@ func (s *Session) WalkLayers() []transport.Layer {
 		name = s.info.Namespace + "/" + shortSessionID(s.info.SessionID)
 	}
 	return []transport.Layer{{
-		Kind: "pipe", Type: "httpstream", Name: name, Snapshot: s.ctr.Snapshot(),
+		Kind: "pipe", Type: "httpstream", Engine: "shttps", Name: name, Snapshot: s.ctr.Snapshot(),
 	}}
 }
 
@@ -947,12 +947,12 @@ func (h *Handler) WalkLayers() []transport.Layer {
 			name = session.info.Namespace + "/" + shortSessionID(session.info.SessionID)
 		}
 		pipes = append(pipes, transport.Layer{
-			Kind: "pipe", Type: "httpstream", Name: name, Snapshot: snap,
+			Kind: "pipe", Type: "httpstream", Engine: "shttps", Name: name, Snapshot: snap,
 		})
 	}
 	out := make([]transport.Layer, 0, len(pipes)+1)
 	out = append(out, transport.Layer{
-		Kind: "mux", Type: "httpstream",
+		Kind: "mux", Type: "httpstream", Engine: "shttps",
 		Snapshot: transport.Snapshot{
 			UsefulSent:  appSent,
 			UsefulRecv:  appRecv,

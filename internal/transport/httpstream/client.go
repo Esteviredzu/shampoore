@@ -31,6 +31,18 @@ const (
 
 var errPeerClosed = errors.New("httpstream: peer closed session")
 
+const (
+	handshakeTimeoutBase   = 12 * time.Second
+	handshakeTimeoutJitter = 3 * time.Second
+)
+
+func handshakeTimeoutDelay() time.Duration {
+	if handshakeTimeoutJitter <= 0 {
+		return handshakeTimeoutBase
+	}
+	return handshakeTimeoutBase + time.Duration(mrand.Int64N(int64(handshakeTimeoutJitter)))
+}
+
 var requestTimeout = httpRequestLimit
 
 const (
@@ -382,7 +394,7 @@ func (c *Client) cancelUplink() {
 
 func (c *Client) WalkLayers() []transport.Layer {
 	return []transport.Layer{{
-		Kind: "pipe", Type: "httpstream", Name: "httpstream", Snapshot: c.ctr.Snapshot(),
+		Kind: "pipe", Type: "httpstream", Engine: "shttps", Name: "httpstream", Snapshot: c.ctr.Snapshot(),
 	}}
 }
 
@@ -650,6 +662,12 @@ func (c *Client) sendUplinkFrame(ctx context.Context, seq uint64, frame []byte, 
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
+			if utlsdial.HandshakeTimeout(err) {
+				if !c.waitHandshakeRetry(ctx) {
+					return ctx.Err()
+				}
+				continue
+			}
 			if !c.waitRetry(ctx, attempt) {
 				return ctx.Err()
 			}
@@ -697,6 +715,15 @@ func (c *Client) waitRetry(ctx context.Context, attempt int) bool {
 	case <-ctx.Done():
 		return false
 	case <-time.After(delay):
+		return true
+	}
+}
+
+func (c *Client) waitHandshakeRetry(ctx context.Context) bool {
+	select {
+	case <-ctx.Done():
+		return false
+	case <-time.After(handshakeTimeoutDelay()):
 		return true
 	}
 }
@@ -767,6 +794,31 @@ func (c *Client) runDownlink(ctx context.Context, _ context.Context) {
 		c.signalReset(err)
 		if c.logger != nil {
 			c.logger.Warn("httpstream: downlink lost, reconnecting in ", delay, ": ", err)
+		}
+		if utlsdial.HandshakeTimeout(err) {
+
+			wait := handshakeTimeoutDelay()
+			if c.logger != nil {
+				c.logger.Warn("httpstream: tls handshake timed out, backing off ", wait)
+			}
+			timer := time.NewTimer(wait)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return
+			case <-c.netWake:
+				if !timer.Stop() {
+					select {
+					case <-timer.C:
+					default:
+					}
+				}
+				delay = base
+				continue
+			case <-timer.C:
+			}
+			delay = handshakeTimeoutBase
+			continue
 		}
 		wait := delay + time.Duration(mrand.Int64N(int64(delay/4)+1))
 		timer := time.NewTimer(wait)

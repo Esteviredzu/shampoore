@@ -197,3 +197,38 @@ func TestTemplatesHideInternalFields(t *testing.T) {
 		t.Fatal("livekit_datachannel room must not be a basic field")
 	}
 }
+
+func TestTemplateCatalogExposesEngine(t *testing.T) {
+	catalog := LoadTemplateCatalog()
+	byKind := make(map[string]Template, len(catalog.Templates))
+	for _, tpl := range catalog.Templates {
+		byKind[tpl.Kind] = tpl
+	}
+
+	want := map[string]string{
+		"raw_ws":                  "sws",
+		"jellyfin":                "shttps",
+		"silo":                    "sobj",
+		"livekit_datachannel":     "rtc",
+		"yandex":                  "board",
+		"yandex_telemost_raw":     "meet",
+		"yandex_telemost_squares": "meet",
+	}
+	for kind, engine := range want {
+		tpl, ok := byKind[kind]
+		if !ok {
+			t.Fatalf("template %q is missing", kind)
+		}
+		if tpl.Engine != engine {
+			t.Errorf("%s engine = %q, want %q", kind, tpl.Engine, engine)
+		}
+		if tpl.EngineDisplay == "" {
+			t.Errorf("%s has no engine_display_name", kind)
+		}
+	}
+	if multi, ok := byKind[catalog.MultiKind]; ok {
+		if multi.Engine != "" {
+			t.Errorf("aggregator %s must not declare an engine, got %q", multi.Kind, multi.Engine)
+		}
+	}
+}

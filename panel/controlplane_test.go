@@ -459,7 +459,7 @@ func TestControlPlaneMultiRouteAPI(t *testing.T) {
 		if view.ID != multi.ID {
 			continue
 		}
-		if !strings.Contains(view.Topology, "Raw WebSocket") || !strings.Contains(view.Topology, "Silo") ||
+		if !strings.Contains(view.Topology, "Secure WebSocket") || !strings.Contains(view.Topology, "Silo") ||
 			!strings.Contains(view.Topology, exit.Name) {
 			t.Fatalf("multi topology = %q, want both child transports and %q", view.Topology, exit.Name)
 		}
@@ -483,5 +483,51 @@ func TestControlPlaneMultiRouteAPI(t *testing.T) {
 	rec = perform(h, http.MethodDelete, "/api/routes/"+itoa(singles[0].ID), "", authRequest())
 	if rec.Code != http.StatusOK {
 		t.Fatalf("delete child route after multi removal = %d: %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestRouteViewExposesEngine(t *testing.T) {
+	api, store, _, _ := newControlTestAPI(t)
+	h := api.Handler()
+	ctx := context.Background()
+	relay, err := store.CreateNode(ctx, panelstore.Node{Name: "relay-engine", SSHHost: "203.0.113.61", IsRelay: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	exit, err := store.CreateNode(ctx, panelstore.Node{Name: "exit-engine", SSHHost: "198.51.100.61", IsExit: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawBody := `{"name":"engine-raw","relay_node_id":` + itoa(relay.ID) + `,"exit_node_id":` + itoa(exit.ID) +
+		`,"transport_type":"raw_ws","transport":{"server_url":"wss://engine.example.com"},"enabled":true}`
+	if rec := perform(h, http.MethodPost, "/api/routes", rawBody, authRequest()); rec.Code != http.StatusCreated {
+		t.Fatalf("create route = %d: %s", rec.Code, rec.Body.String())
+	}
+
+	rec := perform(h, http.MethodGet, "/api/routes", "", authRequest())
+	if rec.Code != http.StatusOK {
+		t.Fatalf("list routes = %d: %s", rec.Code, rec.Body.String())
+	}
+	for _, key := range []string{`"engine"`, `"transport_label"`, `"engine_label"`} {
+		if !strings.Contains(rec.Body.String(), key) {
+			t.Fatalf("route view is missing %s: %s", key, rec.Body.String())
+		}
+	}
+	var views []panelstore.Route
+	if err := json.Unmarshal(rec.Body.Bytes(), &views); err != nil {
+		t.Fatal(err)
+	}
+	if len(views) != 1 {
+		t.Fatalf("routes = %d, want 1", len(views))
+	}
+	view := views[0]
+	if view.TransportType != "raw_ws" {
+		t.Fatalf("transport_type = %q, want raw_ws (the stable identifier)", view.TransportType)
+	}
+	if view.Engine != "sws" {
+		t.Fatalf("engine = %q, want sws", view.Engine)
+	}
+	if view.TransportLabel != "Secure WebSocket" || view.EngineLabel != "Secure WebSocket" {
+		t.Fatalf("labels = %q/%q", view.TransportLabel, view.EngineLabel)
 	}
 }

@@ -1,4 +1,4 @@
-package jellyfin
+package mimic
 
 import (
 	"context"
@@ -15,8 +15,6 @@ import (
 	"github.com/Esteviredzu/shampoore/internal/transport/httpstream"
 )
 
-const defaultBrokerListen = ":8097"
-
 type BrokerConfig struct {
 	Secret      string
 	UpstreamURL string
@@ -26,6 +24,7 @@ type BrokerConfig struct {
 }
 
 type Broker struct {
+	spec   Spec
 	cfg    BrokerConfig
 	logger logging.ContextLogger
 	engine *httpstream.PairBroker
@@ -39,38 +38,38 @@ type Broker struct {
 	wg       sync.WaitGroup
 }
 
-func NewBroker(cfg BrokerConfig) (*Broker, error) {
+func NewBroker(spec Spec, profile httpstream.MimicProfile, cfg BrokerConfig) (*Broker, error) {
 	cfg.Secret = strings.TrimSpace(cfg.Secret)
 	cfg.UpstreamURL = strings.TrimSpace(cfg.UpstreamURL)
 	cfg.Listen = strings.TrimSpace(cfg.Listen)
 	cfg.UTLSProfile = strings.TrimSpace(cfg.UTLSProfile)
 	if cfg.Secret == "" {
-		return nil, errors.New("jellyfin: broker secret is required")
+		return nil, fmt.Errorf("%s: broker secret is required", spec.Kind)
 	}
 	if cfg.UpstreamURL == "" {
-		cfg.UpstreamURL = defaultUpstreamURL
+		cfg.UpstreamURL = spec.DefaultUpstreamURL
 	}
 	if cfg.Listen == "" {
-		cfg.Listen = defaultBrokerListen
+		cfg.Listen = spec.DefaultBrokerListen
 	}
 	if cfg.Logger == nil {
-		cfg.Logger = logging.New("jellyfin-broker", false)
+		cfg.Logger = logging.New(spec.Kind+"-broker", false)
 	}
-	engine, err := httpstream.NewPairBroker(profileFor(cfg.UTLSProfile), httpstream.ServerConfig{
+	engine, err := httpstream.NewPairBroker(profile, httpstream.ServerConfig{
 		Secret:          cfg.Secret,
-		FallbackHandler: newFallbackHandler(cfg.UpstreamURL, cfg.Logger),
+		FallbackHandler: spec.Fallback(cfg.UpstreamURL, cfg.Logger),
 		Logger:          cfg.Logger,
 	})
 	if err != nil {
-		return nil, fmt.Errorf("jellyfin: broker: %w", err)
+		return nil, fmt.Errorf("%s: broker: %w", spec.Kind, err)
 	}
-	return &Broker{cfg: cfg, logger: cfg.Logger, engine: engine}, nil
+	return &Broker{spec: spec, cfg: cfg, logger: cfg.Logger, engine: engine}, nil
 }
 
 func (b *Broker) Handler() http.Handler {
 	if b == nil || b.engine == nil {
 		return http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-			http.Error(w, "jellyfin: broker is not configured", http.StatusInternalServerError)
+			http.Error(w, "broker is not configured", http.StatusInternalServerError)
 		})
 	}
 	return b.engine
@@ -90,7 +89,7 @@ func (b *Broker) Addr() string {
 
 func (b *Broker) Start(ctx context.Context, listen string) error {
 	if b == nil || b.engine == nil {
-		return errors.New("jellyfin: broker is not configured")
+		return errors.New("broker is not configured")
 	}
 	if ctx == nil {
 		ctx = context.Background()
@@ -118,7 +117,7 @@ func (b *Broker) Start(ctx context.Context, listen string) error {
 			b.cancel = nil
 		}
 		b.mu.Unlock()
-		return fmt.Errorf("jellyfin: broker listen %s: %w", listen, err)
+		return fmt.Errorf("%s: broker listen %s: %w", b.spec.Kind, listen, err)
 	}
 	httpSrv := &http.Server{
 		Handler:           b.engine,
@@ -138,10 +137,10 @@ func (b *Broker) Start(ctx context.Context, listen string) error {
 	go func() {
 		defer b.wg.Done()
 		if serveErr := httpSrv.Serve(listener); serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
-			b.logger.Warn("jellyfin: broker http server stopped: ", serveErr)
+			b.logger.Warn(b.spec.Kind+": broker http server stopped: ", serveErr)
 		}
 	}()
-	b.logger.Info("jellyfin: rendezvous broker on ", listener.Addr().String(),
+	b.logger.Info(b.spec.Kind+": rendezvous broker on ", listener.Addr().String(),
 		" (upstream=", b.cfg.UpstreamURL, ")")
 	return nil
 }
@@ -166,7 +165,7 @@ func (b *Broker) Stop(ctx context.Context) error {
 			defer stopCancel()
 		}
 		if err := httpSrv.Shutdown(ctx); err != nil {
-			b.logger.Debug("jellyfin: broker http shutdown: ", err)
+			b.logger.Debug(b.spec.Kind+": broker http shutdown: ", err)
 		}
 	}
 	if cancel != nil {
@@ -174,7 +173,7 @@ func (b *Broker) Stop(ctx context.Context) error {
 	}
 	if b.engine != nil {
 		if err := b.engine.Close(); err != nil {
-			b.logger.Debug("jellyfin: broker engine close: ", err)
+			b.logger.Debug(b.spec.Kind+": broker engine close: ", err)
 		}
 	}
 	b.wg.Wait()
@@ -199,7 +198,7 @@ func (b *Broker) WalkLayers() []transport.Layer {
 	if b == nil || b.engine == nil {
 		return nil
 	}
-	return renameLayers(b.engine.WalkLayers())
+	return RenameLayers(b.engine.WalkLayers(), b.spec.Kind, b.spec.Engine)
 }
 
 var _ transport.Telemetry = (*Broker)(nil)

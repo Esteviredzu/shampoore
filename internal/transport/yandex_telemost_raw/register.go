@@ -3,20 +3,18 @@ package yandex_telemost_raw
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"strings"
-	"time"
 
 	"github.com/Esteviredzu/shampoore/internal/app"
 	"github.com/Esteviredzu/shampoore/internal/auth"
 	"github.com/Esteviredzu/shampoore/internal/core/channel"
-	"github.com/Esteviredzu/shampoore/internal/core/reliability/kcp"
 	"github.com/Esteviredzu/shampoore/internal/logging"
 	"github.com/Esteviredzu/shampoore/internal/mode/raw"
-	tunnelpkg "github.com/Esteviredzu/shampoore/internal/multiplexing/tunnel"
 	"github.com/Esteviredzu/shampoore/internal/net/utlsdial"
 	"github.com/Esteviredzu/shampoore/internal/provider/telemost"
+	"github.com/Esteviredzu/shampoore/internal/transport"
+	"github.com/Esteviredzu/shampoore/internal/transport/engine/meet"
 )
 
 var defaults = app.Values{
@@ -41,10 +39,20 @@ var defaults = app.Values{
 	"raw_gop":        30,
 }
 
+const kind = "yandex_telemost_raw"
+
 func init() {
+	if err := app.RegisterEngine(app.EngineDescriptor{
+		Kind:        "meet",
+		DisplayName: "Conference media",
+		Description: "Video-conference participant carrying a data payload inside media frames",
+	}); err != nil {
+		panic(err)
+	}
 	err := app.RegisterDescriptor(app.Descriptor{
-		Kind:        "yandex_telemost_raw",
+		Kind:        kind,
 		DisplayName: "Telemost Raw",
+		Engine:      "meet",
 		Description: "Yandex Telemost with raw VP8 tunnel",
 		Fields: []app.Field{
 			{
@@ -104,39 +112,9 @@ func init() {
 	}
 }
 
-type MediaRuntime struct {
-	Media             channel.MediaChannel
-	Provider          app.Provider
-	BypassHosts       []string
-	ConnectedIPs      func() []string
-	SetTransportReset func(func())
-	Stop              func(context.Context) error
-}
+type MediaRuntime = meet.Runtime
 
-var newMediaRuntime = func(ctx context.Context, cfg telemost.Config, logger logging.ContextLogger) (*MediaRuntime, error) {
-	boot, err := telemost.Bootstrap(ctx, &cfg)
-	if err != nil {
-		return nil, err
-	}
-	providerPipe := telemost.NewPipe(&cfg, boot, logger)
-	if err := providerPipe.Start(ctx); err != nil {
-		_ = providerPipe.Stop(ctx)
-		return nil, fmt.Errorf("yandex_telemost_raw: signaling start: %w", err)
-	}
-	tunnel := providerPipe.Tunnel()
-	if tunnel == nil {
-		_ = providerPipe.Stop(ctx)
-		return nil, errors.New("yandex_telemost_raw: tunnel not created")
-	}
-	return &MediaRuntime{
-		Media:             tunnel,
-		Provider:          providerPipe,
-		BypassHosts:       providerPipe.BypassHosts(),
-		ConnectedIPs:      providerPipe.ConnectedIPs,
-		SetTransportReset: providerPipe.SetTransportResetFunc,
-		Stop:              func(ctx context.Context) error { return providerPipe.Stop(ctx) },
-	}, nil
-}
+var newMediaRuntime = meet.DefaultRuntime
 
 func build(
 	ctx context.Context,
@@ -145,129 +123,46 @@ func build(
 	logger logging.ContextLogger,
 	eff app.Values,
 ) (*app.BuildResult, error) {
-	cfg := telemost.DefaultConfig()
-	if data := s.TransportData(); len(data) > 0 {
-		if err := json.Unmarshal(data, &cfg); err != nil {
-			return nil, err
-		}
-	}
-	if err := cfg.Validate(); err != nil {
-		return nil, err
-	}
+	return meet.Build(ctx, meet.BuildOptions{
+		Kind:     kind,
+		Settings: s,
+		Role:     role,
+		Logger:   logger,
+		Eff:      eff,
+		Runtime:  newMediaRuntime,
+		Carrier: func(media channel.MediaChannel, logger logging.ContextLogger) (transport.Pipe, error) {
+			return raw.New(media, raw.Config{
+				FrameSize: eff.Int("raw_frame_size", 9000),
+				FPS:       eff.Int("raw_fps", 60),
+				Copies:    eff.Int("raw_copies", 2),
+				GOP:       eff.Int("raw_gop", 30),
+			}, logger), nil
+		},
+		Mux: meet.DefaultMux(eff, 12000),
+		KCP: meet.KCPDefaults{
+			MTU:      1200,
+			Window:   128,
+			NoDelay:  1,
+			Interval: 5,
+			Resend:   2,
+			NC:       true,
 
-	runtime, err := newMediaRuntime(ctx, cfg, logger)
-	if err != nil {
-		return nil, err
-	}
-	stopMedia := func() { _ = runtime.Stop(context.Background()) }
-
-	rawCfg := raw.Config{
-		FrameSize: eff.Int("raw_frame_size", 9000),
-		FPS:       eff.Int("raw_fps", 60),
-		Copies:    eff.Int("raw_copies", 2),
-		GOP:       eff.Int("raw_gop", 30),
-	}
-	rawPipe := raw.New(runtime.Media, rawCfg, logger)
-	if err := rawPipe.Start(ctx); err != nil {
-		stopMedia()
-		return nil, err
-	}
-
-	conv := uint32(eff.Int("kcp_conv", 0))
-	if conv == 0 {
-		conv = telemost.KCPConv(cfg.EffectiveConferenceLink(), cfg.Namespace)
-	}
-
-	var registry *auth.UserRegistry
-	if role == "server" {
-		registry, err = buildUserRegistry(cfg.Users)
-		if err != nil {
-			_ = rawPipe.Stop(ctx)
-			stopMedia()
-			return nil, err
-		}
-	}
-
-	kcpCfg := kcp.Config{
-		Conv:     conv,
-		MTU:      eff.Int("kcp_mtu", 1200),
-		Window:   eff.Int("kcp_window", 128),
-		NoDelay:  eff.Int("kcp_nodelay", 1),
-		Interval: eff.Int("kcp_interval", 5),
-		Resend:   eff.Int("kcp_resend", 2),
-		NC:       eff.Bool("kcp_nc", true),
-
-		FECEnabled:      eff.Bool("fec_enabled", false),
-		FECDataShards:   eff.Int("fec_data_shards", 10),
-		FECParityShards: eff.Int("fec_parity_shards", 3),
-
-		EncryptionPassword: s.EncryptionPassword,
-		Role:               role,
-		UserID:             s.UserID,
-		PasswordResolver:   passwordResolverForRole(role, registry, s.EncryptionPassword),
-	}
-	inner, err := kcp.NewSession(rawPipe, logger, kcpCfg)
-	if err != nil {
-		_ = rawPipe.Stop(ctx)
-		stopMedia()
-		return nil, err
-	}
-
-	runtime.SetTransportReset(func() {
-		logger.Info("yandex_telemost_raw: remote reconnect detected, resetting KCP session")
-		if resetter, ok := interface{}(inner).(interface{ Reset() error }); ok {
-			if err := resetter.Reset(); err != nil {
-				logger.Warn("yandex_telemost_raw: KCP reset failed: ", err)
-			}
-		}
+			FECEnabled:      false,
+			FECDataShards:   10,
+			FECParityShards: 3,
+		},
 	})
-
-	if err := inner.Start(ctx); err != nil {
-		_ = rawPipe.Stop(ctx)
-		stopMedia()
-		return nil, err
-	}
-
-	logger.Info("yandex_telemost_raw: ready (mtu=", kcpCfg.MTU, " conv=", conv,
-		" window=", kcpCfg.Window, " copies=", rawCfg.Copies,
-		" frame_size=", rawCfg.FrameSize, ")")
-
-	if role == "server" {
-		srv := app.NewSingleSessionServer(inner, logger, tunnelpkg.Config{
-			FlushThreshold: eff.Int("mux_flush_threshold", 12000),
-			FlushInterval:  time.Duration(eff.Int("mux_flush_ms", 20)) * time.Millisecond,
-			FlushJitter:    time.Duration(eff.Int("mux_flush_jitter_ms", 10)) * time.Millisecond,
-			Registry:       registry,
-			ExitNodeID:     s.ExitNodeID,
-		}, registry, userIDs(cfg.Users))
-		return &app.BuildResult{
-			SessionServer: srv,
-			UserRegistry:  registry,
-			Provider:      runtime.Provider,
-			BypassHosts:   runtime.BypassHosts,
-			ConnectedIPs:  runtime.ConnectedIPs,
-		}, nil
-	}
-
-	return &app.BuildResult{
-		Transport:    inner,
-		Provider:     runtime.Provider,
-		BypassHosts:  runtime.BypassHosts,
-		ConnectedIPs: runtime.ConnectedIPs,
-	}, nil
 }
 
 func normalizeRouteTransport(raw json.RawMessage) (json.RawMessage, error) {
 	var obj map[string]any
 	if err := json.Unmarshal(raw, &obj); err != nil {
-		return nil, fmt.Errorf("yandex_telemost_raw: normalize route transport: %w", err)
+		return nil, fmt.Errorf("%s: normalize route transport: %w", kind, err)
 	}
-	if link, ok := obj["conference_link"].(string); ok && strings.TrimSpace(link) != "" {
-		obj["conference_link"] = telemost.NormalizeConferenceLink(link)
-	}
+	meet.NormalizeConferenceLink(obj)
 	out, err := json.Marshal(obj)
 	if err != nil {
-		return nil, fmt.Errorf("yandex_telemost_raw: encode route transport: %w", err)
+		return nil, fmt.Errorf("%s: encode route transport: %w", kind, err)
 	}
 	return out, nil
 }
@@ -276,7 +171,7 @@ func clientTransport(raw json.RawMessage) (json.RawMessage, error) {
 	cfg := telemost.DefaultConfig()
 	if len(raw) > 0 {
 		if err := json.Unmarshal(raw, &cfg); err != nil {
-			return nil, fmt.Errorf("yandex_telemost_raw: client transport: %w", err)
+			return nil, fmt.Errorf("%s: client transport: %w", kind, err)
 		}
 	}
 	out := map[string]any{}
@@ -302,34 +197,11 @@ func validate(raw json.RawMessage) error {
 	return cfg.Validate()
 }
 
-func buildUserRegistry(specs []auth.UserSpec) (*auth.UserRegistry, error) {
-	registry := auth.NewRegistry()
-	if err := registry.Replace(specs); err != nil {
-		return nil, fmt.Errorf("yandex_telemost_raw: users: %w", err)
-	}
-	return registry, nil
-}
-
-func userIDs(specs []auth.UserSpec) []string {
-	out := make([]string, 0, len(specs))
-	for _, spec := range specs {
-		out = append(out, spec.UserID)
-	}
-	return out
-}
-
-func passwordResolverForRole(role string, registry *auth.UserRegistry, fallback string) func(string) (string, error) {
-	if role != "server" {
-		return nil
-	}
-	return auth.NewRegistryPasswordResolver(registry, fallback)
-}
-
 func routeConfig(p app.RouteParams, server bool) (app.Settings, error) {
 	cfg := telemost.DefaultConfig()
 	if len(p.Transport) > 0 {
 		if err := json.Unmarshal(p.Transport, &cfg); err != nil {
-			return app.Settings{}, fmt.Errorf("yandex_telemost_raw: decode route transport: %w", err)
+			return app.Settings{}, fmt.Errorf("%s: decode route transport: %w", kind, err)
 		}
 	}
 
@@ -347,7 +219,7 @@ func routeConfig(p app.RouteParams, server bool) (app.Settings, error) {
 	}
 	out := app.Settings{
 		Name:               p.RouteName,
-		Type:               "yandex_telemost_raw",
+		Type:               kind,
 		Transport:          raw,
 		ExitNodeID:         p.ExitNodeID,
 		EncryptionPassword: p.EncryptionPassword,

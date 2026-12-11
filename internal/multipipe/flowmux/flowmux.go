@@ -13,6 +13,8 @@ import (
 
 	"github.com/Esteviredzu/shampoore/internal/idle"
 	"github.com/Esteviredzu/shampoore/internal/logging"
+	"github.com/Esteviredzu/shampoore/internal/multipipe/stagger"
+	"github.com/Esteviredzu/shampoore/internal/multipipe/status"
 	"github.com/Esteviredzu/shampoore/internal/multiplexing"
 	"github.com/Esteviredzu/shampoore/internal/multiplexing/tunnel"
 	"github.com/Esteviredzu/shampoore/internal/transport"
@@ -32,6 +34,9 @@ const (
 
 	subflowFailCooldown = 5 * time.Second
 	subflowSoftCooldown = time.Second
+
+	recoverBaseBackoff = 2 * time.Second
+	recoverMaxBackoff  = 30 * time.Second
 
 	rttMedianWindow   = 5
 	bwPeakTicks       = 3
@@ -57,11 +62,28 @@ const (
 	stragglerRTTFloor = 40 * time.Millisecond
 
 	lossyErrorRate = 1.0
+
+	degradedOpenFailures = 2
 )
 
 const defaultSubflowOpenTimeout = 5 * time.Second
 
 var subflowOpenTimeout = defaultSubflowOpenTimeout
+
+type startedTube struct {
+	slot int
+	sf   *subflow
+	err  error
+}
+
+var recoverInterval = time.Second
+
+func recoverIntervalForTest() time.Duration {
+	if recoverInterval <= 0 {
+		return time.Second
+	}
+	return recoverInterval
+}
 
 type Config struct {
 	FlushThreshold int
@@ -98,6 +120,21 @@ type subflow struct {
 	inflight    atomic.Int64
 	totalOpened atomic.Uint64
 	failUntil   atomic.Int64
+
+	state      atomic.Int32
+	txBps      atomic.Int64
+	rxBps      atomic.Int64
+	txBytes    atomic.Int64
+	rxBytes    atomic.Int64
+	retryAt    atomic.Int64
+	backoff    atomic.Int64
+	recovering atomic.Bool
+	openFails  atomic.Int64
+
+	watchGen atomic.Uint64
+
+	errMu   sync.Mutex
+	lastErr string
 
 	healthMu     sync.Mutex
 	rttHist      [rttMedianWindow]time.Duration
@@ -207,12 +244,13 @@ func New(
 			ExitNodeID:     cfg.ExitNodeID,
 			Idle:           cfg.Idle,
 		})
-		m.subflows = append(m.subflows, &subflow{
+		sf := &subflow{
 			name:         names[i],
 			transport:    transports[i],
 			mux:          tm,
 			lastSampleAt: time.Now(),
-		})
+		}
+		m.subflows = append(m.subflows, sf)
 	}
 	return m, nil
 }
@@ -249,49 +287,79 @@ func (m *FlowMux) Start(ctx context.Context) error {
 	m.doneMu.Unlock()
 
 	subs := m.subflowList()
-	type startResult struct {
-		idx int
-		sf  *subflow
-		err error
-	}
-	results := make(chan startResult, len(subs))
-	var starters sync.WaitGroup
-	for i, sf := range subs {
-		i, sf := i, sf
-		starters.Add(1)
+
+	order, delays := stagger.Schedule(len(subs))
+	results := make(chan startedTube, len(subs))
+	for slot, idx := range order {
+		idx, slot := idx, slot
+		sf := subs[idx]
+		sf.setState(status.StatePending)
 		go func() {
-			defer starters.Done()
-			results <- startResult{idx: i, sf: sf, err: sf.mux.Start(startCtx)}
+			if delay := delays[slot]; delay > 0 {
+				select {
+				case <-startCtx.Done():
+					results <- startedTube{slot: slot, sf: sf, err: startCtx.Err()}
+					return
+				case <-time.After(delay):
+				}
+			}
+			sf.setState(status.StateConnecting)
+			err := sf.mux.Start(startCtx)
+			if err == nil {
+				sf.setReady()
+				sf.clearLastError()
+			} else {
+				sf.setLastError(err)
+				sf.setState(status.StateDead)
+
+				sf.backoff.Store(int64(recoverBaseBackoff))
+				sf.retryAt.Store(time.Now().Add(recoverBaseBackoff).UnixNano())
+			}
+			results <- startedTube{slot: slot, sf: sf, err: err}
 		}()
 	}
-	starters.Wait()
-	close(results)
 
-	startErrs := make([]error, len(subs))
+	errs := make([]error, len(subs))
 	var firstErr error
-	for res := range results {
+	var firstTube *subflow
+	failed := 0
+	record := func(res startedTube) {
 		if res.err != nil {
-			startErrs[res.idx] = res.err
-			if m.logger != nil {
-				m.logger.Warn("flowmux: subflow ", res.sf.name, " failed to start, dropping it: ", res.err)
-			}
+			errs[res.slot] = res.err
 			if firstErr == nil {
 				firstErr = fmt.Errorf("flowmux: start %s: %w", res.sf.name, res.err)
 			}
-			stopCtx, cancelStop := context.WithTimeout(context.Background(), subflowOpenTimeout)
-			_ = res.sf.mux.Stop(stopCtx)
-			cancelStop()
-			continue
+			if m.logger != nil {
+				m.logger.Warn("flowmux: subflow ", res.sf.name, " failed to start, keeping it for a retry: ", res.err)
+			}
+			return
 		}
 		if m.logger != nil {
 			m.logger.Info("flowmux: subflow ", res.sf.name, " started")
 		}
 	}
-	live := make([]*subflow, 0, len(subs))
-	for i, sf := range subs {
-		if startErrs[i] == nil {
-			live = append(live, sf)
+	for {
+		res := <-results
+		if res.err != nil {
+			record(res)
+			failed++
+			if failed == len(subs) {
+				m.stateMu.Lock()
+				m.starting = false
+				m.cancel()
+				m.ctx = nil
+				m.cancel = nil
+				m.stateMu.Unlock()
+				if firstErr == nil {
+					firstErr = fmt.Errorf("flowmux: no subflow could be started")
+				}
+				return firstErr
+			}
+			continue
 		}
+		record(res)
+		firstTube = res.sf
+		break
 	}
 	if startCtx.Err() != nil {
 		m.stateMu.Lock()
@@ -302,41 +370,48 @@ func (m *FlowMux) Start(ctx context.Context) error {
 		if cancel != nil {
 			cancel()
 		}
-		for _, started := range live {
-			stopCtx, stopCancel := context.WithTimeout(context.Background(), subflowOpenTimeout)
-			_ = started.mux.Stop(stopCtx)
-			stopCancel()
-		}
+		stopCtx, stopCancel := context.WithTimeout(context.Background(), subflowOpenTimeout)
+		_ = firstTube.mux.Stop(stopCtx)
+		stopCancel()
 		return startCtx.Err()
 	}
-	if len(live) == 0 {
-		m.stateMu.Lock()
-		m.starting = false
-		m.cancel()
-		m.ctx = nil
-		m.cancel = nil
-		m.stateMu.Unlock()
-		if firstErr == nil {
-			firstErr = fmt.Errorf("flowmux: no subflow could be started")
-		}
-		return firstErr
-	}
-	m.subMu.Lock()
-	m.subflows = live
-	m.subMu.Unlock()
+
+	remaining := len(subs) - failed - 1
 	m.stateMu.Lock()
-	defer m.stateMu.Unlock()
 	m.starting = false
-	for _, sf := range live {
+	m.wg.Add(1)
+	go m.acceptLoop(firstTube)
+	if remaining > 0 {
 		m.wg.Add(1)
-		go m.acceptLoop(sf)
+		go m.adoptLateStarts(startCtx, results, remaining, record)
 	}
 	m.wg.Add(1)
 	go m.sampleLoop()
 	m.wg.Add(1)
 	go m.watchSubflows()
+	m.wg.Add(1)
+	go m.recoverLoop()
 	m.started = true
+	m.stateMu.Unlock()
 	return nil
+}
+
+func (m *FlowMux) adoptLateStarts(ctx context.Context, results <-chan startedTube, remaining int, record func(startedTube)) {
+	defer m.wg.Done()
+	for i := 0; i < remaining; i++ {
+		var res startedTube
+		select {
+		case res = <-results:
+		case <-ctx.Done():
+			return
+		}
+		record(res)
+		if res.err != nil || res.sf == nil {
+			continue
+		}
+		m.wg.Add(1)
+		go m.acceptLoop(res.sf)
+	}
 }
 
 func (m *FlowMux) Stop(ctx context.Context) error {
@@ -386,63 +461,150 @@ func (m *FlowMux) watchSubflows() {
 
 	ctx := m.ctx
 
-	type deadEvent struct {
-		sf *subflow
-	}
 	subs := m.subflowList()
-	deadCh := make(chan deadEvent, len(subs))
 	var watchers sync.WaitGroup
 	defer watchers.Wait()
-	monitored := 0
 	for _, sf := range subs {
 		if sf == nil || sf.mux == nil {
 			continue
 		}
-		done := sf.mux.Done()
-		if done == nil {
+		if sf.mux.Done() == nil {
 			continue
 		}
-		monitored++
 		sf := sf
 		watchers.Add(1)
 		go func() {
 			defer watchers.Done()
-			select {
-			case <-done:
-				select {
-				case deadCh <- deadEvent{sf: sf}:
-				default:
+			for {
+				if ctx.Err() != nil {
+					return
 				}
-			case <-ctx.Done():
+				gen := sf.watchGen.Load()
+				done := sf.mux.Done()
+				if done == nil {
+					return
+				}
+				select {
+				case <-ctx.Done():
+					return
+				case <-done:
+				}
+				if sf.watchGen.Load() != gen {
+
+					continue
+				}
+				m.markSubflowDead(sf, errors.New("flowmux: subflow tunnel ended"))
+
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(recoverIntervalForTest()):
+				}
 			}
 		}()
 	}
-	if monitored == 0 {
+	watchers.Wait()
+}
+
+func (m *FlowMux) markSubflowDead(sf *subflow, err error) {
+	if sf == nil {
 		return
 	}
 
-	remaining := monitored
+	if sf.stateName() == status.StateConnecting || sf.recovering.Load() {
+		return
+	}
+	sf.setLastError(err)
+	sf.setState(status.StateDead)
+	sf.failUntil.Store(time.Now().Add(subflowFailCooldown).UnixNano())
+	if m.logger != nil {
+		m.logger.Warn("flowmux: subflow ", sf.name,
+			" is dead; keeping it in the pool for a retry: ", err)
+	}
+}
+
+func (m *FlowMux) recoverLoop() {
+	defer m.wg.Done()
+
+	ticker := time.NewTicker(recoverIntervalForTest())
+	defer ticker.Stop()
+
 	for {
 		select {
-		case <-ctx.Done():
+		case <-m.ctx.Done():
 			return
-		case ev := <-deadCh:
-			remaining--
-
-			if m.removeSubflow(ev.sf) && m.logger != nil {
-				m.logger.Warn("flowmux: subflow ", ev.sf.name,
-					" terminated; removed from rotation (", remaining+1, " left)")
-			}
-			if remaining > 0 {
+		case <-ticker.C:
+		}
+		now := time.Now().UnixNano()
+		for _, sf := range m.subflowList() {
+			if sf == nil || sf.mux == nil {
 				continue
 			}
-			if m.logger != nil {
-				m.logger.Warn("flowmux: every subflow terminated; failing the multiplexer")
+			if sf.stateName() != status.StateDead {
+				continue
 			}
-			m.closeDone()
-			m.cancel()
-			return
+			if sf.retryAt.Load() > now {
+				continue
+			}
+			if !sf.recovering.CompareAndSwap(false, true) {
+				continue
+			}
+			sf := sf
+
+			m.wg.Add(1)
+			go func() {
+				defer m.wg.Done()
+				defer sf.recovering.Store(false)
+				m.recoverSubflow(sf)
+			}()
 		}
+	}
+}
+
+func (m *FlowMux) recoverSubflow(sf *subflow) {
+	ctx := m.ctx
+	if ctx == nil || ctx.Err() != nil {
+		return
+	}
+	sf.watchGen.Add(1)
+	sf.setState(status.StateConnecting)
+	if m.logger != nil {
+		m.logger.Info("flowmux: retrying subflow ", sf.name)
+	}
+
+	stopCtx, cancelStop := context.WithTimeout(context.Background(), subflowOpenTimeout)
+	_ = sf.mux.Stop(stopCtx)
+	cancelStop()
+
+	if ctx.Err() != nil {
+		return
+	}
+	if err := sf.mux.Start(ctx); err != nil {
+		sf.setLastError(err)
+		sf.setState(status.StateDead)
+		backoff := sf.backoff.Load()
+		if backoff <= 0 {
+			backoff = int64(recoverBaseBackoff)
+		} else {
+			backoff *= 2
+			if backoff > int64(recoverMaxBackoff) {
+				backoff = int64(recoverMaxBackoff)
+			}
+		}
+		sf.backoff.Store(backoff)
+		sf.retryAt.Store(time.Now().Add(time.Duration(backoff)).UnixNano())
+		if m.logger != nil {
+			m.logger.Debug("flowmux: subflow ", sf.name, " retry failed: ", err)
+		}
+		return
+	}
+	sf.setReady()
+	sf.clearLastError()
+	sf.failUntil.Store(0)
+	sf.backoff.Store(0)
+	sf.retryAt.Store(0)
+	if m.logger != nil {
+		m.logger.Info("flowmux: subflow ", sf.name, " is back in rotation")
 	}
 }
 
@@ -451,6 +613,52 @@ type IdleStats struct {
 	IdleFor   string `json:"idle_for"`
 	IdleForMs int64  `json:"idle_for_ms"`
 	ScreenOff bool   `json:"screen_off"`
+}
+
+func (m *FlowMux) MultipipeStatus() status.Snapshot {
+	m.stateMu.Lock()
+	started := m.started
+	starting := m.starting
+	m.stateMu.Unlock()
+
+	out := status.New(status.ModeFlowMux)
+	if !started && !starting {
+		return out
+	}
+	subs := m.subflowList()
+	labels := make([]string, len(subs))
+	for i, sf := range subs {
+		labels[i] = sf.name
+	}
+	display := status.DisplayNames(labels)
+	for i, sf := range subs {
+		entry := status.Subflow{Name: display[i]}
+
+		switch sf.stateName() {
+		case status.StatePending:
+			entry.State = status.StatePending
+		case status.StateConnecting:
+			entry.State = status.StateConnecting
+		case status.StateDead:
+			entry.State = status.StateDead
+		default:
+
+			entry.State = status.StateReady
+		}
+		sf.healthMu.Lock()
+		entry.RTTMs = sf.medianRTT.Milliseconds()
+		sf.healthMu.Unlock()
+		if entry.RTTMs <= 0 {
+			entry.RTTMs = sf.mux.Health().SRTT.Milliseconds()
+		}
+		entry.TxBps = sf.txBps.Load()
+		entry.RxBps = sf.rxBps.Load()
+		entry.TxBytes = sf.txBytes.Load()
+		entry.RxBytes = sf.rxBytes.Load()
+		entry.LastError = sf.lastError()
+		out.Subflows = append(out.Subflows, entry)
+	}
+	return out
 }
 
 func (m *FlowMux) IdleStats() IdleStats {
@@ -500,15 +708,24 @@ func (m *FlowMux) WalkLayers() []transport.Layer {
 func (m *FlowMux) walkLayers() []transport.Layer {
 	var appSent, appRecv int64
 	var wires []transport.Layer
-	for _, sf := range m.subflowList() {
+	subs := m.subflowList()
+	labels := make([]string, len(subs))
+	for i, sf := range subs {
+		labels[i] = sf.name
+	}
+	display := status.DisplayNames(labels)
+	for i, sf := range subs {
+		kind := display[i]
 		for _, l := range sf.mux.WalkLayers() {
 			switch l.Kind {
 			case "mux":
 				appSent += l.Snapshot.UsefulSent
 				appRecv += l.Snapshot.UsefulRecv
 			case "pipe":
-				if l.Name == "" {
-					l.Name = sf.name
+
+				l.Name = kind
+				if l.Type == "" {
+					l.Type = status.Canonical(sf.name)
 				}
 				wires = append(wires, l)
 			}
@@ -552,6 +769,7 @@ retry:
 		if err == nil {
 			sf.inflight.Add(-1)
 			sf.failUntil.Store(0)
+			sf.setReady()
 			sf.active.Add(1)
 			if m.logger != nil {
 				m.logger.Info("flowmux: new stream on ", sf.name,
@@ -563,6 +781,8 @@ retry:
 		lastErr = err
 		sf.inflight.Add(-1)
 		sf.recordError(1.0)
+		sf.noteOpenFailure()
+		sf.setLastError(err)
 
 		cooldown := subflowSoftCooldown
 		if errors.Is(err, transport.ErrTransportReset) {
@@ -651,6 +871,9 @@ func (m *FlowMux) pickSubflowExcluding(tried map[*subflow]struct{}) *subflow {
 		return nil
 	}
 	for _, cand := range m.subflowList() {
+		if !cand.running() {
+			continue
+		}
 		if cand.failUntil.Load() > now {
 			continue
 		}
@@ -899,6 +1122,10 @@ func (m *FlowMux) candidates(now int64) []*subflow {
 	subs := m.subflowList()
 	alive := make([]*subflow, 0, len(subs))
 	for _, sf := range subs {
+
+		if !sf.running() {
+			continue
+		}
 		if sf.failUntil.Load() > now {
 			continue
 		}
@@ -920,15 +1147,94 @@ func (sf *subflow) degraded() bool {
 	return false
 }
 
+func (sf *subflow) stateName() string {
+	if sf == nil {
+		return status.StateDead
+	}
+	return status.StateNames[sf.state.Load()]
+}
+
+func (sf *subflow) setState(state string) {
+	if sf == nil {
+		return
+	}
+	if code, ok := status.StateCodes[state]; ok {
+		sf.state.Store(code)
+	}
+}
+
+func (sf *subflow) setReady() {
+	if sf == nil {
+		return
+	}
+	sf.failUntil.Store(0)
+	sf.openFails.Store(0)
+	sf.setState(status.StateReady)
+}
+
+func (sf *subflow) noteOpenFailure() {
+	if sf == nil {
+		return
+	}
+	n := sf.openFails.Add(1)
+	if n >= degradedOpenFailures {
+		sf.setState(status.StateDegraded)
+	}
+}
+
+func (sf *subflow) running() bool {
+	switch sf.stateName() {
+	case status.StateReady, status.StateDegraded:
+		return true
+	default:
+		return false
+	}
+}
+
+func (sf *subflow) setLastError(err error) {
+	if sf == nil || err == nil {
+		return
+	}
+	sf.errMu.Lock()
+	sf.lastErr = err.Error()
+	sf.errMu.Unlock()
+}
+
+func (sf *subflow) clearLastError() {
+	if sf == nil {
+		return
+	}
+	sf.errMu.Lock()
+	sf.lastErr = ""
+	sf.errMu.Unlock()
+}
+
+func (sf *subflow) lastError() string {
+	if sf == nil {
+		return ""
+	}
+	sf.errMu.Lock()
+	defer sf.errMu.Unlock()
+	return sf.lastErr
+}
+
 func (m *FlowMux) allCoolingDown(now int64) bool {
 	subs := m.subflowList()
 	if len(subs) == 0 {
 		return false
 	}
+	seen := 0
 	for _, sf := range subs {
+		if !sf.running() {
+			continue
+		}
+		seen++
 		if sf.failUntil.Load() <= now {
 			return false
 		}
+	}
+	if seen == 0 {
+		return false
 	}
 	return true
 }
@@ -1030,6 +1336,16 @@ func (m *FlowMux) sampleLoop() {
 			if dt > 0 {
 				dSent := sentBytes - sf.lastSentBytes
 				dRecv := recvBytes - sf.lastRecvBytes
+				sf.txBytes.Store(sentBytes)
+				sf.rxBytes.Store(recvBytes)
+				if dSent < 0 {
+					dSent = 0
+				}
+				if dRecv < 0 {
+					dRecv = 0
+				}
+				sf.txBps.Store(int64(float64(dSent) / dt))
+				sf.rxBps.Store(int64(float64(dRecv) / dt))
 				sample := dSent
 				if dRecv > sample {
 					sample = dRecv

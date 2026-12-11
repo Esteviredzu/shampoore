@@ -19,11 +19,12 @@ import (
 	"github.com/Esteviredzu/shampoore/internal/multipipe/bond"
 	"github.com/Esteviredzu/shampoore/internal/multiplexing/tunnel"
 	"github.com/Esteviredzu/shampoore/internal/transport"
+	"github.com/Esteviredzu/shampoore/internal/transport/mimic"
 )
 
-func newRelayBrokerFront(t *testing.T, upstream string) (*Broker, *httptest.Server, *http.Client) {
+func newRelayBrokerFront(t *testing.T, upstream string) (*mimic.Broker, *httptest.Server, *http.Client) {
 	t.Helper()
-	broker, err := NewBroker(BrokerConfig{
+	broker, err := mimic.NewBroker(spec(), profileFor(""), mimic.BrokerConfig{
 		Secret:      testSecret,
 		UpstreamURL: upstream,
 		Logger:      testLogger{},
@@ -36,7 +37,7 @@ func newRelayBrokerFront(t *testing.T, upstream string) (*Broker, *httptest.Serv
 	return broker, front, httpClient
 }
 
-func newExitServer(t *testing.T, url string, registry *auth.UserRegistry, httpClient *http.Client) *MultiServer {
+func newExitServer(t *testing.T, url string, registry *auth.UserRegistry, httpClient *http.Client) *mimic.MultiServer {
 	t.Helper()
 	cfg := testConfig()
 	cfg.URL = url
@@ -47,13 +48,13 @@ func newExitServer(t *testing.T, url string, registry *auth.UserRegistry, httpCl
 		FlushInterval:  5 * time.Millisecond,
 		Registry:       registry,
 	}
-	srv := newMultiServer(cfg, testLogger{}, registry, testPipeSecret, muxCfg)
+	srv := mimic.NewMultiServer(spec(), profileFor(""), cfg, testLogger{}, registry, testPipeSecret, muxCfg)
 	srv.SetExitNodeID(testExitNodeID)
-	srv.httpClient = httpClient
+	srv.SetHTTPClient(httpClient)
 	return srv
 }
 
-func startExitServer(t *testing.T, ctx context.Context, srv *MultiServer, handler app.SessionHandler) {
+func startExitServer(t *testing.T, ctx context.Context, srv *mimic.MultiServer, handler app.SessionHandler) {
 	t.Helper()
 	srv.SetSessionHandler(handler)
 	if err := srv.Start(ctx); err != nil {
@@ -66,7 +67,7 @@ func startExitServer(t *testing.T, ctx context.Context, srv *MultiServer, handle
 	})
 }
 
-func waitForPair(t *testing.T, broker *Broker, sessions int) {
+func waitForPair(t *testing.T, broker *mimic.Broker, sessions int) {
 	t.Helper()
 	waitUntil(t, 10*time.Second, "pair sessions", func() bool {
 		return broker.SessionCount() >= sessions
@@ -185,7 +186,7 @@ func TestPairE2EBondAggregatesExit(t *testing.T) {
 	clientCfg.URL = front.URL
 	clientCfg.UserID = "alice"
 	clientCfg.Role = "client"
-	raw, err := newClient(clientCfg, testExitNodeID, httpClient, testLogger{})
+	raw, err := mimic.NewClient("jellyfin", "shttps", profileFor(clientCfg.UTLSProfile), clientCfg, testExitNodeID, httpClient, testLogger{})
 	if err != nil {
 		t.Fatalf("new client: %v", err)
 	}
@@ -245,7 +246,7 @@ func TestPairE2EHandshakeOncePerSession(t *testing.T) {
 	cfg.URL = front.URL
 	cfg.UserID = "alice"
 	cfg.Role = "client"
-	raw, err := newClient(cfg, testExitNodeID, httpClient, testLogger{})
+	raw, err := mimic.NewClient("jellyfin", "shttps", profileFor(cfg.UTLSProfile), cfg, testExitNodeID, httpClient, testLogger{})
 	if err != nil {
 		t.Fatalf("new client: %v", err)
 	}
@@ -300,7 +301,7 @@ func TestBrokerListenAndFallback(t *testing.T) {
 	}))
 	defer upstream.Close()
 
-	broker, err := NewBroker(BrokerConfig{
+	broker, err := mimic.NewBroker(spec(), profileFor(""), mimic.BrokerConfig{
 		Secret:      testSecret,
 		UpstreamURL: upstream.URL,
 		Listen:      "127.0.0.1:0",
@@ -334,8 +335,10 @@ func TestPairE2ERepeatedClientReconnects(t *testing.T) {
 	broker, front, httpClient := newRelayBrokerFront(t, "")
 	registry := testRegistry(t, "alice")
 	exitSrv := newExitServer(t, front.URL, registry, httpClient)
-	exitSrv.muxCfg.PingInterval = 25 * time.Millisecond
-	exitSrv.muxCfg.PingTimeout = 300 * time.Millisecond
+	exitSrv.ConfigureMux(func(cfg *tunnel.Config) {
+		cfg.PingInterval = 25 * time.Millisecond
+		cfg.PingTimeout = 300 * time.Millisecond
+	})
 
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
@@ -348,13 +351,10 @@ func TestPairE2ERepeatedClientReconnects(t *testing.T) {
 	base.UserID = "alice"
 
 	for cycle := 0; cycle < 3; cycle++ {
-		exitSrv.mu.Lock()
-		session := exitSrv.sessions["alice"]
-		exitSrv.mu.Unlock()
-		if session == nil {
+		before := exitSrv.SessionMux("alice")
+		if before == nil {
 			t.Fatalf("cycle %d: exit session is missing", cycle)
 		}
-		before := session.currentMux()
 
 		raw, mux := startMux(t, base, testExitNodeID, httpClient, testPipeSecret)
 		waitForPair(t, broker, 2)
@@ -369,7 +369,7 @@ func TestPairE2ERepeatedClientReconnects(t *testing.T) {
 		_ = raw.Stop(context.Background())
 
 		waitUntil(t, 20*time.Second, "exit session rebuilt after the client drop", func() bool {
-			now := session.currentMux()
+			now := exitSrv.SessionMux("alice")
 			return now != nil && now != before
 		})
 	}

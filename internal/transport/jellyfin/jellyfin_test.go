@@ -26,6 +26,7 @@ import (
 	"github.com/Esteviredzu/shampoore/internal/provisioner"
 	"github.com/Esteviredzu/shampoore/internal/transport"
 	"github.com/Esteviredzu/shampoore/internal/transport/httpstream"
+	"github.com/Esteviredzu/shampoore/internal/transport/mimic"
 )
 
 const (
@@ -52,8 +53,8 @@ func (testLogger) ErrorContext(context.Context, ...any) {}
 func (testLogger) FatalContext(context.Context, ...any) {}
 func (testLogger) PanicContext(context.Context, ...any) {}
 
-func testConfig() Config {
-	return Config{
+func testConfig() mimic.Config {
+	return mimic.Config{
 		URL:       "https://media.example.com",
 		Secret:    testSecret,
 		Namespace: testNamespace,
@@ -91,9 +92,9 @@ func newHTTP2Front(t *testing.T, handler http.Handler) (*httptest.Server, *http.
 	return srv, client
 }
 
-func startMux(t *testing.T, cfg Config, exitNodeID string, httpClient *http.Client, password string) (*Client, multiplexing.StreamMultiplexer) {
+func startMux(t *testing.T, cfg mimic.Config, exitNodeID string, httpClient *http.Client, password string) (*mimic.Client, multiplexing.StreamMultiplexer) {
 	t.Helper()
-	raw, err := newClient(cfg, exitNodeID, httpClient, testLogger{})
+	raw, err := mimic.NewClient("jellyfin", "shttps", profileFor(cfg.UTLSProfile), cfg, exitNodeID, httpClient, testLogger{})
 	if err != nil {
 		t.Fatalf("new client: %v", err)
 	}
@@ -332,7 +333,7 @@ func TestFallbackProxiesToJellyfin(t *testing.T) {
 
 	cfg := testConfig()
 	cfg.UpstreamURL = upstream.URL
-	srv, err := newServer(cfg, testLogger{}, nil, "")
+	srv, err := mimic.NewServer(spec(), profileFor(cfg.UTLSProfile), cfg, testLogger{}, nil, "")
 	if err != nil {
 		t.Fatalf("new server: %v", err)
 	}
@@ -377,7 +378,7 @@ func TestFallbackProxiesToJellyfin(t *testing.T) {
 
 func TestStubFallbackWithoutUpstream(t *testing.T) {
 	cfg := testConfig()
-	srv, err := newServer(cfg, testLogger{}, nil, "")
+	srv, err := mimic.NewServer(spec(), profileFor(cfg.UTLSProfile), cfg, testLogger{}, nil, "")
 	if err != nil {
 		t.Fatalf("new server: %v", err)
 	}
@@ -437,7 +438,7 @@ func TestTunnelEndToEnd(t *testing.T) {
 
 	cfg := testConfig()
 	cfg.UpstreamURL = upstream.URL
-	srv, err := newServer(cfg, testLogger{}, nil, testPipeSecret)
+	srv, err := mimic.NewServer(spec(), profileFor(cfg.UTLSProfile), cfg, testLogger{}, nil, testPipeSecret)
 	if err != nil {
 		t.Fatalf("new server: %v", err)
 	}
@@ -529,7 +530,7 @@ func TestMultiuserAuthorizationQuotaAndTelemetry(t *testing.T) {
 	cfg.Multiuser = true
 	cfg.UserID = ""
 
-	srv, err := newServer(cfg, testLogger{}, registry, testPipeSecret)
+	srv, err := mimic.NewServer(spec(), profileFor(cfg.UTLSProfile), cfg, testLogger{}, registry, testPipeSecret)
 	if err != nil {
 		t.Fatalf("new server: %v", err)
 	}
@@ -625,7 +626,7 @@ func TestBondAggregatesJellyfin(t *testing.T) {
 	cfg.Multiuser = true
 	cfg.UserID = ""
 
-	srv, err := newServer(cfg, testLogger{}, registry, testPipeSecret)
+	srv, err := mimic.NewServer(spec(), profileFor(cfg.UTLSProfile), cfg, testLogger{}, registry, testPipeSecret)
 	if err != nil {
 		t.Fatalf("new server: %v", err)
 	}
@@ -658,7 +659,7 @@ func TestBondAggregatesJellyfin(t *testing.T) {
 	clientCfg.URL = front.URL
 	clientCfg.UserID = "alice"
 
-	raw, err := newClient(clientCfg, testExitNodeID, httpClient, testLogger{})
+	raw, err := mimic.NewClient("jellyfin", "shttps", profileFor(clientCfg.UTLSProfile), clientCfg, testExitNodeID, httpClient, testLogger{})
 	if err != nil {
 		t.Fatalf("new client: %v", err)
 	}
@@ -709,7 +710,7 @@ func TestRegisterDescriptorAndLinkCodec(t *testing.T) {
 			"encryption_password": testPipeSecret,
 		},
 	}
-	clientSettings, err := buildSubscriptionConfig(params)
+	clientSettings, err := spec().BuildSubscriptionConfig(params)
 	if err != nil {
 		t.Fatalf("subscription config: %v", err)
 	}
@@ -727,7 +728,7 @@ func TestRegisterDescriptorAndLinkCodec(t *testing.T) {
 		t.Fatalf("subscription settings = %+v", clientSettings)
 	}
 
-	serverSettings, err := buildServerConfig(params)
+	serverSettings, err := spec().BuildServerConfig(params)
 	if err != nil {
 		t.Fatalf("server config: %v", err)
 	}
@@ -736,7 +737,7 @@ func TestRegisterDescriptorAndLinkCodec(t *testing.T) {
 		t.Fatalf("server transport json: %v", err)
 	}
 	if serverCfg["multiuser"] != true ||
-		serverCfg["mode"] != modePair ||
+		serverCfg["mode"] != mimic.PairMode ||
 		serverCfg["role"] != "exit" {
 		t.Fatalf("server transport = %+v", serverCfg)
 	}
@@ -770,7 +771,7 @@ func TestRegisterDescriptorAndLinkCodec(t *testing.T) {
 	}
 }
 func TestRelayAssetRendersJellyfinCompose(t *testing.T) {
-	provider := relayProvider{}
+	provider := mimic.NewRelayProvider(spec())
 	if provider.RelayUpstream() != "jellyfin-broker:8097" {
 		t.Fatalf("relay upstream = %q", provider.RelayUpstream())
 	}

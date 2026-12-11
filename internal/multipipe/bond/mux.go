@@ -4,13 +4,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"math/rand/v2"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/Esteviredzu/shampoore/internal/idle"
 	"github.com/Esteviredzu/shampoore/internal/logging"
+	"github.com/Esteviredzu/shampoore/internal/multipipe/stagger"
+	"github.com/Esteviredzu/shampoore/internal/multipipe/status"
 	"github.com/Esteviredzu/shampoore/internal/multiplexing"
 	"github.com/Esteviredzu/shampoore/internal/multiplexing/tunnel"
 	"github.com/Esteviredzu/shampoore/internal/transport"
@@ -57,7 +58,43 @@ func (tt *transportTube) Degraded() bool {
 	return false
 }
 
+func (tt *transportTube) RestartTransport(ctx context.Context) error {
+	if tt == nil || tt.t == nil {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	stopCtx, cancel := context.WithTimeout(ctx, tubeRestartStopTimeout)
+	stopErr := tt.t.Stop(stopCtx)
+	cancel()
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if startErr := tt.t.Start(ctx); startErr != nil {
+		if stopErr != nil {
+			return fmt.Errorf("%w (stop: %v)", startErr, stopErr)
+		}
+		return startErr
+	}
+	return nil
+}
+
+func (tt *transportTube) TransportGeneration() uint32 {
+	if tt == nil || tt.t == nil {
+		return 0
+	}
+	if gen, ok := tt.t.(interface{ TransportGeneration() uint32 }); ok {
+		return gen.TransportGeneration()
+	}
+	return 0
+}
+
 const recreateDelay = 200 * time.Millisecond
+
+const tubeRestartStopTimeout = 5 * time.Second
+
+const readyCollectWindow = 800 * time.Millisecond
 
 var startReadyBudget = 4 * time.Second
 
@@ -65,6 +102,49 @@ type startResult struct {
 	idx   int
 	err   error
 	ready bool
+}
+
+type tubeStartState struct {
+	mu    sync.Mutex
+	state []string
+	errs  []string
+}
+
+func newTubeStartState(n int) *tubeStartState {
+	st := &tubeStartState{state: make([]string, n), errs: make([]string, n)}
+	for i := range st.state {
+		st.state[i] = status.StatePending
+	}
+	return st
+}
+
+func (s *tubeStartState) set(idx int, state string) {
+	if s == nil || idx < 0 || idx >= len(s.state) {
+		return
+	}
+	s.mu.Lock()
+	s.state[idx] = state
+	s.mu.Unlock()
+}
+
+func (s *tubeStartState) setError(idx int, err error) {
+	if s == nil || err == nil || idx < 0 || idx >= len(s.errs) {
+		return
+	}
+	s.mu.Lock()
+	s.errs[idx] = err.Error()
+	s.mu.Unlock()
+}
+
+func (s *tubeStartState) snapshot() ([]string, []string) {
+	if s == nil {
+		return nil, nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	states := append([]string(nil), s.state...)
+	errs := append([]string(nil), s.errs...)
+	return states, errs
 }
 
 type connManager struct {
@@ -112,7 +192,7 @@ func (cm *connManager) tubeCount() int {
 	return len(cm.names)
 }
 
-func (cm *connManager) addTube(name string, tube tubeLike) {
+func (cm *connManager) addTube(name string, tube tubeLike, ready bool) {
 	if tube == nil {
 		return
 	}
@@ -135,7 +215,7 @@ func (cm *connManager) addTube(name string, tube tubeLike) {
 	}
 	cm.payload = aggregateMaxPayload(cm.tubes)
 	if cm.conn != nil {
-		cm.conn.addSubflow(name, tube)
+		cm.conn.addSubflow(name, tube, ready)
 	}
 	if cm.logger != nil && found {
 
@@ -342,12 +422,21 @@ type Mux struct {
 	starting  bool
 	startDone chan struct{}
 
+	startStates *tubeStartState
+
 	bg sync.WaitGroup
 
 	userID      string
 	exitNodeID  string
 	active      []transport.Transport
 	activeNames []string
+
+	statusMu sync.Mutex
+	statusAt time.Time
+	statusTx map[string]int64
+	statusRx map[string]int64
+
+	everReadyNames map[string]bool
 }
 
 func (m *Mux) SetIdentity(userID, exitNodeID string) {
@@ -448,35 +537,48 @@ func (m *Mux) Start(ctx context.Context) error {
 
 	secured := transports
 
+	order, delays := stagger.Schedule(len(secured))
+	startStates := newTubeStartState(len(secured))
+	m.mu.Lock()
+	m.startStates = startStates
+	m.mu.Unlock()
+
 	results := make(chan startResult, len(secured))
-	for i := range secured {
-		i := i
+	for slot, idx := range order {
+		idx, slot := idx, slot
 		go func() {
-			if i > 0 {
-				delay := 300*time.Millisecond + time.Duration(rand.Int64N(int64(1200*time.Millisecond)))
+			if delay := delays[slot]; delay > 0 {
+				startStates.set(idx, status.StatePending)
 				select {
 				case <-runCtx.Done():
-					results <- startResult{idx: i, err: runCtx.Err()}
+					results <- startResult{idx: idx, err: runCtx.Err()}
 					return
 				case <-time.After(delay):
 				}
 			}
+			startStates.set(idx, status.StateConnecting)
 			begin := time.Now()
-			err := secured[i].Start(runCtx)
+			err := secured[idx].Start(runCtx)
 			if err == nil && logger != nil {
-				logger.Debug("bond: subflow ", names[i], " started in ", time.Since(begin))
+				logger.Debug("bond: subflow ", names[idx], " started in ", time.Since(begin))
 			}
 			ready := false
 			if err == nil {
 				readyCtx, cancelReady := context.WithTimeout(runCtx, startReadyBudget)
-				if waitErr := transport.WaitReady(readyCtx, secured[i]); waitErr == nil {
+				if waitErr := transport.WaitReady(readyCtx, secured[idx]); waitErr == nil {
 					ready = true
 				} else if logger != nil {
-					logger.Debug("bond: subflow ", names[i], " not ready yet: ", waitErr)
+					logger.Debug("bond: subflow ", names[idx], " not ready yet: ", waitErr)
 				}
 				cancelReady()
 			}
-			results <- startResult{idx: i, err: err, ready: ready}
+			if err != nil {
+				startStates.setError(idx, err)
+				startStates.set(idx, status.StateDead)
+			} else {
+				startStates.set(idx, status.StateReady)
+			}
+			results <- startResult{idx: idx, err: err, ready: ready}
 		}()
 	}
 
@@ -491,19 +593,58 @@ func (m *Mux) Start(ctx context.Context) error {
 	budget := time.NewTimer(startReadyBudget)
 	defer budget.Stop()
 
+	var collectTimer, graceTimer *time.Timer
+	var collectC, graceC <-chan time.Time
+
+	defer func() {
+		if collectTimer != nil {
+			collectTimer.Stop()
+		}
+		if graceTimer != nil {
+			graceTimer.Stop()
+		}
+	}()
+	armCollect := func() {
+		if collectTimer != nil {
+			return
+		}
+		collectTimer = time.NewTimer(readyCollectWindow)
+		collectC = collectTimer.C
+	}
+	armGrace := func() {
+		if graceTimer != nil {
+			return
+		}
+		graceTimer = time.NewTimer(readyCollectWindow)
+		graceC = graceTimer.C
+	}
+
+	collected := func() bool {
+		return len(readyNames) > 0 && len(readyNames) >= len(secured)
+	}
+
 wait:
 	for received < len(secured) {
-		if len(readyNames) > 0 {
+		if collected() {
 			break
 		}
 		select {
 		case <-runCtx.Done():
 			break wait
 		case <-budget.C:
+			if len(readyNames) > 0 {
+				break wait
+			}
 			if logger != nil {
 				logger.Debug("bond: no subflow became ready within ", startReadyBudget,
-					"; using the started set")
+					"; giving the starting set ", readyCollectWindow, " more")
 			}
+			armGrace()
+		case <-graceC:
+			graceC = nil
+			break wait
+		case <-collectC:
+			collectC = nil
 			break wait
 		case res := <-results:
 			received++
@@ -526,11 +667,12 @@ wait:
 			readyNames = append(readyNames, names[res.idx])
 			readyTubes = append(readyTubes, &transportTube{t: secured[res.idx]})
 			readyTransports = append(readyTransports, secured[res.idx])
-			break wait
+			armCollect()
 		}
 	}
 
 	if len(readyNames) == 0 {
+
 		for _, idx := range started {
 			readyNames = append(readyNames, names[idx])
 			readyTubes = append(readyTubes, &transportTube{t: secured[idx]})
@@ -635,12 +777,20 @@ func (m *Mux) adoptLateStarts(runID uint64, runCtx context.Context, results <-ch
 			m.active = append(m.active, secured[res.idx])
 			m.activeNames = append(m.activeNames, names[res.idx])
 		}
+		states := m.startStates
 		m.mu.Unlock()
+		if states != nil {
+			if res.ready {
+				states.set(res.idx, status.StateReady)
+			} else {
+				states.set(res.idx, status.StateConnecting)
+			}
+		}
 		if !started || session == nil {
 			stopTransport(secured[res.idx])
 			continue
 		}
-		session.addTube(names[res.idx], &transportTube{t: secured[res.idx]})
+		session.addTube(names[res.idx], &transportTube{t: secured[res.idx]}, res.ready)
 		if m.logger != nil {
 			m.logger.Info("bond: late subflow ", names[res.idx], " joined the active pool")
 		}
@@ -817,6 +967,160 @@ func (m *Mux) Metrics() Metrics {
 	return conn.Metrics()
 }
 
+func (m *Mux) MultipipeStatus() status.Snapshot {
+	m.mu.Lock()
+	session := m.session
+	started := m.started
+	starting := m.starting
+	startStates := m.startStates
+	names := append([]string(nil), m.names...)
+	active := append([]string(nil), m.activeNames...)
+	m.mu.Unlock()
+
+	if !started && !starting {
+		return status.New(status.ModeBond)
+	}
+
+	var snaps []SubflowSnapshot
+	if session != nil {
+		if conn := session.acquire(); conn != nil {
+			snaps = conn.Metrics().Tubes
+		}
+	}
+
+	byName := make(map[string]SubflowSnapshot, len(snaps))
+	for _, snap := range snaps {
+		byName[snap.Name] = snap
+	}
+	startStatesSnapshot, startErrs := startStates.snapshot()
+	nameIdx := make(map[string]int, len(names))
+	for i, name := range names {
+		nameIdx[name] = i
+	}
+
+	now := time.Now()
+
+	m.statusMu.Lock()
+	defer m.statusMu.Unlock()
+
+	elapsed := now.Sub(m.statusAt)
+	if m.statusAt.IsZero() || elapsed <= 0 || elapsed > 5*time.Second {
+		elapsed = 0
+	}
+	if m.statusTx == nil {
+		m.statusTx = make(map[string]int64, len(names))
+		m.statusRx = make(map[string]int64, len(names))
+	}
+	if m.everReadyNames == nil {
+		m.everReadyNames = make(map[string]bool, len(names))
+	}
+	for name, snap := range byName {
+		if snap.EverReady {
+			m.everReadyNames[name] = true
+		}
+	}
+	for _, name := range active {
+		m.everReadyNames[name] = true
+	}
+
+	out := status.New(status.ModeBond)
+	ordered := unionNames(names, active)
+	display := status.DisplayNames(ordered)
+	for i, name := range ordered {
+		idx, ok := nameIdx[name]
+		snap, have := byName[name]
+
+		entry := status.Subflow{Name: display[i]}
+
+		startState := ""
+		if ok && startStatesSnapshot != nil && idx < len(startStatesSnapshot) {
+
+			startState = startStatesSnapshot[idx]
+		}
+		switch {
+		case !started && !starting:
+			startState = status.StatePending
+		case starting && startState == "":
+			startState = status.StateConnecting
+		case startState == "":
+			startState = status.StateConnecting
+		}
+		entry.State = stateFor(snap, have, startState, have && snap.EverReady || m.everReadyNames[name])
+
+		if have {
+			entry.RTTMs = snap.SRTT.Milliseconds()
+			entry.TxBytes = snap.SentBytes
+			entry.RxBytes = snap.RecvBytes
+			entry.LastError = snap.LastError
+			if elapsed > 0 {
+				if d := snap.SentBytes - m.statusTx[name]; d > 0 {
+					entry.TxBps = int64(float64(d) / elapsed.Seconds())
+				}
+				if d := snap.RecvBytes - m.statusRx[name]; d > 0 {
+					entry.RxBps = int64(float64(d) / elapsed.Seconds())
+				}
+			}
+			m.statusTx[name] = snap.SentBytes
+			m.statusRx[name] = snap.RecvBytes
+		} else if ok && startErrs != nil && idx < len(startErrs) {
+			entry.LastError = startErrs[idx]
+		}
+		out.Subflows = append(out.Subflows, entry)
+	}
+
+	m.statusAt = now
+	return out
+}
+
+func stateFor(snap SubflowSnapshot, hasSnap bool, startState string, everReady bool) string {
+	if !hasSnap {
+
+		if startState == status.StatePending && !everReady {
+			return status.StatePending
+		}
+		return status.StateConnecting
+	}
+	if !everReady {
+
+		if startState == status.StatePending {
+			return status.StatePending
+		}
+		return status.StateConnecting
+	}
+	if snap.Dead {
+		if snap.Restarting {
+
+			return status.StateConnecting
+		}
+		if snap.Parked {
+
+			return status.StateReady
+		}
+		return status.StateDead
+	}
+
+	return status.StateReady
+}
+
+func unionNames(a, b []string) []string {
+	if len(b) == 0 {
+		return a
+	}
+	out := append([]string(nil), a...)
+	seen := make(map[string]struct{}, len(a)+len(b))
+	for _, name := range a {
+		seen[name] = struct{}{}
+	}
+	for _, name := range b {
+		if _, ok := seen[name]; ok {
+			continue
+		}
+		seen[name] = struct{}{}
+		out = append(out, name)
+	}
+	return out
+}
+
 func (m *Mux) ActiveStreams() int {
 	m.mu.Lock()
 	inner := m.inner
@@ -839,25 +1143,47 @@ func (m *Mux) QueuedBytes() int64 {
 
 func (m *Mux) WalkLayers() []transport.Layer {
 	m.mu.Lock()
-	transports := m.transports
-	if len(m.active) == len(m.names) {
-		transports = m.active
-	}
-	names := m.names
+	transports := append([]transport.Transport(nil), m.transports...)
+	names := append([]string(nil), m.names...)
+	inner := m.inner
 	m.mu.Unlock()
 
-	out := []transport.Layer{{
+	muxLayer := transport.Layer{
 		Kind: "mux", Type: "bond",
 		Snapshot: transport.Snapshot{Timestamp: time.Now()},
-	}}
-	for i, t := range transports {
-		if tel, ok := t.(transport.Telemetry); ok {
-			for _, l := range tel.WalkLayers() {
-				if l.Name == "" && i < len(names) {
-					l.Name = names[i]
-				}
-				out = append(out, l)
+	}
+	if tel, ok := inner.(transport.Telemetry); ok {
+		for _, l := range tel.WalkLayers() {
+			if l.Kind == "mux" {
+				muxLayer.Snapshot = l.Snapshot
+				muxLayer.Type = "bond"
+				break
 			}
+		}
+	}
+
+	out := []transport.Layer{muxLayer}
+
+	display := status.DisplayNames(names)
+	for i, t := range transports {
+		if t == nil || i >= len(names) {
+			continue
+		}
+		tel, ok := t.(transport.Telemetry)
+		if !ok {
+			continue
+		}
+		kind := display[i]
+		for _, l := range tel.WalkLayers() {
+			if l.Kind != "pipe" {
+				continue
+			}
+
+			l.Name = kind
+			if l.Type == "" {
+				l.Type = status.Canonical(names[i])
+			}
+			out = append(out, l)
 		}
 	}
 	return out

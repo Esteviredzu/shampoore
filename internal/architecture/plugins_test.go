@@ -6,9 +6,12 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Esteviredzu/shampoore/internal/app"
 	"github.com/Esteviredzu/shampoore/internal/capability"
+	"github.com/Esteviredzu/shampoore/internal/transport"
+	"github.com/Esteviredzu/shampoore/internal/transport/mimic"
 )
 
 func TestRelaySidecarsAreDeclaredByTransportPackage(t *testing.T) {
@@ -128,5 +131,106 @@ func TestNoDecoyWebsiteAssetsAreEmbedded(t *testing.T) {
 	})
 	if walkErr != nil {
 		t.Fatal(walkErr)
+	}
+}
+
+func TestMimicHostIsSharedByMirrorTransports(t *testing.T) {
+	d, ok := app.DescriptorFor("jellyfin")
+	if !ok {
+		t.Fatal("jellyfin descriptor is missing")
+	}
+	if d.Engine != "shttps" {
+		t.Fatalf("jellyfin engine = %q, want shttps", d.Engine)
+	}
+
+	if _, ok := app.DescriptorFor("mimic"); ok {
+		t.Fatal("the mimic host must not be a routable descriptor")
+	}
+
+	var secretField, namespacedField bool
+	for _, f := range d.Fields {
+		switch f.Key {
+		case "secret":
+			secretField = true
+		case "jellyfin_secret":
+			namespacedField = true
+		}
+	}
+	if !secretField {
+		t.Error("jellyfin must keep rendering the secret as \"secret\"")
+	}
+	if namespacedField {
+		t.Error("jellyfin_secret must stay a storage key, not a transport field")
+	}
+	specs := d.Caps.Secrets.SecretSpecs()
+	if len(specs) != 1 || specs[0].Key != "jellyfin_secret" {
+		t.Fatalf("secret specs = %+v", specs)
+	}
+	aliases := specs[0].Aliases
+	found := false
+	for _, alias := range aliases {
+		if alias == "secret" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("secret aliases = %v, want the transport field \"secret\"", aliases)
+	}
+}
+
+func TestMimicIsNotImportedByTheCompositionRoot(t *testing.T) {
+	root, err := filepath.Abs("../transport/all/all.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(data), "transport/mimic") {
+		t.Fatal("the composition root must import profiles, never the mimic host")
+	}
+}
+
+func TestTelemetryLayersCarryTheirEngine(t *testing.T) {
+	want := map[string]string{
+		"raw_ws":              "sws",
+		"jellyfin":            "shttps",
+		"silo":                "sobj",
+		"livekit_datachannel": "rtc",
+		"yandex":              "board",
+		"yandex_telemost_raw": "meet",
+	}
+	for kind, engine := range want {
+		d, ok := app.DescriptorFor(kind)
+		if !ok {
+			t.Fatalf("%s descriptor is missing", kind)
+		}
+		if d.Engine != engine {
+			t.Errorf("%s engine = %q, want %q", kind, d.Engine, engine)
+		}
+	}
+
+	layers := mimic.RenameLayers([]transport.Layer{
+		{Kind: "mux", Type: "httpstream", Engine: "shttps"},
+		{Kind: "pipe", Type: "httpstream", Engine: "shttps", Name: "alice"},
+	}, "jellyfin", "shttps")
+	for _, layer := range layers {
+		if layer.Type != "jellyfin" || layer.Engine != "shttps" {
+			t.Errorf("layer = %+v, want type jellyfin / engine shttps", layer)
+		}
+	}
+
+	agg := transport.NewStatsAggregatorWithTTL(time.Nanosecond)
+	stats := agg.Update([]transport.Layer{
+		{Kind: "mux", Type: "bond", Snapshot: transport.Snapshot{UsefulSent: 100}},
+		{Kind: "pipe", Type: "jellyfin", Engine: "shttps", Name: "jellyfin",
+			Snapshot: transport.Snapshot{NetworkSent: 200}},
+	})
+	if len(stats.Subflows) != 1 {
+		t.Fatalf("subflows = %d, want 1", len(stats.Subflows))
+	}
+	if stats.Subflows[0].Type != "jellyfin" || stats.Subflows[0].Engine != "shttps" {
+		t.Fatalf("subflow = %+v, want type jellyfin / engine shttps", stats.Subflows[0])
 	}
 }

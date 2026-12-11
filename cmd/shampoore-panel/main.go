@@ -170,6 +170,7 @@ func main() {
 		Handler:           api.Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       60 * time.Second,
+		WriteTimeout:      30 * time.Second,
 		IdleTimeout:       120 * time.Second,
 	}
 	go func() {
@@ -186,6 +187,7 @@ func main() {
 			Handler:           api.PublicHandler(),
 			ReadHeaderTimeout: 10 * time.Second,
 			ReadTimeout:       60 * time.Second,
+			WriteTimeout:      30 * time.Second,
 			IdleTimeout:       120 * time.Second,
 		}
 		go func() {

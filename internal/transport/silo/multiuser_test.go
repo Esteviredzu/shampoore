@@ -392,26 +392,16 @@ func TestMultiServerStartsAndStopsPerUser(t *testing.T) {
 	}()
 
 	waitUntil(t, 5*time.Second, "two sessions", func() bool {
-		server.mu.Lock()
-		defer server.mu.Unlock()
-		return len(server.sessions) == 2
+		return server.SessionCount() == 2
 	})
 
 	registry.Remove("alice")
 	waitUntil(t, 5*time.Second, "alice session removal", func() bool {
-		server.mu.Lock()
-		defer server.mu.Unlock()
-		_, alice := server.sessions["alice"]
-		_, bob := server.sessions["bob"]
-		return !alice && bob
+		return !server.HasSession("alice") && server.HasSession("bob")
 	})
 }
 
 func TestMultiServerRetriesTubeRejectedByAggregator(t *testing.T) {
-	prev := sessionRetryDelay
-	sessionRetryDelay = 10 * time.Millisecond
-	t.Cleanup(func() { sessionRetryDelay = prev })
-
 	store := newFakeStore("shared-bucket")
 	cfg := testSiloConfig("shared-bucket", "")
 	cfg.Multiuser = true
@@ -425,6 +415,7 @@ func TestMultiServerRetriesTubeRejectedByAggregator(t *testing.T) {
 		"mux_flush_ms":        5,
 		"mux_flush_threshold": 12000,
 	})
+	server.SetRetry(10 * time.Millisecond)
 
 	var mu sync.Mutex
 	calls := 0

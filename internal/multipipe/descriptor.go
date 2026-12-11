@@ -11,11 +11,11 @@ import (
 
 	"github.com/Esteviredzu/shampoore/internal/app"
 	"github.com/Esteviredzu/shampoore/internal/auth"
-	"github.com/Esteviredzu/shampoore/internal/core/channel/vp8"
 	"github.com/Esteviredzu/shampoore/internal/idle"
 	"github.com/Esteviredzu/shampoore/internal/logging"
 	"github.com/Esteviredzu/shampoore/internal/multipipe/bond"
 	"github.com/Esteviredzu/shampoore/internal/multipipe/flowmux"
+	"github.com/Esteviredzu/shampoore/internal/multipipe/status"
 	"github.com/Esteviredzu/shampoore/internal/multiplexing"
 	"github.com/Esteviredzu/shampoore/internal/multiplexing/tunnel"
 	"github.com/Esteviredzu/shampoore/internal/transport"
@@ -90,8 +90,6 @@ func (p *multiProvider) Stop(ctx context.Context) error {
 	}
 	return nil
 }
-
-func (p *multiProvider) Tunnel() *vp8.Tunnel { return nil }
 
 func (p *multiProvider) NotifyNetworkChanged() {
 	for _, pr := range p.providers {
@@ -509,7 +507,7 @@ func buildOne(
 	return outcome{
 		idx:  i,
 		res:  res,
-		name: fmt.Sprintf("%d-%s", i, spec.Type),
+		name: status.Label(i, spec.Type),
 	}
 }
 

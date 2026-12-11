@@ -185,7 +185,7 @@ func TestBondStreamsThirtyMegabytesWhileATubeIsCutAndReconnected(t *testing.T) {
 				newClient := newLinkTube(newClientEnd, 0)
 				newServer := newLinkTube(newServerEnd, perTubeBps)
 
-				mux.session.addTube("1-jellyfin", &transportTube{t: newClient})
+				mux.session.addTube("1-jellyfin", &transportTube{t: newClient}, true)
 				release, _ := srv.register("1-jellyfin", "alice", newServer)
 
 				revivedCh <- newServer

@@ -165,7 +165,7 @@ func TestSiloReconnectAcceptsSecondClient(t *testing.T) {
 		defer stopCancel()
 		_ = multi.Stop(stopCtx)
 	})
-	waitUntil(t, 10*time.Second, "server session", func() bool { return multi.sessionCount() == 1 })
+	waitUntil(t, 10*time.Second, "server session", func() bool { return multi.SessionCount() == 1 })
 
 	first := newSiloClientMux(t, server, "alice")
 	roundTripStream(t, first, bytes.Repeat([]byte("first-"), 8192), 30*time.Second)
@@ -205,11 +205,8 @@ func TestSiloReconnectAcceptsSecondClient(t *testing.T) {
 func TestSiloReconnectSurvivesRepeatedClientDrops(t *testing.T) {
 	prevRescan := idleRescanInterval
 	idleRescanInterval = 200 * time.Millisecond
-	prevRetry := sessionRetryDelay
-	sessionRetryDelay = 20 * time.Millisecond
 	t.Cleanup(func() {
 		idleRescanInterval = prevRescan
-		sessionRetryDelay = prevRetry
 	})
 
 	server := s3test.New(t)
@@ -225,8 +222,10 @@ func TestSiloReconnectSurvivesRepeatedClientDrops(t *testing.T) {
 	multi.SetExitNodeID("42")
 	multi.SetSessionHandler(echoAllStreams)
 
-	multi.muxCfg.PingInterval = 25 * time.Millisecond
-	multi.muxCfg.PingTimeout = 300 * time.Millisecond
+	multi.ConfigureMux(func(cfg *tunnel.Config, _ string) {
+		cfg.PingInterval = 25 * time.Millisecond
+		cfg.PingTimeout = 300 * time.Millisecond
+	})
 
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
@@ -238,13 +237,10 @@ func TestSiloReconnectSurvivesRepeatedClientDrops(t *testing.T) {
 		defer stopCancel()
 		_ = multi.Stop(stopCtx)
 	})
-	waitUntil(t, 10*time.Second, "server session", func() bool { return multi.sessionCount() == 1 })
+	waitUntil(t, 10*time.Second, "server session", func() bool { return multi.SessionCount() == 1 })
 
 	for cycle := 0; cycle < 3; cycle++ {
-		multi.mu.Lock()
-		session := multi.sessions["alice"]
-		multi.mu.Unlock()
-		if session == nil {
+		if !multi.HasSession("alice") {
 			t.Fatalf("cycle %d: alice session is missing", cycle)
 		}
 

@@ -26,6 +26,7 @@ import (
 	"github.com/Esteviredzu/shampoore/internal/net/stealth"
 	"github.com/Esteviredzu/shampoore/internal/net/utlsdial"
 	"github.com/Esteviredzu/shampoore/internal/netdial"
+	"github.com/Esteviredzu/shampoore/internal/transport/muserserver"
 )
 
 const (
@@ -66,13 +67,7 @@ func (r *lkRoomSession) Disconnect() {
 }
 
 func BuildUserRegistry(specs []auth.UserSpec) (*auth.UserRegistry, error) {
-	registry := auth.NewRegistry()
-	for _, spec := range specs {
-		if err := registry.Upsert(spec); err != nil {
-			return nil, fmt.Errorf("livekit: user %q: %w", spec.UserID, err)
-		}
-	}
-	return registry, nil
+	return muserserver.BuildUserRegistry("livekit", specs)
 }
 
 func makeTokenFor(apiKey, apiSecret, room, identity string, ttl time.Duration) (string, error) {
