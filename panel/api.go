@@ -20,6 +20,7 @@ import (
 	"github.com/Esteviredzu/shampoore/internal/geofilter"
 	"github.com/Esteviredzu/shampoore/internal/logging"
 	"github.com/Esteviredzu/shampoore/internal/panelstore"
+	"github.com/Esteviredzu/shampoore/internal/shrules"
 	"github.com/Esteviredzu/shampoore/internal/version"
 )
 
@@ -62,6 +63,8 @@ type API struct {
 	geoClient      *http.Client
 	geoUpdateEvery time.Duration
 
+	catalogs *catalogCache
+
 	version   string
 	updateCfg updateConfig
 	updater   *updater
@@ -87,6 +90,7 @@ func New(client *control.Client, sup ServerManager, logger *logging.Logger, toke
 		settings:         panelstore.DefaultSettings(),
 		geoClient:        &http.Client{Timeout: geoDownloadTimeout},
 		geoUpdateEvery:   time.Minute,
+		catalogs:         newCatalogCache(),
 		version:          version.Current(),
 	}
 	for _, opt := range opts {
@@ -130,6 +134,7 @@ func (a *API) Handler() http.Handler {
 	mux.HandleFunc("POST /api/rules/{name}/enable", a.enableRule)
 	mux.HandleFunc("POST /api/rules/{name}/disable", a.disableRule)
 	mux.HandleFunc("POST /api/rules", a.addRule)
+	mux.HandleFunc("PUT /api/rules/{name}", a.updateRule)
 	mux.HandleFunc("DELETE /api/rules/{name}", a.deleteRule)
 	mux.HandleFunc("POST /api/rules/apply", a.applyRules)
 
@@ -323,7 +328,10 @@ func (a *API) enableRule(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, err)
 		return
 	}
-	a.redeployGeoRule(r.Context(), name, "geoip rule enabled")
+
+	a.ensureArtifact(r.Context(), name)
+	a.reloadLocalServer(r.Context())
+	a.redeployGeoRule(r.Context(), name, "rule profile enabled")
 	writeJSON(w, 200, map[string]any{"ok": true})
 }
 
@@ -337,7 +345,8 @@ func (a *API) disableRule(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, err)
 		return
 	}
-	a.redeployGeoRule(r.Context(), name, "geoip rule disabled")
+	a.reloadLocalServer(r.Context())
+	a.redeployGeoRule(r.Context(), name, "rule profile disabled")
 	writeJSON(w, 200, map[string]any{"ok": true})
 }
 
@@ -345,6 +354,13 @@ func (a *API) applyRules(w http.ResponseWriter, _ *http.Request) {
 	if !a.sup.IsRunning() {
 		writeJSON(w, 200, map[string]any{"ok": true, "restarted": false})
 		return
+	}
+
+	if a.client != nil {
+		if err := a.client.ReloadRules(a.rulesDir); err == nil {
+			writeJSON(w, 200, map[string]any{"ok": true, "restarted": false, "reloaded": true})
+			return
+		}
 	}
 	if err := a.sup.Stop(); err != nil {
 		writeErr(w, 500, err)
@@ -514,11 +530,16 @@ func (a *API) addRule(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Name        string   `json:"name"`
+		Name string `json:"name"`
+
+		Text string `json:"text"`
+
+		Lines []string `json:"lines"`
+
 		CIDRs       []string `json:"cidrs"`
 		ExitNodeIDs []int64  `json:"exit_node_ids"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeBody(w, r, &req, 16<<20); err != nil {
 		writeErr(w, 400, err)
 		return
 	}
@@ -550,12 +571,33 @@ func (a *API) addRule(w http.ResponseWriter, r *http.Request) {
 		previousExitIDs = a.geoRuleExitIDs(r.Context(), safe)
 	}
 
-	contentStr := strings.Join(req.CIDRs, "\n")
+	contentStr := ruleTextFromRequest(req.Text, req.Lines, req.CIDRs)
+
+	if _, err := shrules.Parse(contentStr); err != nil {
+		writeErr(w, 400, err)
+		return
+	}
 	a.geoMu.Lock()
 	defer a.geoMu.Unlock()
 	if err := writeFile0600(cleanPath, []byte(contentStr)); err != nil {
 		writeErr(w, 500, err)
 		return
+	}
+
+	action := shrules.ActionBlock
+	if a.filter != nil {
+		action = a.filter.Action()
+	}
+	compiled, digest, compileErr := a.compileRule(r.Context(), safe, strings.Split(strings.TrimSpace(contentStr), "\n"), action)
+	if compileErr != nil {
+		if a.logger != nil {
+			a.logger.Warn("panel: compile rule "+safe+": ", compileErr)
+		}
+		removeArtifact(a.rulesDir, safe)
+	} else {
+		a.catalogs.mu.Lock()
+		a.catalogs.artifacts[safe] = compiledArtifact{data: compiled, digest: digest, at: time.Now()}
+		a.catalogs.mu.Unlock()
 	}
 	exitNodeIDs := []int64{}
 	if a.store != nil {
@@ -571,7 +613,24 @@ func (a *API) addRule(w http.ResponseWriter, r *http.Request) {
 		affected = mergeGeoRuleExitIDs(previousExitIDs, exitNodeIDs)
 	}
 	a.reloadGeoRules(r.Context(), affected)
-	writeJSON(w, 201, map[string]any{"ok": true, "exit_node_ids": exitNodeIDs})
+	out := map[string]any{"ok": true, "exit_node_ids": exitNodeIDs}
+	if compileErr != nil {
+		out["compile_error"] = compileErr.Error()
+	} else {
+		out["artifact_bytes"] = len(compiled)
+		out["artifact_digest"] = digest
+	}
+	writeJSON(w, 201, out)
+}
+
+func ruleTextFromRequest(text string, lines, cidrs []string) string {
+	if trimmed := shrules.TrimBOM(text); strings.TrimSpace(trimmed) != "" {
+		return strings.TrimRight(trimmed, "\n") + "\n"
+	}
+	if len(lines) > 0 {
+		return strings.Join(lines, "\n") + "\n"
+	}
+	return strings.Join(cidrs, "\n")
 }
 
 func (a *API) deleteRule(w http.ResponseWriter, r *http.Request) {
@@ -593,13 +652,14 @@ func (a *API) deleteRule(w http.ResponseWriter, r *http.Request) {
 		}
 		previousExitIDs = ids
 	}
-	for _, ext := range []string{".txt", ".json"} {
+	for _, ext := range []string{".txt", ".json", ".shrules"} {
 		path := filepath.Join(a.rulesDir, safe+ext)
 		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
 			writeErr(w, 500, err)
 			return
 		}
 	}
+	a.catalogs.forget(safe)
 	if a.store != nil {
 		if err := a.store.DeleteGeoRuleSource(r.Context(), safe); err != nil {
 			writeStoreErr(w, err)

@@ -5,11 +5,16 @@ import (
 	"errors"
 	"io"
 	"net"
+	"os"
 	"sync"
 	"time"
 
 	"github.com/Esteviredzu/shampoore/internal/multiplexing"
 )
+
+const datagramIdleTimeout = 60 * time.Second
+
+const readActivityGrace = 5 * time.Second
 
 type datagramAddr string
 
@@ -21,15 +26,48 @@ type datagramStream struct {
 	remote net.Addr
 
 	readMu sync.Mutex
+
+	mu       sync.Mutex
+	closed   bool
+	lastData time.Time
 }
 
 func newDatagramStream(stream multiplexing.Stream, remote net.Addr) *datagramStream {
-	return &datagramStream{stream: stream, remote: remote}
+	d := &datagramStream{stream: stream, remote: remote, lastData: time.Now()}
+	d.rearmReadDeadline()
+	return d
 }
 
 func (d *datagramStream) LocalAddr() net.Addr  { return datagramAddr("udp") }
 func (d *datagramStream) RemoteAddr() net.Addr { return d.remote }
-func (d *datagramStream) Close() error         { return d.stream.Close() }
+
+func (d *datagramStream) Close() error {
+	d.mu.Lock()
+	if d.closed {
+		d.mu.Unlock()
+		return nil
+	}
+	d.closed = true
+	d.mu.Unlock()
+	return d.stream.Close()
+}
+
+func (d *datagramStream) touched() {
+	d.mu.Lock()
+	d.lastData = time.Now()
+	closed := d.closed
+	d.mu.Unlock()
+	if !closed {
+		d.rearmReadDeadline()
+	}
+}
+
+func (d *datagramStream) rearmReadDeadline() {
+	if d.stream == nil {
+		return
+	}
+	_ = d.stream.SetReadDeadline(time.Now().Add(datagramIdleTimeout + readActivityGrace))
+}
 
 func (d *datagramStream) SetDeadline(t time.Time) error {
 	if err := d.stream.SetReadDeadline(t); err != nil {
@@ -51,6 +89,7 @@ func (d *datagramStream) WriteTo(p []byte, _ net.Addr) (int, error) {
 	if _, err := d.stream.Write(buf); err != nil {
 		return 0, err
 	}
+	d.touched()
 	return len(p), nil
 }
 
@@ -60,7 +99,7 @@ func (d *datagramStream) ReadFrom(p []byte) (int, net.Addr, error) {
 
 	hdr := make([]byte, 2)
 	if _, err := io.ReadFull(d.stream, hdr); err != nil {
-		return 0, nil, err
+		return 0, nil, datagramReadError(err)
 	}
 	n := int(binary.BigEndian.Uint16(hdr))
 	if n == 0 {
@@ -72,7 +111,15 @@ func (d *datagramStream) ReadFrom(p []byte) (int, net.Addr, error) {
 		return 0, nil, errors.New("muxproxy: datagram too large for buffer")
 	}
 	if _, err := io.ReadFull(d.stream, p[:n]); err != nil {
-		return 0, nil, err
+		return 0, nil, datagramReadError(err)
 	}
+	d.touched()
 	return n, d.remote, nil
+}
+
+func datagramReadError(err error) error {
+	if errors.Is(err, os.ErrDeadlineExceeded) {
+		return os.ErrDeadlineExceeded
+	}
+	return err
 }

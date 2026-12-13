@@ -72,7 +72,6 @@ func Register(spec Spec) error {
 			}
 			return nil
 		},
-		Build:                   spec.build,
 		Aliases:                 spec.aliases(),
 		BuildSubscriptionConfig: spec.BuildSubscriptionConfig,
 		BuildServerConfig:       spec.BuildServerConfig,
@@ -216,17 +215,11 @@ func (s Spec) fields() []app.Field {
 	return out
 }
 
-func (s Spec) build(
-	ctx context.Context,
-	settings *app.Settings,
-	role string,
-	logger logging.ContextLogger,
-	eff app.Values,
-) (*app.BuildResult, error) {
+func (s Spec) buildConfig(settings *app.Settings, role string) (Config, error) {
 	cfg := Config{}
 	if data := settings.TransportData(); len(data) > 0 {
 		if err := json.Unmarshal(data, &cfg); err != nil {
-			return nil, err
+			return cfg, err
 		}
 	}
 	explicitMode := strings.TrimSpace(cfg.Mode) != ""
@@ -240,55 +233,27 @@ func (s Spec) build(
 	if cfg.UserID != "" {
 		normalized, err := auth.NormalizeUserID(cfg.UserID)
 		if err != nil {
-			return nil, fmt.Errorf("%s: %w", s.Kind, err)
+			return cfg, fmt.Errorf("%s: %w", s.Kind, err)
 		}
 		cfg.UserID = normalized
 	}
 	if err := cfg.ValidateForRole(role); err != nil {
-		return nil, fmt.Errorf("%s: %w", s.Kind, err)
+		return cfg, fmt.Errorf("%s: %w", s.Kind, err)
 	}
+	return cfg, nil
+}
 
+func (s Spec) buildClient(
+	ctx context.Context,
+	settings *app.Settings,
+	logger logging.ContextLogger,
+) (*app.BuildResult, error) {
+	cfg, err := s.buildConfig(settings, app.RoleClient)
+	if err != nil {
+		return nil, err
+	}
 	bypass := BypassHosts(ctx, cfg.URL)
 	profile := s.ProfileFor(cfg.UTLSProfile)
-
-	if role == "server" {
-		registry, err := BuildUserRegistry(s.Kind, cfg.Users)
-		if err != nil {
-			return nil, err
-		}
-		if cfg.Mode == DirectMode {
-			srv, err := NewServer(s, profile, cfg, logger, registry, settings.EncryptionPassword)
-			if err != nil {
-				return nil, err
-			}
-			srv.SetExitNodeID(settings.ExitNodeID)
-			logger.Info(s.Kind+": direct server ready (listen=", cfg.Listen,
-				" upstream=", cfg.UpstreamURL, " users=", len(cfg.Users), ")")
-			return &app.BuildResult{
-				SessionServer: srv,
-				UserRegistry:  registry,
-				BypassHosts:   bypass,
-			}, nil
-		}
-		if cfg.Role == "" {
-			cfg.Role = "exit"
-		}
-		muxCfg := tunnel.Config{
-			FlushThreshold: eff.Int("mux_flush_threshold", DefaultFlushThreshold),
-			FlushInterval:  time.Duration(eff.Int("mux_flush_ms", int(DefaultFlushInterval/time.Millisecond))) * time.Millisecond,
-			FlushJitter:    time.Duration(eff.Int("mux_flush_jitter_ms", 10)) * time.Millisecond,
-			Registry:       registry,
-		}
-		srv := NewMultiServer(s, profile, cfg, logger, registry, settings.EncryptionPassword, muxCfg)
-		srv.SetExitNodeID(settings.ExitNodeID)
-		logger.Info(s.Kind+": exit server ready (url=", cfg.URL,
-			" users=", len(cfg.Users), " role=", cfg.Role, ")")
-		return &app.BuildResult{
-			SessionServer: srv,
-			UserRegistry:  registry,
-			BypassHosts:   bypass,
-		}, nil
-	}
 
 	if cfg.Role == "" {
 		cfg.Role = "client"
@@ -309,6 +274,57 @@ func (s Spec) build(
 	logger.Info(s.Kind+": client ready (url=", cfg.URL, " user=", cfg.UserID,
 		" utls=", cfg.UTLSProfile, ")")
 	return &app.BuildResult{Transport: tr, BypassHosts: bypass}, nil
+}
+
+func (s Spec) buildServer(
+	ctx context.Context,
+	settings *app.Settings,
+	logger logging.ContextLogger,
+	eff app.Values,
+) (*app.BuildResult, error) {
+	cfg, err := s.buildConfig(settings, app.RoleServer)
+	if err != nil {
+		return nil, err
+	}
+	bypass := BypassHosts(ctx, cfg.URL)
+	profile := s.ProfileFor(cfg.UTLSProfile)
+
+	registry, err := BuildUserRegistry(s.Kind, cfg.Users)
+	if err != nil {
+		return nil, err
+	}
+	if cfg.Mode == DirectMode {
+		srv, err := NewServer(s, profile, cfg, logger, registry, settings.EncryptionPassword)
+		if err != nil {
+			return nil, err
+		}
+		srv.SetExitNodeID(settings.ExitNodeID)
+		logger.Info(s.Kind+": direct server ready (listen=", cfg.Listen,
+			" upstream=", cfg.UpstreamURL, " users=", len(cfg.Users), ")")
+		return &app.BuildResult{
+			SessionServer: srv,
+			UserRegistry:  registry,
+			BypassHosts:   bypass,
+		}, nil
+	}
+	if cfg.Role == "" {
+		cfg.Role = "exit"
+	}
+	muxCfg := tunnel.Config{
+		FlushThreshold: eff.Int("mux_flush_threshold", DefaultFlushThreshold),
+		FlushInterval:  time.Duration(eff.Int("mux_flush_ms", int(DefaultFlushInterval/time.Millisecond))) * time.Millisecond,
+		FlushJitter:    time.Duration(eff.Int("mux_flush_jitter_ms", 10)) * time.Millisecond,
+		Registry:       registry,
+	}
+	srv := NewMultiServer(s, profile, cfg, logger, registry, settings.EncryptionPassword, muxCfg)
+	srv.SetExitNodeID(settings.ExitNodeID)
+	logger.Info(s.Kind+": exit server ready (url=", cfg.URL,
+		" users=", len(cfg.Users), " role=", cfg.Role, ")")
+	return &app.BuildResult{
+		SessionServer: srv,
+		UserRegistry:  registry,
+		BypassHosts:   bypass,
+	}, nil
 }
 
 func (s Spec) BuildSubscriptionConfig(p app.RouteParams) (app.Settings, error) {

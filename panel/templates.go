@@ -54,7 +54,7 @@ func LoadTemplates() []Template {
 			Engine:        engine,
 			EngineDisplay: app.EngineName(engine),
 			Example:       ex,
-			Fields:        publicFields(d.Fields),
+			Fields:        d.PanelFields(),
 			DomainField:   d.DomainField,
 			DefaultScheme: d.DefaultScheme,
 			Capabilities:  templateCapabilities(d),
@@ -71,17 +71,6 @@ func LoadTemplateCatalog() TemplateCatalog {
 		Templates: LoadTemplates(),
 		MultiKind: app.PrimaryMultiKind(),
 	}
-}
-
-func publicFields(fields []app.Field) []app.Field {
-	out := make([]app.Field, 0, len(fields))
-	for _, f := range fields {
-		if f.Internal {
-			continue
-		}
-		out = append(out, f)
-	}
-	return out
 }
 
 func templateCapabilities(d app.Descriptor) TemplateCapabilities {
@@ -120,7 +109,7 @@ func buildExample(d app.Descriptor) string {
 		}
 	} else {
 		tr := make(map[string]interface{})
-		for _, f := range publicFields(d.Fields) {
+		for _, f := range d.PanelFields() {
 			var val interface{}
 			switch f.Type {
 			case app.FieldTypeText:

@@ -121,13 +121,22 @@ function closeSidebar() {
   document.addEventListener('visibilitychange', () => { if (!document.hidden) pollFleetLive(); });
 })();
 
+// formatBytes renders a byte count with an automatic unit: B, KB, MB, GB, TB.
+// Two decimals are used from MB upwards so a 25 GB disk does not read as
+// "25048 MB", while small values stay compact.
 function formatBytes(bytes) {
-  if (bytes === 0) return '0B';
+  const n = Math.max(0, Number(bytes) || 0);
+  if (n < 1024) return Math.round(n) + ' B';
   const k = 1024;
-  const sizes = ['B', 'KB', 'MB', 'GB', 'TB'];
-  const i = Math.floor(Math.log(bytes) / Math.log(k));
-  const val = bytes / Math.pow(k, i);
-  return (val >= 10 ? Math.round(val) : parseFloat(val.toFixed(1))) + sizes[i];
+  const sizes = ['KB', 'MB', 'GB', 'TB'];
+  let index = 0;
+  let value = n / k;
+  while (value >= k && index < sizes.length - 1) {
+    value /= k;
+    index += 1;
+  }
+  const digits = index >= 1 ? 2 : 1;
+  return value.toFixed(digits) + ' ' + sizes[index];
 }
 
 /* Human readable throughput for the live "Online • 1.2 MB/s" badge and the
@@ -554,17 +563,56 @@ function jsonArg(value) { return escAttr(JSON.stringify(value)); }
 
 async function loadGeoRules(silent = false) {
   try {
-    const [rules, sources, nodes] = await Promise.all([
-      api('/api/rules'), api('/api/georules'), api('/api/nodes')
+    const [rules, sources, nodes, catalog] = await Promise.all([
+      api('/api/rules'), api('/api/georules'), api('/api/nodes'), api('/api/catalog').catch(() => null)
     ]);
     geoState.rules = rules || [];
     geoState.sources = sources || [];
     geoState.exits = (nodes || []).filter(node => node.is_exit);
+    geoState.catalog = catalog || null;
     geoState.loaded = true;
     renderGeoRules();
+    renderCatalogState();
   } catch (e) {
     if (!silent) toast(e.message, 'error');
   }
+}
+
+// geoRuleCount prefers the engine-reported count: a compiled profile lists its
+// rules only as a number, while a text profile also has a Lines array.
+function geoRuleCount(rule) {
+  if (typeof rule.count === 'number' && rule.count > 0) return rule.count;
+  if (Array.isArray(rule.lines) && rule.lines.length) return rule.lines.length;
+  return 0;
+}
+
+// renderCatalogState shows where geosite.dat/geoip.dat come from and how big the
+// compiled artifacts are. Nothing about specific countries or categories is
+// hard-coded: the operator supplies URLs and rule text.
+function renderCatalogState() {
+  const root = document.getElementById('catalog-state');
+  if (!root) return;
+  const state = geoState.catalog;
+  if (!state) {
+    root.innerHTML = '';
+    return;
+  }
+  const rows = [
+    ['site', state.site_url, state.site_bytes],
+    ['ip', state.ip_url, state.ip_bytes],
+  ];
+  root.innerHTML = rows.map(([kind, url, bytes]) => {
+    const err = kind === 'site' ? state.site_error : state.ip_error;
+    const size = bytes ? formatBytes(bytes) : t('rules.catalogMissing');
+    return `<div class="catalog-row">
+      <span class="material-symbols-rounded">database</span>
+      <div class="catalog-row__text">
+        <div class="catalog-row__name">${esc(kind === 'site' ? 'geosite.dat' : 'geoip.dat')}</div>
+        <div class="hint">${esc(url || '')} · ${esc(size)}</div>
+      </div>
+      ${err ? `<span class="catalog-row__error" title="${escAttr(err)}">${esc(t('rules.catalogError'))}</span>` : ''}
+    </div>`;
+  }).join('') + `<div class="hint">${esc(t('rules.catalogCompiled').replace('{bytes}', formatBytes(state.artifact_bytes || 0)))}</div>`;
 }
 
 function geoSourceFor(name) {
@@ -617,15 +665,16 @@ function renderGeoRules() {
       <div class="geo-rule__main">
         <div>
           <div class="geo-rule__name">${esc(rule.name)}</div>
-          <div class="hint">${esc(t('rules.cidrCount').replace('{count}', (rule.cidrs || []).length))}</div>
+          <div class="hint">${esc(t('rules.ruleCount').replace('{count}', geoRuleCount(rule)))}</div>
         </div>
         <div class="geo-rule__actions">
           <label class="switch">
             <input type="checkbox" ${rule.enabled ? 'checked' : ''} onchange="toggleGeoRule(${nameArg}, this.checked)">
             <span class="slider"></span>
           </label>
-          ${source ? `<button class="btn btn--tonal btn--compact" type="button" onclick="refreshGeoRuleSource(${nameArg})">
-            <span class="material-symbols-rounded">refresh</span>${esc(t('rules.refreshNow'))}</button>` : ''}
+          <button class="btn btn--tonal btn--compact" type="button" onclick="openEditGeoRuleModal(${nameArg})">
+            <span class="material-symbols-rounded">edit</span>${esc(t('rules.edit'))}
+          </button>
           <button class="icon-btn icon-btn--danger" type="button" title="${esc(t('actions.delete'))}" onclick="deleteGeoRule(${nameArg})">
             <span class="material-symbols-rounded">delete</span>
           </button>
@@ -636,7 +685,7 @@ function renderGeoRules() {
         ${geoExitGrid(rule.exit_node_ids || [], rule.name)}
         <span class="hint">${esc(t('rules.exitNodesHint'))}</span>
       </div>
-      ${source ? geoSourceMeta(source) : `<div class="hint">${esc(t('rules.manualHint'))}</div>`}
+      ${source ? geoSourceMeta(source) : ''}
     </article>`;
   }).join('');
 }
@@ -684,21 +733,6 @@ async function deleteGeoRule(name) {
   } catch (e) { toast(e.message, 'error'); }
 }
 
-async function refreshGeoRuleSource(name) {
-  try {
-    await api(`/api/georules/${encodeURIComponent(name)}/refresh`, { method: 'POST' });
-    toast(t('rules.refreshed'), 'success');
-    await loadGeoRules(true);
-  } catch (e) { toast(e.message, 'error'); }
-}
-
-async function applyGeoRules() {
-  try {
-    const res = await api('/api/rules/apply', { method: 'POST' });
-    toast(res.restarted ? t('rules.applied') : t('rules.appliedOffline'));
-  } catch (e) { toast(e.message, 'error'); }
-}
-
 function bindDraftExitChecks(onChange) {
   const root = document.querySelector('.modal__body');
   if (!root) return;
@@ -727,7 +761,7 @@ function draftExitGrid(exitIDs) {
 
 function openAddGeoRuleModal() {
   let name = '';
-  let cidrs = '';
+  let rules = '';
   let exitIDs = [];
   const dialog = openModal({
     title: t('rules.newTitle'),
@@ -736,16 +770,22 @@ function openAddGeoRuleModal() {
       { label: t('actions.create'), kind: 'filled', onClick: async () => {
           if (!name.trim()) return toast(t('rules.nameRequired'), 'error');
           try {
-            await api('/api/rules', {
+            const res = await api('/api/rules', {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
               body: JSON.stringify({
                 name: name.trim(),
-                cidrs: cidrs.split(/\r?\n/).map(s => s.trim()).filter(Boolean),
+                text: rules.split(/\r?\n/).map(s => s.trim()).filter(Boolean).join('\n'),
                 exit_node_ids: exitIDs
               })
             });
-            toast(t('rules.created'), 'success');
+            if (res && res.compile_error) {
+              toast(t('rules.compileError').replace('{error}', res.compile_error), 'error');
+            } else if (res && res.artifact_bytes) {
+              toast(t('rules.compiled').replace('{bytes}', formatBytes(res.artifact_bytes)), 'success');
+            } else {
+              toast(t('rules.created'), 'success');
+            }
             closeModal();
             await loadGeoRules(true);
           } catch (e) { toast(e.message, 'error'); }
@@ -760,8 +800,9 @@ function openAddGeoRuleModal() {
         <input type="text" id="r-name" placeholder="${escAttr(t('rules.namePlaceholder'))}" value="${escAttr(name)}">
       </div>
       <div class="field">
-        <label>${esc(t('rules.cidrs'))}</label>
-        <textarea id="r-cidrs" placeholder="${escAttr(t('rules.cidrsPlaceholder'))}">${esc(cidrs)}</textarea>
+        <label>${esc(t('rules.text'))}</label>
+        <textarea id="r-rules" class="rules-textarea" placeholder="${escAttr(t('rules.textPlaceholder'))}">${esc(rules)}</textarea>
+        <span class="hint">${esc(t('rules.textHint'))}</span>
       </div>
       <div class="field">
         <label>${esc(t('rules.exitNodes'))}</label>
@@ -770,32 +811,39 @@ function openAddGeoRuleModal() {
       </div>
     </div>`);
   document.getElementById('r-name').addEventListener('input', e => { name = e.target.value; });
-  document.getElementById('r-cidrs').addEventListener('input', e => { cidrs = e.target.value; });
+  document.getElementById('r-rules').addEventListener('input', e => { rules = e.target.value; });
   bindDraftExitChecks(value => { exitIDs = value; });
 }
 
-function openImportGeoRuleModal() {
-  let name = '';
-  let url = '';
-  let interval = 0;
-  let exitIDs = [];
+// openEditGeoRuleModal edits an existing profile in place. The name is fixed
+// because it is the artifact and exit-binding key; everything else (text and
+// bindings) is editable and recompiled on save.
+function openEditGeoRuleModal(name) {
+  const rule = geoState.rules.find(item => item.name === name);
+  if (!rule) return toast(t('rules.notFound'), 'error');
+  let rules = (rule.lines && rule.lines.length ? rule.lines : []).join('\n');
+  let exitIDs = (rule.exit_node_ids || []).slice();
   const dialog = openModal({
-    title: t('rules.importTitle'),
+    title: t('rules.editTitle'),
     actions: [
       { label: t('actions.cancel'), kind: 'text', onClick: closeModal },
-      { label: t('rules.import'), kind: 'filled', onClick: async () => {
-          if (!name.trim()) return toast(t('rules.nameRequired'), 'error');
-          if (!url.trim()) return toast(t('rules.urlRequired'), 'error');
+      { label: t('actions.save'), kind: 'filled', onClick: async () => {
           try {
-            const res = await api('/api/georules/import-url', {
-              method: 'POST',
+            const res = await api(`/api/rules/${encodeURIComponent(name)}`, {
+              method: 'PUT',
               headers: { 'Content-Type': 'application/json' },
               body: JSON.stringify({
-                name: name.trim(), url: url.trim(),
-                update_interval_minutes: interval, exit_node_ids: exitIDs
+                text: rules.split(/\r?\n/).map(s => s.trim()).filter(Boolean).join('\n'),
+                exit_node_ids: exitIDs
               })
             });
-            toast(t('rules.imported').replace('{count}', res.rules || 0), 'success');
+            if (res && res.compile_error) {
+              toast(t('rules.compileError').replace('{error}', res.compile_error), 'error');
+            } else if (res && res.artifact_bytes) {
+              toast(t('rules.saved').replace('{bytes}', formatBytes(res.artifact_bytes)), 'success');
+            } else {
+              toast(t('rules.savedShort'), 'success');
+            }
             closeModal();
             await loadGeoRules(true);
           } catch (e) { toast(e.message, 'error'); }
@@ -807,21 +855,13 @@ function openImportGeoRuleModal() {
     <div class="form-group">
       <div class="field">
         <label>${esc(t('rules.name'))}</label>
-        <input type="text" id="gr-name" placeholder="${escAttr(t('rules.namePlaceholder'))}" value="${escAttr(name)}">
+        <input type="text" id="r-name" value="${escAttr(name)}" disabled>
+        <span class="hint">${esc(t('rules.nameImmutable'))}</span>
       </div>
       <div class="field">
-        <label>${esc(t('rules.url'))}</label>
-        <input type="url" id="gr-url" placeholder="${escAttr(t('rules.urlPlaceholder'))}" value="${escAttr(url)}" spellcheck="false" autocomplete="off">
-        <span class="hint">${esc(t('rules.urlHint'))}</span>
-      </div>
-      <div class="field">
-        <label>${esc(t('rules.updateInterval'))}</label>
-        <select id="gr-interval">
-          <option value="0" selected>${esc(t('rules.intervalManual'))}</option>
-          <option value="60">${esc(t('rules.intervalHourly'))}</option>
-          <option value="360">${esc(t('rules.interval6h'))}</option>
-          <option value="1440">${esc(t('rules.interval24h'))}</option>
-        </select>
+        <label>${esc(t('rules.text'))}</label>
+        <textarea id="r-rules" class="rules-textarea" placeholder="${escAttr(t('rules.textPlaceholder'))}">${esc(rules)}</textarea>
+        <span class="hint">${esc(t('rules.textHint'))}</span>
       </div>
       <div class="field">
         <label>${esc(t('rules.exitNodes'))}</label>
@@ -829,13 +869,9 @@ function openImportGeoRuleModal() {
         <span class="hint">${esc(t('rules.exitNodesHint'))}</span>
       </div>
     </div>`);
-  document.getElementById('gr-name').addEventListener('input', e => { name = e.target.value; });
-  document.getElementById('gr-url').addEventListener('input', e => { url = e.target.value; });
-  document.getElementById('gr-interval').addEventListener('change', e => { interval = Number(e.target.value) || 0; });
+  document.getElementById('r-rules').addEventListener('input', e => { rules = e.target.value; });
   bindDraftExitChecks(value => { exitIDs = value; });
 }
-
-
 
 function geoIntervalLabel(minutes) {
   const value = Number(minutes) || 0;
@@ -1062,11 +1098,8 @@ function setupFleetTabs() {
   bind('btn-dashboard-refresh', () => loadPanel('dashboard'));
   bind('btn-refresh-routes', () => loadPanel('routes'));
   bind('btn-refresh-users', () => loadPanel('users'));
-  bind('btn-refresh-georules', () => loadPanel('georules', false, true));
   bind('btn-redeploy-all', fleetRedeployAll);
-  bind('btn-apply-georules', applyGeoRules);
   bind('btn-add-georule', openAddGeoRuleModal);
-  bind('btn-add-georule-url', openImportGeoRuleModal);
   bind('btn-add-node', () => openNodeModal(null, 'relay'));
   bind('btn-add-route', () => fleetAddRoute());
   bind('btn-add-user', () => openUserModal(null));
@@ -1552,6 +1585,9 @@ function renderDashboard() {
   }
   const deleteDomainBtn = document.getElementById('btn-delete-domain');
   if (deleteDomainBtn) deleteDomainBtn.classList.toggle('hidden', !hasDomain);
+  // The copy button only makes sense when there is an address to copy.
+  const copyDomainBtn = document.getElementById('btn-copy-domain');
+  if (copyDomainBtn) copyDomainBtn.classList.toggle('hidden', !publicURL);
 
   const stats = document.getElementById('dashboard-stats');
   if (stats) {
@@ -1619,6 +1655,21 @@ function renderDashboard() {
         <tbody>${rows}</tbody>
       </table></div>`;
     }
+  }
+}
+
+// copySubscriptionDomain copies the subscription base URL shown on the card.
+async function copySubscriptionDomain() {
+  const settings = fleet.settings || {};
+  const override = (settings.public_url || '').trim();
+  const domain = (settings.public_domain || '').trim();
+  const url = override || (domain ? 'https://' + domain : '');
+  if (!url) return toast(t('dashboard.domainMissing'), 'error');
+  try {
+    await copyToClipboard(url);
+    toast(t('toast.copied'), 'success');
+  } catch {
+    toast(t('toast.copyFailed'), 'error');
   }
 }
 

@@ -1,7 +1,6 @@
 package yandex_telemost_squares
 
 import (
-	"context"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -104,7 +103,6 @@ func init() {
 		DecodeURL: telemost.DecodeURL,
 		EncodeURL: telemost.EncodeURL,
 		Validate:  validate,
-		Build:     build,
 
 		NormalizeRouteTransport: normalizeRouteTransport,
 		ClientTransport:         clientTransport,
@@ -119,16 +117,14 @@ type MediaRuntime = meet.Runtime
 
 var newMediaRuntime = meet.DefaultRuntime
 
-func build(
-	ctx context.Context,
+func buildOptions(
 	s *app.Settings,
-	role string,
 	logger logging.ContextLogger,
 	eff app.Values,
-) (*app.BuildResult, error) {
+) (meet.BuildOptions, error) {
 	palette, err := framing.NewPalette(eff.Int("squares_bits_per_cell", 0))
 	if err != nil {
-		return nil, fmt.Errorf("%s: palette: %w", kind, err)
+		return meet.BuildOptions{}, fmt.Errorf("%s: palette: %w", kind, err)
 	}
 	cellSize := eff.Int("squares_cell_size", 0)
 	cols := eff.Int("squares_cols", 0)
@@ -140,13 +136,12 @@ func build(
 	grid := framing.Grid{CellSize: cellSize, Cols: cols, Rows: rows}
 	width, height, _, _, _, err := grid.DeriveLayout(palette)
 	if err != nil {
-		return nil, err
+		return meet.BuildOptions{}, err
 	}
 
-	return meet.Build(ctx, meet.BuildOptions{
+	return meet.BuildOptions{
 		Kind:     kind,
 		Settings: s,
-		Role:     role,
 		Logger:   logger,
 		Eff:      eff,
 		Runtime:  newMediaRuntime,
@@ -179,7 +174,7 @@ func build(
 			FECDataShards:   10,
 			FECParityShards: 3,
 		},
-	})
+	}, nil
 }
 
 func normalizeRouteTransport(raw json.RawMessage) (json.RawMessage, error) {

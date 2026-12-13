@@ -35,7 +35,7 @@ func init() {
 	}
 
 	err := app.RegisterDescriptor(app.Descriptor{
-		Kind:        "silo",
+		Kind:        kind,
 		DisplayName: "Silo S3",
 		Engine:      "sobj",
 		Description: "Tunnel over Silo object storage",
@@ -91,7 +91,6 @@ func init() {
 		EncodeURL: encodeURL,
 		DecodeURL: decodeURL,
 		Validate:  validate,
-		Build:     build,
 
 		Aliases:                 []string{"silo"},
 		BuildSubscriptionConfig: buildSubscriptionConfig,
@@ -126,24 +125,18 @@ func wrapServerPipeForUser(inner transport.Pipe, password, userID string, resolv
 	}, logger)
 }
 
-func build(
-	ctx context.Context,
-	s *app.Settings,
-	role string,
-	logger logging.ContextLogger,
-	eff app.Values,
-) (*app.BuildResult, error) {
+func resolveBuild(ctx context.Context, s *app.Settings, logger logging.ContextLogger) (Config, string, []string, error) {
 	cfg := DefaultConfig()
 	if data := s.TransportData(); len(data) > 0 {
 		if err := json.Unmarshal(data, &cfg); err != nil {
-			return nil, err
+			return cfg, "", nil, err
 		}
 	}
 	if cfg.UserID == "" {
 		cfg.UserID = s.UserID
 	}
 	if err := cfg.Validate(); err != nil {
-		return nil, err
+		return cfg, "", nil, err
 	}
 
 	password := s.EncryptionPassword
@@ -154,7 +147,7 @@ func build(
 		logger.Debug("silo: settings encryption password overrides the legacy transport field")
 	}
 	if strings.TrimSpace(password) == "" {
-		return nil, errors.New("silo: encryption_password is required")
+		return cfg, "", nil, errors.New("silo: encryption_password is required")
 	}
 
 	host := cfg.Endpoint
@@ -167,8 +160,45 @@ func build(
 		bypass = append(bypass, host)
 		bypass = append(bypass, netdial.ResolveIPv4(ctx, host)...)
 	}
+	return cfg, password, bypass, nil
+}
 
-	if role == "server" && cfg.Multiuser {
+func buildClient(
+	s *app.Settings,
+	cfg Config,
+	password string,
+	logger logging.ContextLogger,
+	bypass []string,
+) (*app.BuildResult, error) {
+	pipe, err := NewPipe(&cfg, app.RoleClient, logger)
+	if err != nil {
+		return nil, err
+	}
+	secured, err := wrapEncryptionForUser(pipe, password, app.RoleClient, cfg.UserID, logger)
+	if err != nil {
+		return nil, fmt.Errorf("silo: wrap encryption: %w", err)
+	}
+	if password != "" {
+		logger.Info("silo: XChaCha20-Poly1305 encryption enabled")
+	}
+	logger.Info("silo: ready (endpoint=", cfg.Endpoint, ", bucket=", cfg.Bucket,
+		", role=", app.RoleClient, ", user=", cfg.UserID, ")")
+
+	return &app.BuildResult{
+		Transport:   transport.NewAsyncStart(newTransport(secured)),
+		BypassHosts: bypass,
+	}, nil
+}
+
+func buildServer(
+	s *app.Settings,
+	cfg Config,
+	password string,
+	logger logging.ContextLogger,
+	eff app.Values,
+	bypass []string,
+) (*app.BuildResult, error) {
+	if cfg.Multiuser {
 		registry, err := buildUserRegistry(cfg.Users)
 		if err != nil {
 			return nil, err
@@ -191,23 +221,19 @@ func build(
 		}, nil
 	}
 
-	pipe, err := NewPipe(&cfg, role, logger)
+	pipe, err := NewPipe(&cfg, app.RoleServer, logger)
 	if err != nil {
 		return nil, err
 	}
-
-	var secured transport.Pipe = pipe
-	wrapped, err := wrapEncryptionForUser(pipe, password, role, cfg.UserID, logger)
+	secured, err := wrapEncryptionForUser(pipe, password, app.RoleServer, cfg.UserID, logger)
 	if err != nil {
 		return nil, fmt.Errorf("silo: wrap encryption: %w", err)
 	}
-	secured = wrapped
 	if password != "" {
 		logger.Info("silo: XChaCha20-Poly1305 encryption enabled")
 	}
-
 	logger.Info("silo: ready (endpoint=", cfg.Endpoint, ", bucket=", cfg.Bucket,
-		", role=", role, ", user=", cfg.UserID, ")")
+		", role=", app.RoleServer, ", user=", cfg.UserID, ")")
 
 	return &app.BuildResult{
 		Transport:   transport.NewAsyncStart(newTransport(secured)),

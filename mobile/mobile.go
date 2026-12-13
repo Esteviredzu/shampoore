@@ -6,11 +6,14 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/Esteviredzu/shampoore/internal/app"
+	"github.com/Esteviredzu/shampoore/internal/dnsproxy"
 	"github.com/Esteviredzu/shampoore/internal/geofilter"
 	"github.com/Esteviredzu/shampoore/internal/idle"
 	"github.com/Esteviredzu/shampoore/internal/logging"
@@ -20,7 +23,7 @@ import (
 	"github.com/Esteviredzu/shampoore/internal/socks5"
 	"github.com/Esteviredzu/shampoore/internal/transport"
 
-	_ "github.com/Esteviredzu/shampoore/internal/transport/all"
+	_ "github.com/Esteviredzu/shampoore/internal/transport/all/client"
 )
 
 const (
@@ -137,7 +140,8 @@ func InitRules(dir string) {
 	filterMu.Lock()
 	rulesDirPath = dir
 	if globalFilter == nil {
-		globalFilter = geofilter.NewFilter(geofilter.ActionBypass)
+
+		globalFilter = geofilter.NewFilter(geofilter.ActionProxy)
 	}
 	filter := globalFilter
 	filterMu.Unlock()
@@ -306,6 +310,7 @@ type clientSession struct {
 	rt         *app.Runtime
 	mux        multiplexing.StreamMultiplexer
 	detachMux  multiplexing.StreamMultiplexer
+	dnsHandler *dnsproxy.Handler
 	muxDone    <-chan struct{}
 	healthCtl  *healthController
 	tunMode    bool
@@ -493,6 +498,7 @@ func startLocked(parent context.Context, rootCancel context.CancelFunc, sessionD
 
 	var tunDone <-chan error
 	var detachMux multiplexing.StreamMultiplexer
+	var dnsHandler *dnsproxy.Handler
 	var newHealthCtl *healthController
 	tunCh := make(chan error, 1)
 
@@ -520,6 +526,8 @@ func startLocked(parent context.Context, rootCancel context.CancelFunc, sessionD
 
 		runtime.AttachMuxForTUN(tunMux)
 		runtime.AttachFilterForTUN(filter)
+
+		dnsHandler = runtime.AttachDNSForTUN(filter, tunMux, runtime.DNSSettingsFrom(s))
 		stopped, err := startTUNFD(ctx, vpnFD, vpnMTU)
 		if err != nil {
 			runtime.DetachMuxForTUN(tunMux)
@@ -567,6 +575,7 @@ func startLocked(parent context.Context, rootCancel context.CancelFunc, sessionD
 		rt:         rt,
 		mux:        mux,
 		detachMux:  detachMux,
+		dnsHandler: dnsHandler,
 		muxDone:    muxDone,
 		healthCtl:  newHealthCtl,
 		tunMode:    mode == runTUN,
@@ -701,6 +710,7 @@ loop:
 	}
 
 	cleanupRuntime(gen, rt, mux, detachMux, sess.tunStopped)
+	runtime.DetachDNSForTUN(sess.dnsHandler)
 	if healthDone != nil {
 		select {
 		case <-healthDone:
@@ -1009,44 +1019,38 @@ func GetStats() string {
 	return string(data)
 }
 
-type TransportField struct {
-	Key         string `json:"key"`
-	Label       string `json:"label"`
-	Placeholder string `json:"placeholder,omitempty"`
-	Hint        string `json:"hint,omitempty"`
-	Type        string `json:"type"`
-	Required    bool   `json:"required,omitempty"`
-}
-
 type TransportSchema struct {
-	Kind        string           `json:"kind"`
-	DisplayName string           `json:"display_name"`
-	Description string           `json:"description,omitempty"`
-	Fields      []TransportField `json:"fields"`
+	Kind          string      `json:"kind"`
+	DisplayName   string      `json:"display_name"`
+	Description   string      `json:"description,omitempty"`
+	Engine        string      `json:"engine,omitempty"`
+	EngineDisplay string      `json:"engine_display_name,omitempty"`
+	DomainField   string      `json:"domain_field,omitempty"`
+	DefaultScheme string      `json:"default_scheme,omitempty"`
+	Fields        []app.Field `json:"fields"`
 }
 
 func GetTransportSchemas() string {
 	descs := app.AllDescriptors()
 	schemas := make([]TransportSchema, 0, len(descs))
 	for _, d := range descs {
-		fields := make([]TransportField, 0, len(d.Fields))
-		for _, f := range d.Fields {
-			fields = append(fields, TransportField{
-				Key:         f.Key,
-				Label:       f.Label,
-				Placeholder: f.Placeholder,
-				Hint:        f.Hint,
-				Type:        string(f.Type),
-				Required:    f.Required,
-			})
-		}
+		engine := strings.TrimSpace(d.Engine)
 		schemas = append(schemas, TransportSchema{
-			Kind:        d.Kind,
-			DisplayName: d.DisplayName,
-			Description: d.Description,
-			Fields:      fields,
+			Kind:          d.Kind,
+			DisplayName:   d.DisplayName,
+			Description:   d.Description,
+			Engine:        engine,
+			EngineDisplay: app.EngineName(engine),
+			DomainField:   d.DomainField,
+			DefaultScheme: d.DefaultScheme,
+			Fields:        d.ClientFields(),
 		})
 	}
-	data, _ := json.Marshal(schemas)
+	sort.Slice(schemas, func(i, j int) bool { return schemas[i].Kind < schemas[j].Kind })
+	data, err := json.Marshal(schemas)
+	if err != nil {
+		log.Printf("mobile: marshal transport schemas: %v", err)
+		return "[]"
+	}
 	return string(data)
 }

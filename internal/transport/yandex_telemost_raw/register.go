@@ -1,7 +1,6 @@
 package yandex_telemost_raw
 
 import (
-	"context"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -101,7 +100,6 @@ func init() {
 		DecodeURL: telemost.DecodeURL,
 		EncodeURL: telemost.EncodeURL,
 		Validate:  validate,
-		Build:     build,
 
 		NormalizeRouteTransport: normalizeRouteTransport,
 		ClientTransport:         clientTransport,
@@ -116,17 +114,14 @@ type MediaRuntime = meet.Runtime
 
 var newMediaRuntime = meet.DefaultRuntime
 
-func build(
-	ctx context.Context,
+func buildOptions(
 	s *app.Settings,
-	role string,
 	logger logging.ContextLogger,
 	eff app.Values,
-) (*app.BuildResult, error) {
-	return meet.Build(ctx, meet.BuildOptions{
+) meet.BuildOptions {
+	return meet.BuildOptions{
 		Kind:     kind,
 		Settings: s,
-		Role:     role,
 		Logger:   logger,
 		Eff:      eff,
 		Runtime:  newMediaRuntime,
@@ -151,7 +146,7 @@ func build(
 			FECDataShards:   10,
 			FECParityShards: 3,
 		},
-	})
+	}
 }
 
 func normalizeRouteTransport(raw json.RawMessage) (json.RawMessage, error) {

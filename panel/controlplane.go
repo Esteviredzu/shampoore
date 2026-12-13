@@ -55,6 +55,9 @@ func (a *API) registerControlPlane(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/georules/{name}/refresh", a.refreshGeoRule)
 	mux.HandleFunc("PUT /api/georules/{name}/nodes", a.updateGeoRuleNodes)
 	mux.HandleFunc("DELETE /api/georules/{name}", a.deleteRule)
+	mux.HandleFunc("GET /api/catalog", a.getCatalog)
+	mux.HandleFunc("PUT /api/catalog", a.updateCatalog)
+	mux.HandleFunc("POST /api/catalog/refresh", a.refreshCatalog)
 }
 
 func (a *API) registerSystemRoutes(mux *http.ServeMux) {

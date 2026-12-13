@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
 	"strconv"
 	"strings"
 	"sync"
@@ -105,7 +106,7 @@ func (s *LocalServer) SetGeoFilter(filter *geofilter.Filter, blockUnknown bool) 
 	s.cfgMu.Unlock()
 }
 
-func (s *LocalServer) routeFor(ip net.IP) (bypass bool, block bool) {
+func (s *LocalServer) route(host string, ip net.IP) (bypass bool, block bool) {
 	s.cfgMu.RLock()
 	filter := s.filter
 	blockUnknown := s.blockUnknown
@@ -113,8 +114,9 @@ func (s *LocalServer) routeFor(ip net.IP) (bypass bool, block bool) {
 	if filter == nil {
 		return false, false
 	}
-	if action, ok := filter.MatchAction(ip); ok {
-		if action == geofilter.ActionBypass {
+	decision := filter.Decide(geofilter.Query{Host: host, Addr: addrFromIP(ip)})
+	if decision.Matched {
+		if decision.Action == geofilter.ActionBypass {
 			return true, false
 		}
 		return false, true
@@ -123,6 +125,17 @@ func (s *LocalServer) routeFor(ip net.IP) (bypass bool, block bool) {
 		return false, true
 	}
 	return false, false
+}
+
+func addrFromIP(ip net.IP) netip.Addr {
+	if ip == nil {
+		return netip.Addr{}
+	}
+	addr, ok := netip.AddrFromSlice(ip)
+	if !ok {
+		return netip.Addr{}
+	}
+	return addr.Unmap()
 }
 
 func (s *LocalServer) handshakeDeadline() time.Duration {
@@ -227,14 +240,27 @@ func (s *LocalServer) handle(ctx context.Context, conn net.Conn) {
 		return
 	}
 
-	ip, host, ok := s.destinationIP(conn, host)
-	if !ok {
+	bypass, block := s.route(host, nil)
+	if block {
+		s.logger.Warn("socks5: blocked destination by rule: ", host)
+		s.sendReply(conn, repConnectionNotAllowed)
+		return
+	}
+	if bypass {
+		s.logger.Info("socks5: bypassing tunnel for ", host)
+		s.handleDirect(ctx, conn, host, port)
 		return
 	}
 
-	bypass, block := s.routeFor(ip)
+	ip, dialHost, ok := s.destinationIP(conn, host)
+	if !ok {
+		return
+	}
+	host = dialHost
+
+	bypass, block = s.route(host, ip)
 	if block {
-		s.logger.Warn("socks5: blocked destination by GeoIP filter: ", host)
+		s.logger.Warn("socks5: blocked destination by rule: ", host)
 		s.sendReply(conn, repConnectionNotAllowed)
 		return
 	}

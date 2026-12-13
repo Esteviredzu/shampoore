@@ -21,7 +21,7 @@ import (
 	"github.com/Esteviredzu/shampoore/panel"
 	"golang.org/x/crypto/ssh"
 
-	_ "github.com/Esteviredzu/shampoore/internal/transport/all"
+	_ "github.com/Esteviredzu/shampoore/internal/transport/all/metadata"
 )
 
 func main() {

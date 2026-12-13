@@ -16,12 +16,13 @@ import (
 	"github.com/Esteviredzu/shampoore/internal/logging"
 	"github.com/Esteviredzu/shampoore/internal/net/utlsdial"
 	"github.com/Esteviredzu/shampoore/internal/netdial"
-	"github.com/Esteviredzu/shampoore/internal/transport"
 	"github.com/Esteviredzu/shampoore/internal/wsshape"
 )
 
 const (
 	defaultRoom = "tunnel-1"
+
+	kind = "raw_ws"
 )
 
 var defaults = func() app.Values {
@@ -235,7 +236,6 @@ func init() {
 		DecodeURL: decodeURL,
 		EncodeURL: encodeURL,
 		Validate:  validate,
-		Build:     build,
 
 		FinalizeRoute: finalizeRoute,
 
@@ -379,10 +379,21 @@ func build(
 	logger logging.ContextLogger,
 	eff app.Values,
 ) (*app.BuildResult, error) {
+	cfg, wsURL, bypass, err := resolveBuild(ctx, s)
+	if err != nil {
+		return nil, err
+	}
+	if role == app.RoleServer {
+		return buildServer(s, cfg, logger, eff, bypass)
+	}
+	return buildClient(s, cfg, wsURL, logger, bypass)
+}
+
+func resolveBuild(ctx context.Context, s *app.Settings) (Config, string, []string, error) {
 	var cfg Config
 	if data := s.TransportData(); len(data) > 0 {
 		if err := json.Unmarshal(data, &cfg); err != nil {
-			return nil, err
+			return cfg, "", nil, err
 		}
 	}
 	applyShapeOverrides(&cfg, s.Advanced)
@@ -394,10 +405,10 @@ func build(
 	}
 
 	if cfg.ServerURL == "" || cfg.Room == "" || cfg.Password == "" {
-		return nil, errors.New("raw_ws: server_url, room and password are required")
+		return cfg, "", nil, errors.New("raw_ws: server_url, room and password are required")
 	}
 	if err := validateSecureServerURL(cfg.ServerURL, cfg.AllowInsecureWS); err != nil {
-		return nil, err
+		return cfg, "", nil, err
 	}
 	if cfg.UserID == "" {
 		cfg.UserID = s.UserID
@@ -405,14 +416,14 @@ func build(
 	if cfg.UserID != "" {
 		normalized, err := auth.NormalizeUserID(cfg.UserID)
 		if err != nil {
-			return nil, fmt.Errorf("raw_ws: %w", err)
+			return cfg, "", nil, fmt.Errorf("raw_ws: %w", err)
 		}
 		cfg.UserID = normalized
 	}
 
 	wsURL, err := buildWSURL(cfg.ServerURL, roomForUser(cfg.Room, cfg.UserID))
 	if err != nil {
-		return nil, err
+		return cfg, "", nil, err
 	}
 
 	bypass := []string{}
@@ -420,19 +431,49 @@ func build(
 		bypass = append(bypass, u.Hostname())
 		bypass = append(bypass, netdial.ResolveIPv4(ctx, u.Hostname())...)
 	}
+	return cfg, wsURL, bypass, nil
+}
 
-	var registry *auth.UserRegistry
-	if role == "server" {
-		if strings.TrimSpace(s.EncryptionPassword) == "" {
-			return nil, errors.New("raw_ws: server encryption_password is required")
-		}
-		registry, err = buildUserRegistry(cfg.Users)
-		if err != nil {
-			return nil, err
-		}
+func buildClient(
+	s *app.Settings,
+	cfg Config,
+	wsURL string,
+	logger logging.ContextLogger,
+	bypass []string,
+) (*app.BuildResult, error) {
+	t := newTransport(cfg, logger)
+	secured, err := security.WrapClientTransport(t, s.EncryptionPassword, cfg.UserID, logger)
+	if err != nil {
+		return nil, fmt.Errorf("raw_ws: wrap encryption: %w", err)
+	}
+	if strings.TrimSpace(s.EncryptionPassword) != "" {
+		logger.Info("raw_ws: XChaCha20-Poly1305 encryption enabled")
+	}
+	logger.Info("raw_ws: ready (url=", wsURL, " max_msg=", secured.MaxMessageSize(),
+		" batch=", cfg.Batch, " padding=", cfg.Padding, " user=", cfg.UserID, ")")
+
+	return &app.BuildResult{
+		Transport:   secured,
+		BypassHosts: bypass,
+	}, nil
+}
+
+func buildServer(
+	s *app.Settings,
+	cfg Config,
+	logger logging.ContextLogger,
+	eff app.Values,
+	bypass []string,
+) (*app.BuildResult, error) {
+	if strings.TrimSpace(s.EncryptionPassword) == "" {
+		return nil, errors.New("raw_ws: server encryption_password is required")
+	}
+	registry, err := buildUserRegistry(cfg.Users)
+	if err != nil {
+		return nil, err
 	}
 
-	if role == "server" && cfg.Multiuser {
+	if cfg.Multiuser {
 		srv := newMultiServer(cfg, logger, registry, app.Values{
 			"mux_flush_ms":        eff.Int("mux_flush_ms", 20),
 			"mux_flush_threshold": eff.Int("mux_flush_threshold", 12000),
@@ -449,35 +490,26 @@ func build(
 	}
 
 	t := newTransport(cfg, logger)
-	var tr transport.Transport = t
-	if role == "server" {
-		resolver := auth.NewRegistryPasswordResolver(registry, s.EncryptionPassword)
-		secured, err := security.WrapServerTransport(t, security.ServerWrapOptions{
-			Password:         s.EncryptionPassword,
-			UserID:           cfg.UserID,
-			ResolvePassword:  resolver,
-			RequireHandshake: len(cfg.Users) > 0,
-		}, logger)
-		if err != nil {
-			return nil, fmt.Errorf("raw_ws: wrap encryption: %w", err)
-		}
-		tr = secured
-	} else {
-		secured, err := security.WrapClientTransport(t, s.EncryptionPassword, cfg.UserID, logger)
-		if err != nil {
-			return nil, fmt.Errorf("raw_ws: wrap encryption: %w", err)
-		}
-		tr = secured
+	resolver := auth.NewRegistryPasswordResolver(registry, s.EncryptionPassword)
+	secured, err := security.WrapServerTransport(t, security.ServerWrapOptions{
+		Password:         s.EncryptionPassword,
+		UserID:           cfg.UserID,
+		ResolvePassword:  resolver,
+		RequireHandshake: len(cfg.Users) > 0,
+	}, logger)
+	if err != nil {
+		return nil, fmt.Errorf("raw_ws: wrap encryption: %w", err)
 	}
 	if strings.TrimSpace(s.EncryptionPassword) != "" {
 		logger.Info("raw_ws: XChaCha20-Poly1305 encryption enabled")
 	}
-	logger.Info("raw_ws: ready (url=", wsURL, " max_msg=", tr.MaxMessageSize(),
+	logger.Info("raw_ws: ready (max_msg=", secured.MaxMessageSize(),
 		" batch=", cfg.Batch, " padding=", cfg.Padding, " user=", cfg.UserID, ")")
 
 	return &app.BuildResult{
-		Transport:   tr,
-		BypassHosts: bypass,
+		Transport:    secured,
+		UserRegistry: registry,
+		BypassHosts:  bypass,
 	}, nil
 }
 

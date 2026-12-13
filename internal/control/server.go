@@ -110,6 +110,11 @@ func (s *Server) dispatch(req Request) Response {
 		return ok(s.mgr.Usage())
 	case "active":
 		return ok(s.mgr.ActiveUserIDs())
+	case "reload-rules":
+		if err := s.mgr.ReloadRules(req.Content); err != nil {
+			return errResp(err.Error())
+		}
+		return ok(nil)
 	case "sync-users":
 		if req.Entry == nil {
 			return errResp("entry required")

@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -56,10 +57,13 @@ func (f *fakeStore) ListGeoRuleBindings(context.Context) (map[string][]int64, er
 }
 
 type fakeRemote struct {
-	commands []string
-	uploads  []File
-	dir      string
-	failOnce map[string]bool
+	commands    []string
+	uploads     []File
+	dirs        []string
+	dir         string
+	failOnce    map[string]bool
+	corruptHash bool
+	corruptSize bool
 }
 
 func (f *fakeRemote) Run(_ context.Context, cmd string) (string, error) {
@@ -73,6 +77,8 @@ func (f *fakeRemote) Run(_ context.Context, cmd string) (string, error) {
 		return "0\n", nil
 	case strings.HasPrefix(cmd, "sha256sum "):
 		return f.hashOutput(cmd), nil
+	case strings.Contains(cmd, "wc -c "):
+		return f.sizeOutput(cmd), nil
 	case strings.Contains(cmd, "docker --version"):
 		return "Docker version 27.0.0\n", nil
 	case strings.Contains(cmd, "compose version"):
@@ -83,6 +89,9 @@ func (f *fakeRemote) Run(_ context.Context, cmd string) (string, error) {
 }
 
 func (f *fakeRemote) hashOutput(cmd string) string {
+	if f.corruptHash {
+		return "deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef  bogus\n"
+	}
 	byName := make(map[string]File, len(f.uploads))
 	for _, file := range f.uploads {
 		byName[file.Name] = file
@@ -108,8 +117,38 @@ func (f *fakeRemote) hashOutput(cmd string) string {
 
 func (f *fakeRemote) Upload(_ context.Context, dir string, files []File, _ bool) error {
 	f.dir = dir
+	f.dirs = append(f.dirs, dir)
 	f.uploads = append(f.uploads, files...)
 	return nil
+}
+
+func stagedName(name string) string { return strings.TrimSuffix(name, ".tmp") }
+
+func (f *fakeRemote) uploadedDirs() []string { return f.dirs }
+
+func (f *fakeRemote) sizeOutput(cmd string) string {
+	byName := make(map[string]File, len(f.uploads))
+	for _, file := range f.uploads {
+		byName[file.Name] = file
+	}
+	var lines []string
+	var total int64
+	for _, token := range strings.Fields(strings.TrimPrefix(cmd, "wc -c ")) {
+		path := strings.Trim(token, "'")
+		name := strings.TrimPrefix(path, "/opt/shampoore/")
+		file, ok := byName[name]
+		if !ok {
+			continue
+		}
+		total += int64(len(file.Data))
+		size := len(file.Data)
+		if f.corruptSize {
+			size++
+		}
+		lines = append(lines, strconv.Itoa(size)+" "+path)
+	}
+	lines = append(lines, strconv.FormatInt(total, 10)+" total")
+	return strings.Join(lines, "\n") + "\n"
 }
 
 func (f *fakeRemote) Close() error { return nil }
@@ -211,12 +250,15 @@ func TestDeployNodeOverFakeSSH(t *testing.T) {
 	if !result.Success {
 		t.Fatalf("deploy failed: %+v", result)
 	}
-	if remote.dir != "/var/lib/shampoore" {
-		t.Fatalf("upload dir = %q", remote.dir)
+	if !commandContains(remote.dirs, "/var/lib/shampoore") {
+		t.Fatalf("config upload dir missing: %v", remote.dirs)
+	}
+	if !commandContains(remote.dirs, "/opt/shampoore") {
+		t.Fatalf("host upload dir missing: %v", remote.dirs)
 	}
 	joined := ""
 	for _, f := range remote.uploads {
-		joined += f.Name + "\n"
+		joined += stagedName(f.Name) + "\n"
 	}
 	for _, want := range []string{"docker-compose.yml", "agent.env", "configs/route-7.json", "bin/shampoore-server", "bin/shampoore-node-agent"} {
 		if !strings.Contains(joined, want) {
@@ -463,7 +505,7 @@ func TestDeployRelayUploadsAgentAndStartsHeartbeat(t *testing.T) {
 	}
 	uploads := make(map[string]string, len(remote.uploads))
 	for _, f := range remote.uploads {
-		uploads[f.Name] = string(f.Data)
+		uploads[stagedName(f.Name)] = string(f.Data)
 	}
 	for _, name := range []string{"bin/shampoore-relay", "bin/shampoore-node-agent", "agent.env", "docker-compose.yml"} {
 		if _, ok := uploads[name]; !ok {

@@ -178,12 +178,15 @@ func (m *routeManager) resolveBypass() []string {
 	if m.cfg.ConnectedIPs != nil {
 		hosts = append(hosts, m.cfg.ConnectedIPs()...)
 	}
-	for _, dns := range m.cfg.DNSServers {
-		host, _, err := net.SplitHostPort(dns)
-		if err != nil {
-			continue
+
+	if !m.cfg.InterceptDNS || !m.policy {
+		for _, dns := range m.cfg.DNSServers {
+			host, _, err := net.SplitHostPort(dns)
+			if err != nil {
+				continue
+			}
+			hosts = append(hosts, host)
 		}
-		hosts = append(hosts, host)
 	}
 	return resolveHosts(m.resolver, hosts)
 }

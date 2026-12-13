@@ -261,3 +261,59 @@ func TestRemoteHandlerRoutesUDPThroughExitUpstream(t *testing.T) {
 		t.Fatal("upstream did not relay any datagrams")
 	}
 }
+
+func TestHandleUDPStreamClosesAfterIdleTimeout(t *testing.T) {
+
+	pc, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pc.Close()
+	go func() {
+		buf := make([]byte, 2048)
+		for {
+			if _, _, rerr := pc.ReadFrom(buf); rerr != nil {
+				return
+			}
+		}
+	}()
+
+	host, portStr, err := net.SplitHostPort(pc.LocalAddr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	prevIdle := udpIdleTimeout
+	udpIdleTimeout = 150 * time.Millisecond
+	t.Cleanup(func() { udpIdleTimeout = prevIdle })
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	handler := NewRemoteHandler(ctx, &identityTestMux{user: "alice", exit: "exit-poland"}, testLogger{}, 4096, true)
+
+	client, server := net.Pipe()
+	stream := &netPipeStream{
+		conn: server,
+		id:   "udp-idle-stream",
+		meta: map[string]any{"host": host, "port": float64(port), "udp": true},
+	}
+	done := make(chan struct{})
+	go func() {
+		handler.handleStream(stream)
+		close(done)
+	}()
+
+	frame := []byte{0, 4, 'p', 'i', 'n', 'g'}
+	go func() { _, _ = client.Write(frame) }()
+
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("handleStream did not close an idle UDP flow")
+	}
+	_ = client.Close()
+}

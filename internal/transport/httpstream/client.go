@@ -114,6 +114,9 @@ type Client struct {
 	dlMu     sync.Mutex
 	dlCancel context.CancelFunc
 
+	lastNetChange atomic.Int64
+	lastDataAt    atomic.Int64
+
 	seqMu         sync.Mutex
 	nextUplinkSeq uint64
 
@@ -347,7 +350,25 @@ func (c *Client) MaxMessageSize() int   { return c.cfg.MaxMessageSize }
 func (c *Client) BytesDelivered() int64 { return c.bytesDelivered.Load() }
 func (c *Client) BytesAcked() int64     { return c.bytesAcked.Load() }
 
+const networkChangeMinGap = 2 * time.Second
+
+const recentDataWindow = 10 * time.Second
+
 func (c *Client) NotifyNetworkChanged() {
+	now := time.Now().UnixNano()
+
+	if last := c.lastNetChange.Load(); last != 0 && now-last < int64(networkChangeMinGap) {
+		return
+	}
+	c.lastNetChange.Store(now)
+
+	if last := c.lastDataAt.Load(); last != 0 && now-last < int64(recentDataWindow) {
+		c.httpClient.CloseIdleConnections()
+		if c.logger != nil {
+			c.logger.Debug("httpstream: network changed during active transfer; keeping the live downlink")
+		}
+		return
+	}
 
 	c.cancelDownlink()
 	c.noteWake()
@@ -1076,6 +1097,8 @@ func (c *Client) handleDownlinkFrame(frame decodedFrame) error {
 	}
 	switch frame.Kind {
 	case frameKeepAlive:
+
+		c.lastDataAt.Store(time.Now().UnixNano())
 		return nil
 	case frameClose:
 		return errPeerClosed
@@ -1139,6 +1162,7 @@ func (c *Client) deliverDownlink(frame decodedFrame) error {
 	c.ctr.UsefulRecv.Add(int64(framePayloadLen(frame.Messages)))
 	c.ctr.MessagesRecv.Add(int64(len(frame.Messages)))
 	c.ctr.FramesRecv.Add(1)
+	c.lastDataAt.Store(time.Now().UnixNano())
 	c.clearReset()
 	c.noteDownlinkProgress(framePayloadLen(frame.Messages))
 	return nil

@@ -10,6 +10,8 @@ import (
 
 const (
 	maxAllowedFileSizeKB = 8192
+
+	kind = "silo"
 )
 
 type Config struct {

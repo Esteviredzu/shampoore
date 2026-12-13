@@ -100,6 +100,11 @@ func (c *Client) ActiveUserIDs() ([]string, error) {
 	return out, nil
 }
 
+func (c *Client) ReloadRules(dir string) error {
+	_, err := c.call(Request{Cmd: "reload-rules", Content: dir})
+	return err
+}
+
 func (c *Client) SyncUsers(name string, entry manager.ConfigEntry) (bool, error) {
 	r, err := c.call(Request{Cmd: "sync-users", Name: name, Entry: &entry})
 	if err != nil {

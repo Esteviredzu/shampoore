@@ -26,9 +26,11 @@ type NodeStore interface {
 }
 
 type Options struct {
-	PanelURL        string
-	LocalBinDir     string
-	RulesDir        string
+	PanelURL    string
+	LocalBinDir string
+	RulesDir    string
+
+	RulesPlainDir   string
 	Logger          *logging.Logger
 	Dial            func(ctx context.Context, node panelstore.Node) (Remote, error)
 	HostKeyCallback ssh.HostKeyCallback
@@ -189,9 +191,10 @@ func (p *Provisioner) exitRuleFiles(ctx context.Context, node panelstore.Node) (
 		if strings.HasPrefix(fileName, ".") || fileName == exitRuleStateFile {
 			continue
 		}
-		ext := filepath.Ext(fileName)
-		switch strings.ToLower(ext) {
-		case ".txt", ".json":
+		ext := strings.ToLower(filepath.Ext(fileName))
+
+		switch ext {
+		case ".txt", ".json", ".rules", ".shrules":
 		default:
 			continue
 		}
@@ -375,7 +378,7 @@ func (p *Provisioner) DeployNode(ctx context.Context, node panelstore.Node) (*De
 	}
 	addStep(Step{Name: "check docker", Command: sudo + "docker --version", Output: strings.TrimSpace(dockerVersion)})
 
-	out, err = remote.Run(ctx, sudo+"mkdir -p /opt/shampoore /opt/shampoore/bin /opt/shampoore/rules /opt/shampoore/decoy /var/lib/shampoore/configs")
+	out, err = remote.Run(ctx, sudo+"mkdir -p /opt/shampoore /opt/shampoore/bin /opt/shampoore/rules /opt/shampoore/decoy /var/lib/shampoore/configs /var/lib/shampoore/rules")
 	addStep(Step{Name: "prepare directory", Command: "mkdir -p /opt/shampoore", Output: out, Error: errString(err)})
 	if err != nil {
 		return fail(Step{Name: "prepare directory"}, err)
@@ -404,13 +407,23 @@ func (p *Provisioner) DeployNode(ctx context.Context, node panelstore.Node) (*De
 		}
 	}
 
-	var configFiles, hostFiles []File
+	prepareCmd := prepareBinaryDirCommand(sudo)
+	if out, err := remote.Run(ctx, prepareCmd); err != nil {
+		return fail(Step{Name: "prepare bin directory", Command: prepareCmd, Output: out}, err)
+	} else {
+		addStep(Step{Name: "prepare bin directory", Output: strings.TrimSpace(out)})
+	}
+
+	var configFiles, hostFiles, binaryFiles []File
 	for _, file := range files {
-		if strings.HasPrefix(file.Name, "configs/") {
+		switch {
+		case strings.HasPrefix(file.Name, "configs/"):
 			configFiles = append(configFiles, file)
-			continue
+		case strings.HasPrefix(file.Name, "bin/"):
+			binaryFiles = append(binaryFiles, file)
+		default:
+			hostFiles = append(hostFiles, file)
 		}
-		hostFiles = append(hostFiles, file)
 	}
 	if len(hostFiles) > 0 {
 		if err := remote.Upload(ctx, "/opt/shampoore", hostFiles, sudo != ""); err != nil {
@@ -422,14 +435,31 @@ func (p *Provisioner) DeployNode(ctx context.Context, node panelstore.Node) (*De
 			return fail(Step{Name: "upload configs"}, err)
 		}
 	}
-	addStep(Step{Name: "upload files", Output: fmt.Sprintf("%d files -> /opt/shampoore, %d configs -> /var/lib/shampoore/configs", len(hostFiles), len(configFiles))})
 
-	verifyCmd := ""
-	if out, verifyErr := verifyUploadedBinaries(ctx, remote, binaries, sudo); verifyErr != nil {
-		verifyCmd = sudo + "sha256sum (uploaded binaries)"
-		return fail(Step{Name: "verify binaries", Command: verifyCmd, Output: out}, verifyErr)
-	} else {
+	staged := stagedBinaryFiles(binaryFiles)
+	if len(staged) > 0 {
+		if err := remote.Upload(ctx, "/opt/shampoore", staged, sudo != ""); err != nil {
+			return fail(Step{Name: "upload binaries"}, err)
+		}
+		out, verifyErr := verifyUploadedFiles(ctx, remote, "/opt/shampoore", staged, sudo)
+		if verifyErr != nil {
+
+			_, _ = remote.Run(ctx, cleanupStagedBinariesCommand(sudo))
+			verifyCmd := sudo + "sha256sum + wc -c (staged binaries)"
+			return fail(Step{Name: "verify binaries", Command: verifyCmd, Output: out}, verifyErr)
+		}
 		addStep(Step{Name: "verify binaries", Output: strings.TrimSpace(out)})
+	}
+
+	addStep(Step{Name: "upload files", Output: fmt.Sprintf("%d files -> /opt/shampoore, %d binaries, %d configs -> /var/lib/shampoore/configs", len(hostFiles), len(staged), len(configFiles))})
+
+	if len(staged) > 0 {
+		commitCmd := commitBinariesCommand(sudo, staged)
+		if out, err := remote.Run(ctx, commitCmd); err != nil {
+			return fail(Step{Name: "install binaries", Command: commitCmd, Output: out}, err)
+		} else {
+			addStep(Step{Name: "install binaries", Output: strings.TrimSpace(out)})
+		}
 	}
 
 	compose := ""

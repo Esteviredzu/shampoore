@@ -411,8 +411,8 @@ if command -v gomobile >/dev/null 2>&1 \
     log "  ANDROID_HOME=$ANDROID_HOME"
     log "  ANDROID_NDK_HOME=$ANDROID_NDK_HOME"
     rm -f "$DIST/shampoore.aar" "$DIST/shampoore-sources.jar"
-    if gomobile bind -target=android/arm64,android/arm -androidapi 21 \
-        -ldflags="-checklinkname=0" -o "$DIST/shampoore.aar" ./mobile; then
+    if gomobile bind -target=android/arm64 -androidapi 21 \
+        -ldflags="-s -w -checklinkname=0" -o "$DIST/shampoore.aar" ./mobile; then
         rm -f "$DIST/shampoore-sources.jar"
         AAR_BUILT=1
         log "AAR built: $DIST/shampoore.aar"

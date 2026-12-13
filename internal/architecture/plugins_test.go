@@ -11,6 +11,10 @@ import (
 	"github.com/Esteviredzu/shampoore/internal/app"
 	"github.com/Esteviredzu/shampoore/internal/capability"
 	"github.com/Esteviredzu/shampoore/internal/transport"
+
+	_ "github.com/Esteviredzu/shampoore/internal/transport/all"
+	_ "github.com/Esteviredzu/shampoore/internal/transport/all/relay"
+
 	"github.com/Esteviredzu/shampoore/internal/transport/mimic"
 )
 

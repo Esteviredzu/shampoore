@@ -227,49 +227,135 @@ func validateArchiveName(name string) error {
 	return nil
 }
 
-func verifyUploadedBinaries(ctx context.Context, remote Remote, files []File, sudo string) (string, error) {
-	expected := make(map[string]string)
+const (
+	hostRoot   = "/opt/shampoore"
+	hostBinDir = hostRoot + "/bin"
+)
+
+func cleanupStagedBinariesCommand(sudo string) string {
+	return cleanupStagedBinariesIn(sudo, hostBinDir)
+}
+
+func cleanupStagedBinariesIn(sudo, dir string) string {
+	return sudo + "sh -c " + capability.ShellQuote("rm -f "+capability.ShellQuote(dir)+"/*.tmp")
+}
+
+func stagedBinaryFiles(files []File) []File {
+	staged := make([]File, 0, len(files))
+	for _, file := range files {
+		staged = append(staged, File{Name: file.Name + ".tmp", Mode: 0o755, Data: file.Data})
+	}
+	return staged
+}
+
+func prepareBinaryDirCommand(sudo string) string {
+	return prepareBinaryDirIn(sudo, hostBinDir)
+}
+
+func prepareBinaryDirIn(sudo, dirName string) string {
+	dir := capability.ShellQuote(dirName)
+	script := "set -e\n" +
+		"umask 022\n" +
+		"mkdir -p " + dir + "\n" +
+		"rm -f " + dir + "/*.tmp\n" +
+		"if ! chown root:shampoore " + dir + " 2>/dev/null; then\n" +
+		"  if command -v groupadd >/dev/null 2>&1; then\n" +
+		"    groupadd --system shampoore >/dev/null 2>&1 || true\n" +
+		"  fi\n" +
+		"  chown root:shampoore " + dir + " 2>/dev/null ||\n" +
+		"    echo 'warning: group shampoore is unavailable; keeping the directory owner' >&2\n" +
+		"fi\n" +
+		"chmod 775 " + dir + "\n"
+	return sudo + "sh -c " + capability.ShellQuote(script)
+}
+
+func commitBinariesCommand(sudo string, staged []File) string {
+	return commitBinariesIn(sudo, hostRoot, staged)
+}
+
+func commitBinariesIn(sudo, root string, staged []File) string {
+	var script strings.Builder
+	script.WriteString("set -e\n")
+	for _, file := range staged {
+		tmp := path.Join(root, file.Name)
+		script.WriteString("chown root:root " + capability.ShellQuote(tmp) + " 2>/dev/null || true\n")
+		script.WriteString("chmod 755 " + capability.ShellQuote(tmp) + "\n")
+	}
+	for _, file := range staged {
+		tmp := path.Join(root, file.Name)
+		target := path.Join(root, strings.TrimSuffix(file.Name, ".tmp"))
+		script.WriteString("mv -f " + capability.ShellQuote(tmp) + " " + capability.ShellQuote(target) + "\n")
+	}
+	return sudo + "sh -c " + capability.ShellQuote(script.String())
+}
+
+type uploadedFileState struct {
+	sha  string
+	size int64
+}
+
+func verifyUploadedFiles(ctx context.Context, remote Remote, root string, files []File, sudo string) (string, error) {
+	expected := make(map[string]uploadedFileState, len(files))
 	var paths []string
 	for _, file := range files {
-		if !strings.HasPrefix(file.Name, "bin/") || len(file.Data) == 0 {
+		if len(file.Data) == 0 {
 			continue
 		}
-		path := path.Join("/opt/shampoore", file.Name)
-		expected[path] = fileSHA256(file.Data)
-		paths = append(paths, capability.ShellQuote(path))
+		target := path.Join(root, file.Name)
+		expected[target] = uploadedFileState{sha: fileSHA256(file.Data), size: int64(len(file.Data))}
+		paths = append(paths, capability.ShellQuote(target))
 	}
 	if len(paths) == 0 {
 		return "", nil
 	}
-	cmd := sudo + "sha256sum " + strings.Join(paths, " ")
-	out, err := remote.Run(ctx, cmd)
+	joined := strings.Join(paths, " ")
+
+	hashOut, err := remote.Run(ctx, sudo+"sha256sum "+joined)
 	if err != nil {
-		return out, fmt.Errorf("verify uploaded binaries: %w", err)
+		return hashOut, fmt.Errorf("verify uploaded files: %w", err)
 	}
+	sizeOut, err := remote.Run(ctx, sudo+"wc -c "+joined)
+	if err != nil {
+		return hashOut + sizeOut, fmt.Errorf("verify uploaded files: %w", err)
+	}
+	out := strings.TrimSpace(hashOut) + "\n" + strings.TrimSpace(sizeOut)
+
+	hashes := parseReportedPairs(hashOut)
+	sizes := parseReportedPairs(sizeOut)
+	for target, want := range expected {
+		got, ok := hashes[target]
+		if !ok {
+			return out, fmt.Errorf("node did not report sha256 for %s", target)
+		}
+		if got != want.sha {
+			return out, fmt.Errorf("binary %s sha256 %s, want %s", target, got, want.sha)
+		}
+		raw, ok := sizes[target]
+		if !ok {
+			return out, fmt.Errorf("node did not report the size of %s", target)
+		}
+		gotSize, parseErr := strconv.ParseInt(raw, 10, 64)
+		if parseErr != nil || gotSize != want.size {
+			return out, fmt.Errorf("binary %s size %s, want %d", target, raw, want.size)
+		}
+	}
+	return out, nil
+}
+
+func parseReportedPairs(out string) map[string]string {
+	pairs := make(map[string]string)
 	for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
 		fields := strings.Fields(line)
 		if len(fields) < 2 {
 			continue
 		}
-		got := strings.ToLower(fields[0])
-		file := fields[len(fields)-1]
-		want, ok := expected[file]
-		if !ok {
+		name := fields[len(fields)-1]
+		if name == "total" {
 			continue
 		}
-		if got != want {
-			return out, fmt.Errorf("binary %s sha256 %s, want %s", file, got, want)
-		}
-		delete(expected, file)
+		pairs[name] = strings.ToLower(fields[0])
 	}
-	if len(expected) > 0 {
-		missing := make([]string, 0, len(expected))
-		for file := range expected {
-			missing = append(missing, file)
-		}
-		return out, fmt.Errorf("node did not report sha256 for %s", strings.Join(missing, ", "))
-	}
-	return out, nil
+	return pairs
 }
 
 func fileSHA256(data []byte) string {

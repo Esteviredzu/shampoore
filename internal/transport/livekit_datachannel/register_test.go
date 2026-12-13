@@ -22,7 +22,7 @@ func TestBuildMultiuserServer(t *testing.T) {
 		}`),
 		Advanced: app.NewValues(),
 	}
-	res, err := build(context.Background(), settings, "server", logging.New("test", false), defaults)
+	res, err := buildForTest(context.Background(), settings, app.RoleServer, logging.New("test", false), defaults)
 	if err != nil {
 		t.Fatalf("build: %v", err)
 	}
@@ -49,7 +49,7 @@ func TestBuildMultiuserSubscriptionServer(t *testing.T) {
 		}`),
 		Advanced: app.NewValues(),
 	}
-	res, err := build(context.Background(), settings, "server", logging.New("test", false), defaults)
+	res, err := buildForTest(context.Background(), settings, app.RoleServer, logging.New("test", false), defaults)
 	if err != nil {
 		t.Fatalf("build: %v", err)
 	}
@@ -177,7 +177,24 @@ func TestBuildLegacyClientRequiresRoom(t *testing.T) {
 		Transport: json.RawMessage(`{"signal_url":"wss://livekit.example","api_key":"key","api_secret":"secret"}`),
 		Advanced:  app.NewValues(),
 	}
-	if _, err := build(context.Background(), settings, "client", logging.New("test", false), defaults); err == nil {
+	if _, err := buildForTest(context.Background(), settings, app.RoleClient, logging.New("test", false), defaults); err == nil {
 		t.Fatal("expected legacy client config without room to fail")
 	}
+}
+
+func buildForTest(
+	ctx context.Context,
+	settings *app.Settings,
+	role string,
+	logger logging.ContextLogger,
+	eff app.Values,
+) (*app.BuildResult, error) {
+	cfg, err := resolveBuild(settings)
+	if err != nil {
+		return nil, err
+	}
+	if role == app.RoleServer {
+		return buildServer(ctx, settings, cfg, logger, eff)
+	}
+	return buildClient(ctx, settings, cfg, logger, eff)
 }

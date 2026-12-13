@@ -46,8 +46,13 @@ func TestCorePackagesDoNotImportConcreteTransports(t *testing.T) {
 		modulePath + "/mobile",
 	}
 	allowed := map[string]struct{}{
-		modulePath + "/internal/transport":     {},
-		modulePath + "/internal/transport/all": {},
+		modulePath + "/internal/transport": {},
+
+		modulePath + "/internal/transport/all":          {},
+		modulePath + "/internal/transport/all/client":   {},
+		modulePath + "/internal/transport/all/server":   {},
+		modulePath + "/internal/transport/all/metadata": {},
+		modulePath + "/internal/transport/all/relay":    {},
 	}
 	for _, pkg := range direct {
 		for _, dep := range listDeps(t, pkg, false) {
@@ -156,8 +161,16 @@ func TestRegisteredDescriptorsHaveConsistentCapabilities(t *testing.T) {
 		if strings.TrimSpace(d.Kind) == "" || strings.TrimSpace(d.DisplayName) == "" {
 			t.Errorf("descriptor %q has empty kind/display name", d.Kind)
 		}
-		if d.Build == nil || d.Defaults == nil {
-			t.Errorf("%s: Build and Defaults are required", d.Kind)
+		if d.Defaults == nil {
+			t.Errorf("%s: Defaults are required", d.Kind)
+		}
+
+		if d.Caps.Multi == nil {
+			for _, role := range []string{app.RoleClient, app.RoleServer} {
+				if _, err := d.Builder(role); err != nil {
+					t.Errorf("%s: no %s builder: %v", d.Kind, role, err)
+				}
+			}
 		}
 		if !policy.Known(d.Kind) {
 			t.Errorf("%s: panelstore policy does not know the descriptor", d.Kind)
@@ -233,7 +246,8 @@ func TestCompositionRootCoversEveryTransport(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	allSource, err := os.ReadFile("../transport/all/all.go")
+
+	allSource, err := os.ReadFile("../transport/all/metadata/metadata.go")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -256,7 +270,7 @@ func TestCompositionRootCoversEveryTransport(t *testing.T) {
 				t.Errorf("internal/transport/%s is a shared host and must not register a descriptor", name)
 			}
 			if strings.Contains(all, modulePath+"/internal/transport/"+name+`"`) {
-				t.Errorf("the composition root must not import the shared host %s", name)
+				t.Errorf("the metadata composition root must not import the shared host %s", name)
 			}
 			continue
 		}
@@ -266,7 +280,7 @@ func TestCompositionRootCoversEveryTransport(t *testing.T) {
 		}
 		importPath := modulePath + "/internal/transport/" + name
 		if !strings.Contains(all, importPath) {
-			t.Errorf("internal/transport/all does not import %s", importPath)
+			t.Errorf("internal/transport/all/metadata does not import %s", importPath)
 		}
 	}
 }

@@ -8,6 +8,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -28,6 +29,7 @@ type ControlClient interface {
 	Update(name string, entry manager.ConfigEntry) error
 	SyncUsers(name string, entry manager.ConfigEntry) (bool, error)
 	ActiveUserIDs() ([]string, error)
+	ReloadRules(dir string) error
 }
 
 type Config struct {
@@ -39,13 +41,21 @@ type Config struct {
 	StateFile     string
 	Interval      time.Duration
 	Metrics       MetricsSource
+
+	RulesDir string
+
+	RulesURL string
+
+	RulesInterval time.Duration
 }
 
 type Agent struct {
-	cfg     Config
-	panel   PanelClient
-	control ControlClient
-	metrics MetricsSource
+	cfg       Config
+	panel     PanelClient
+	control   ControlClient
+	rules     *RulesSync
+	lastRules time.Time
+	metrics   MetricsSource
 
 	mu             sync.Mutex
 	state          stateFile
@@ -75,13 +85,25 @@ func New(cfg Config) *Agent {
 	if metrics == nil {
 		metrics = NewHostMetrics()
 	}
-	return &Agent{
+	agent := &Agent{
 		cfg:     cfg,
 		panel:   NewHTTPPanel(cfg.PanelURL, cfg.NodeSecret),
 		control: control.NewClient(cfg.ControlSocket),
 		metrics: metrics,
 		state:   stateFile{Entries: map[string]baseline{}},
 	}
+	if dir := strings.TrimSpace(cfg.RulesDir); dir != "" {
+		url := strings.TrimSpace(cfg.RulesURL)
+		if url == "" {
+			url = strings.TrimSuffix(cfg.PanelURL, "/") + "/api/node/rules"
+		}
+		agent.rules = NewRulesSync(ruleSyncConfig{
+			Dir:    dir,
+			URL:    url,
+			Secret: cfg.NodeSecret,
+		}, agent.control)
+	}
+	return agent
 }
 
 func NewWithClients(cfg Config, panel PanelClient, ctrl ControlClient) *Agent {
@@ -106,12 +128,27 @@ func (a *Agent) Run(ctx context.Context) error {
 			}
 			log.Printf("node-agent: sync: %v", err)
 		}
+		if err := a.syncRules(ctx); err != nil && ctx.Err() == nil {
+			log.Printf("node-agent: rules: %v", err)
+		}
 		select {
 		case <-ctx.Done():
 			return nil
 		case <-time.After(a.cfg.Interval):
 		}
 	}
+}
+
+func (a *Agent) syncRules(ctx context.Context) error {
+	if a.rules == nil {
+		return nil
+	}
+	if a.cfg.RulesInterval > 0 && !a.lastRules.IsZero() && time.Since(a.lastRules) < a.cfg.RulesInterval {
+		return nil
+	}
+	a.lastRules = time.Now()
+	_, err := a.rules.Sync(ctx)
+	return err
 }
 
 func (a *Agent) SyncOnce(ctx context.Context) error {

@@ -38,6 +38,9 @@ type fakeControl struct {
 	syncs       []manager.ConfigEntry
 	syncRestart bool
 	syncErr     error
+
+	reloads int
+	reloadD string
 }
 
 func (f *fakeControl) Usage() ([]manager.UsageEntry, error) { return f.usage, nil }
@@ -54,6 +57,12 @@ func (f *fakeControl) SyncUsers(_ string, entry manager.ConfigEntry) (bool, erro
 
 func (f *fakeControl) ActiveUserIDs() ([]string, error) {
 	return append([]string(nil), f.active...), nil
+}
+
+func (f *fakeControl) ReloadRules(dir string) error {
+	f.reloads++
+	f.reloadD = dir
+	return nil
 }
 
 func multiuserSettings(t *testing.T, multiuser bool) *app.Settings {
@@ -277,6 +286,9 @@ func (failingControl) Update(string, manager.ConfigEntry) error {
 }
 func (failingControl) SyncUsers(string, manager.ConfigEntry) (bool, error) {
 	return false, errors.New("control socket is unavailable")
+}
+func (failingControl) ReloadRules(string) error {
+	return errors.New("control socket is unavailable")
 }
 func (failingControl) ActiveUserIDs() ([]string, error) {
 	return nil, errors.New("control socket is unavailable")

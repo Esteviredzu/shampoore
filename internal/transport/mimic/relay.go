@@ -40,10 +40,6 @@ func (p RelayProvider) RelaySignalPortIndex() int {
 
 func (p RelayProvider) SupportsDecoy() bool { return p.spec.SupportsDecoy }
 
-func (p RelayProvider) RelaySidecars() []capability.RelaySidecar {
-	return []capability.RelaySidecar{BrokerSidecar(p.spec)}
-}
-
 func (p RelayProvider) RelayAsset(ctx capability.RelayContext) (capability.RelayAsset, error) {
 	secret := strings.TrimSpace(ctx.Secrets[p.spec.SecretKey])
 	if secret == "" {

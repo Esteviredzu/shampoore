@@ -25,6 +25,10 @@ var defaults = app.Values{
 	"mux_flush_threshold": 12000,
 }
 
+const (
+	kind = "livekit_datachannel"
+)
+
 func init() {
 	if err := app.RegisterEngine(app.EngineDescriptor{
 		Kind:        "rtc",
@@ -34,7 +38,7 @@ func init() {
 		panic(err)
 	}
 	err := app.RegisterDescriptor(app.Descriptor{
-		Kind:        "livekit_datachannel",
+		Kind:        kind,
 		DisplayName: "LiveKit",
 		Engine:      "rtc",
 		Description: "LiveKit Reliable DataChannel",
@@ -140,7 +144,6 @@ func init() {
 		DecodeURL: lk.DecodeURL,
 		EncodeURL: lk.EncodeURL,
 		Validate:  validate,
-		Build:     build,
 
 		FinalizeRoute: finalizeRoute,
 
@@ -155,18 +158,12 @@ func init() {
 	}
 }
 
-func build(
-	ctx context.Context,
-	s *app.Settings,
-	role string,
-	logger logging.ContextLogger,
-	eff app.Values,
-) (*app.BuildResult, error) {
+func resolveBuild(s *app.Settings) (lk.Config, error) {
 	var cfg lk.Config
 	rawTransport := s.TransportData()
 	if len(rawTransport) > 0 {
 		if err := json.Unmarshal(rawTransport, &cfg); err != nil {
-			return nil, err
+			return cfg, err
 		}
 	}
 	hasRoomPrefix := transportHasKey(rawTransport, "room_prefix")
@@ -188,36 +185,20 @@ func build(
 	if strings.TrimSpace(s.ExitNodeID) == "" && cfg.ExitNodeID != "" {
 		s.ExitNodeID = cfg.ExitNodeID
 	}
-	if role != "server" {
-
-		normalizeClientIdentity(&cfg)
+	normalizeClientIdentity(&cfg)
+	if err := cfg.ValidateForRole(app.RoleClient); err != nil {
+		return cfg, err
 	}
-	if err := cfg.ValidateForRole(role); err != nil {
-		return nil, err
-	}
+	return cfg, nil
+}
 
-	if role == "server" && cfg.Multiuser {
-		registry, err := lk.BuildUserRegistry(cfg.Users)
-		if err != nil {
-			return nil, err
-		}
-		muxCfg := tunnel.Config{
-			FlushThreshold: eff.Int("mux_flush_threshold", 12000),
-			FlushInterval:  time.Duration(eff.Int("mux_flush_ms", 5)) * time.Millisecond,
-			FlushJitter:    time.Duration(eff.Int("mux_flush_jitter_ms", 10)) * time.Millisecond,
-			Registry:       registry,
-		}
-		srv := lk.NewMultiServer(cfg, logger, registry, muxCfg, s.EncryptionPassword)
-		srv.SetExitNodeID(s.ExitNodeID)
-		logger.Info("livekit_datachannel: multiuser server ready (signal_url=", cfg.SignalURL,
-			" room_prefix=", cfg.RoomPrefix, " users=", len(cfg.Users), ")")
-		return &app.BuildResult{
-			SessionServer: srv,
-			UserRegistry:  registry,
-			BypassHosts:   bypassHosts(ctx, cfg.SignalURL),
-		}, nil
-	}
-
+func buildClient(
+	ctx context.Context,
+	s *app.Settings,
+	cfg lk.Config,
+	logger logging.ContextLogger,
+	eff app.Values,
+) (*app.BuildResult, error) {
 	logger.Info("livekit_datachannel: signal_url=", cfg.SignalURL,
 		" room=", cfg.Room, " user=", cfg.UserID)
 
@@ -246,6 +227,34 @@ func build(
 		Provider:     provider,
 		BypassHosts:  provider.BypassHosts(),
 		ConnectedIPs: provider.ConnectedIPsFunc(),
+	}, nil
+}
+
+func buildServer(
+	ctx context.Context,
+	s *app.Settings,
+	cfg lk.Config,
+	logger logging.ContextLogger,
+	eff app.Values,
+) (*app.BuildResult, error) {
+	registry, err := lk.BuildUserRegistry(cfg.Users)
+	if err != nil {
+		return nil, err
+	}
+	muxCfg := tunnel.Config{
+		FlushThreshold: eff.Int("mux_flush_threshold", 12000),
+		FlushInterval:  time.Duration(eff.Int("mux_flush_ms", 5)) * time.Millisecond,
+		FlushJitter:    time.Duration(eff.Int("mux_flush_jitter_ms", 10)) * time.Millisecond,
+		Registry:       registry,
+	}
+	srv := lk.NewMultiServer(cfg, logger, registry, muxCfg, s.EncryptionPassword)
+	srv.SetExitNodeID(s.ExitNodeID)
+	logger.Info("livekit_datachannel: multiuser server ready (signal_url=", cfg.SignalURL,
+		" room_prefix=", cfg.RoomPrefix, " users=", len(cfg.Users), ")")
+	return &app.BuildResult{
+		SessionServer: srv,
+		UserRegistry:  registry,
+		BypassHosts:   bypassHosts(ctx, cfg.SignalURL),
 	}, nil
 }
 

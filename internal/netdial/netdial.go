@@ -3,6 +3,7 @@ package netdial
 import (
 	"context"
 	"errors"
+	"log"
 	"net"
 	"net/http"
 	"strings"
@@ -21,6 +22,8 @@ const (
 	happyEyeballsDelay = 250 * time.Millisecond
 
 	TUNMark = 0x5348
+
+	protectWarnWindow = 5 * time.Minute
 )
 
 type Protector func(fd int) bool
@@ -31,7 +34,32 @@ var (
 	marker    atomic.Int32
 
 	defaultTransportOnce sync.Once
+
+	warnLogf = log.Printf
+
+	protectWarnMu sync.Mutex
+	protectWarnAt time.Time
 )
+
+func warnUnprotected() {
+	now := time.Now()
+	protectWarnMu.Lock()
+	if !protectWarnAt.IsZero() && now.Sub(protectWarnAt) < protectWarnWindow {
+		protectWarnMu.Unlock()
+		return
+	}
+	protectWarnAt = now
+	protectWarnMu.Unlock()
+
+	warnLogf("netdial: direct socket is unprotected (no VpnService.protect and no SO_MARK); " +
+		"on Android it will be routed back into the TUN device — call Mobile.setSocketProtector before starting the VPN")
+}
+
+func resetUnprotectedWarning() {
+	protectWarnMu.Lock()
+	protectWarnAt = time.Time{}
+	protectWarnMu.Unlock()
+}
 
 func SetMarker(mark int) {
 	if mark < 0 {
@@ -94,6 +122,9 @@ func Control(_, _ string, c syscall.RawConn) error {
 }
 
 func DialContext(ctx context.Context, network, address string) (net.Conn, error) {
+	if !protected() {
+		warnUnprotected()
+	}
 	d := net.Dialer{
 		Timeout:       dialTimeout,
 		FallbackDelay: happyEyeballsDelay,
@@ -102,7 +133,17 @@ func DialContext(ctx context.Context, network, address string) (net.Conn, error)
 	return d.DialContext(ctx, network, address)
 }
 
+func protected() bool {
+	mu.RLock()
+	p := protector
+	mu.RUnlock()
+	return p != nil || marker.Load() != 0
+}
+
 func ListenPacket(ctx context.Context, network, address string) (net.PacketConn, error) {
+	if !protected() {
+		warnUnprotected()
+	}
 	lc := net.ListenConfig{Control: Control}
 	return lc.ListenPacket(ctx, network, address)
 }

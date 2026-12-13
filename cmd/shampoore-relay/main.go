@@ -15,7 +15,7 @@ import (
 	"github.com/Esteviredzu/shampoore/internal/relay"
 	"github.com/Esteviredzu/shampoore/internal/version"
 
-	_ "github.com/Esteviredzu/shampoore/internal/transport/all"
+	_ "github.com/Esteviredzu/shampoore/internal/transport/all/relay"
 )
 
 func main() {

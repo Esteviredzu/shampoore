@@ -17,6 +17,8 @@ func (a *API) PublicHandler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /sub/{sub_token}", a.subscription)
 	mux.HandleFunc("POST /api/node/sync", a.nodeSync)
+
+	mux.HandleFunc("GET /api/node/rules", a.nodeRules)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("Referrer-Policy", "no-referrer")

@@ -114,7 +114,12 @@ var registerProbeOnce sync.Once
 func registerProbe(t *testing.T) {
 	t.Helper()
 	var err error
-	registerProbeOnce.Do(func() { err = Register(probeSpec()) })
+	registerProbeOnce.Do(func() {
+		err = Register(probeSpec())
+		if err == nil {
+			RegisterRelaySidecars(probeSpec())
+		}
+	})
 	if err != nil {
 		t.Fatalf("register: %v", err)
 	}

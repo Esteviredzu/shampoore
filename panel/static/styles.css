@@ -172,7 +172,18 @@ a { color: var(--brand); }
 .domain-card__head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
 .domain-card__head .status-chip { font-size: 10.5px; padding: 3px 8px; }
 .domain-card__controls { display: flex; align-items: center; gap: 6px; min-width: 0; }
-.domain-card__input { flex: 1 1 auto; min-width: 0; padding: 8px 11px; border-radius: 12px; font-size: 12.5px; }
+.domain-card__input {
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: 8px 11px;
+  border-radius: 12px;
+  font-size: 12.5px;
+  /* A long domain must be truncated inside the field, never push the action
+     buttons out of the card. */
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .domain-card__controls .btn--icon { width: 36px; min-width: 36px; min-height: 36px; height: 36px; }
 .domain-card__controls .icon-btn { width: 36px; height: 36px; flex: 0 0 auto; }
 .domain-card__switch { font-size: 11.5px; align-items: flex-start; gap: 8px; }
@@ -675,4 +686,45 @@ select:disabled,
 @media (max-width: 720px) {
   .deploy-banner { flex-wrap: wrap; }
   .deploy-banner__text { flex-basis: 100%; }
+}
+
+/* Catalog source state under the rules header. */
+.catalog-state {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-bottom: 12px;
+}
+
+.catalog-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 12px;
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.04);
+}
+
+.catalog-row__text {
+  flex: 1;
+  min-width: 0;
+}
+
+.catalog-row__name {
+  font-weight: 600;
+  font-size: 13px;
+}
+
+.catalog-row__error {
+  color: #ff8a80;
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+/* Multi-line rule editor: monospace so selectors line up. */
+.rules-textarea {
+  min-height: 180px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12.5px;
+  line-height: 1.5;
 }

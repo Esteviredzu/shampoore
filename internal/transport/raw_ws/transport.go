@@ -84,6 +84,10 @@ const (
 	idleReadIdleFactor = 3
 
 	rotationDrainGrace = 100 * time.Millisecond
+
+	networkChangeMinGap = 2 * time.Second
+
+	recentDataWindow = 10 * time.Second
 )
 
 func durationMs(ms int) time.Duration {
@@ -164,6 +168,9 @@ type wsTransport struct {
 	connectedOnce   atomic.Bool
 	lastGapReset    atomic.Int64
 
+	lastNetChange atomic.Int64
+	lastDataAt    atomic.Int64
+
 	pendingSends atomic.Int32
 
 	networkWake chan struct{}
@@ -241,6 +248,10 @@ func (s *wsSession) noteRecv() {
 	if s != nil {
 		s.lastRecv.Store(time.Now().UnixNano())
 	}
+}
+
+func (t *wsTransport) noteData() {
+	t.lastDataAt.Store(time.Now().UnixNano())
 }
 
 func (s *wsSession) isDone() bool {
@@ -1014,6 +1025,13 @@ drain:
 }
 
 func (t *wsTransport) NotifyNetworkChanged() {
+	now := time.Now().UnixNano()
+
+	if last := t.lastNetChange.Load(); last != 0 && now-last < int64(networkChangeMinGap) {
+		return
+	}
+	t.lastNetChange.Store(now)
+
 	t.dialMu.Lock()
 	cancelDial := t.dialCancel
 	t.dialMu.Unlock()
@@ -1023,6 +1041,13 @@ func (t *wsTransport) NotifyNetworkChanged() {
 	select {
 	case t.networkWake <- struct{}{}:
 	default:
+	}
+
+	if last := t.lastDataAt.Load(); last != 0 && now-last < int64(recentDataWindow) {
+		if t.logger != nil {
+			t.logger.Debug("raw_ws: network changed during active transfer; keeping the live session")
+		}
+		return
 	}
 
 	t.connMu.Lock()
@@ -1295,6 +1320,7 @@ func (t *wsTransport) sendRawTo(ctx context.Context, conn *websocket.Conn, data 
 
 	t.bytesSent.Add(int64(len(data)))
 	t.ctr.NetworkSent.Add(int64(len(data)))
+	t.noteData()
 	return nil
 }
 
@@ -1374,6 +1400,7 @@ func (t *wsTransport) readLoop(ctx context.Context, sess *wsSession) {
 			return
 		}
 		sess.noteRecv()
+		t.noteData()
 
 		_ = conn.SetReadDeadline(time.Now().Add(t.pingWait()))
 

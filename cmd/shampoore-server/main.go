@@ -18,7 +18,7 @@ import (
 	"github.com/Esteviredzu/shampoore/internal/socks5"
 	"github.com/Esteviredzu/shampoore/internal/version"
 
-	_ "github.com/Esteviredzu/shampoore/internal/transport/all"
+	_ "github.com/Esteviredzu/shampoore/internal/transport/all/server"
 )
 
 type stringList []string
@@ -52,9 +52,11 @@ func main() {
 	controlSock := flag.String("control-socket", "",
 		"unix socket for panel (empty = CLI mode, no state management)")
 	rulesDir := flag.String("rules-dir", "./rules",
-		"directory with geoip rule files (.txt or .json)")
+		"directory with rule profiles (.rules, .txt, .shrules or legacy .json)")
 	blockUnknown := flag.Bool("block-unknown", false,
-		"block traffic that does not match any enabled rule")
+		"allow-list mode: block traffic that does not match any enabled rule")
+	sniffNames := flag.Bool("sniff", true,
+		"inspect TLS SNI and HTTP Host before dialing so name rules catch IP destinations")
 	socksListen := flag.String("socks-listen", "",
 		"optional local SOCKS5 listen address (always loopback; empty = disabled)")
 
@@ -101,16 +103,18 @@ func main() {
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 
-	filter := geofilter.NewFilter(geofilter.ActionBlock)
+	filter := geofilter.NewFilter(geofilter.ActionBypass)
 	if err := filter.LoadDir(*rulesDir); err != nil {
 		logger.Warn("server: rules load: ", err)
 	}
 
 	for _, r := range filter.Rules() {
-		logger.Info("server: rule loaded: ", r.Name, " cidrs=", len(r.CIDRs), " enabled=", r.Enabled)
+		logger.Info("server: rule loaded: ", r.Name, " lines=", len(r.Lines), " enabled=", r.Enabled)
 	}
 
 	mgr := manager.New(*configsDir, logger, filter, *blockUnknown)
+	mgr.SetRulesDir(*rulesDir)
+	mgr.SetSniffing(*sniffNames)
 	upstreamMap, err := parseExitUpstreams(exitUpstreams)
 	if err != nil {
 		log.Fatalf("exit-upstream: %v", err)

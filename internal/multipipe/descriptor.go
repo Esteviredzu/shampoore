@@ -21,6 +21,8 @@ import (
 	"github.com/Esteviredzu/shampoore/internal/transport"
 )
 
+const multiKind = "multi"
+
 type subflowSpec struct {
 	Type        string          `json:"type"`
 	Transport   json.RawMessage `json:"transport,omitempty"`
@@ -43,7 +45,7 @@ type outcome struct {
 
 func init() {
 	err := app.RegisterDescriptor(app.Descriptor{
-		Kind:        "multi",
+		Kind:        multiKind,
 		DisplayName: "MultiPipe",
 		Description: "Aggregate multiple transports",
 		DecodeURL:   decodeURL,
@@ -61,7 +63,6 @@ func init() {
 			Multiuser: multiuserCaps{},
 		},
 		Validate: validateTransport,
-		Build:    build,
 	})
 	if err != nil {
 		panic(err)
@@ -490,7 +491,11 @@ func buildOne(
 	}
 	subEff := d.Defaults.Merge(sub.Advanced)
 
-	res, err := d.Build(ctx, sub, role, logger, subEff)
+	builder, err := d.Builder(role)
+	if err != nil {
+		return outcome{idx: i, err: fmt.Errorf("multipipe: transport %d (%s): %w", i, spec.Type, err)}
+	}
+	res, err := builder(ctx, sub, role, logger, subEff)
 	if err != nil {
 		return outcome{idx: i, err: fmt.Errorf("multipipe: transport %d (%s): %w", i, spec.Type, err)}
 	}

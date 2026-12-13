@@ -8,4 +8,6 @@ type TUNConfig struct {
 	BypassHosts  []string
 	DNSServers   []string
 	ConnectedIPs func() []string
+
+	InterceptDNS bool
 }

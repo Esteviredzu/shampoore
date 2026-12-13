@@ -62,6 +62,16 @@ type BuildOptions struct {
 	KCP KCPDefaults
 }
 
+func BuildClient(ctx context.Context, opts BuildOptions) (*app.BuildResult, error) {
+	opts.Role = app.RoleClient
+	return Build(ctx, opts)
+}
+
+func BuildServer(ctx context.Context, opts BuildOptions) (*app.BuildResult, error) {
+	opts.Role = app.RoleServer
+	return Build(ctx, opts)
+}
+
 func Build(ctx context.Context, opts BuildOptions) (*app.BuildResult, error) {
 	cfg := telemost.DefaultConfig()
 	if data := opts.Settings.TransportData(); len(data) > 0 {

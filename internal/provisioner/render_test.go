@@ -371,7 +371,7 @@ func TestRenderExit(t *testing.T) {
 	}
 	m := fileMap(files)
 	compose := string(m["docker-compose.yml"].Data)
-	for _, want := range []string{"shampoore-server", "node-agent", "--configs-dir=/var/lib/shampoore/configs", "/var/lib/shampoore/configs:/var/lib/shampoore/configs", "./rules:/opt/shampoore/rules:ro", "--rules-dir=/opt/shampoore/rules"} {
+	for _, want := range []string{"shampoore-server", "node-agent", "--configs-dir=/var/lib/shampoore/configs", "/var/lib/shampoore/configs:/var/lib/shampoore/configs", "/var/lib/shampoore/rules:/var/lib/shampoore/rules", "--rules-dir=/var/lib/shampoore/rules"} {
 		if !strings.Contains(compose, want) {
 			t.Fatalf("compose missing %q:\n%s", want, compose)
 		}

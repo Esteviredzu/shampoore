@@ -1,12 +1,10 @@
 package panel
 
 import (
-	"bufio"
 	"context"
 	"errors"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -14,6 +12,7 @@ import (
 	"time"
 
 	"github.com/Esteviredzu/shampoore/internal/panelstore"
+	"github.com/Esteviredzu/shampoore/internal/shrules"
 )
 
 const (
@@ -50,63 +49,34 @@ func looksLikeHTML(text string) bool {
 }
 
 func parseGeoRuleList(data []byte) ([]string, error) {
-	text := strings.TrimPrefix(string(data), "\ufeff")
+	text := shrules.TrimBOM(string(data))
 	if looksLikeHTML(text) {
-		return nil, fmt.Errorf("%w: the URL returned an HTML page instead of an IP list", errGeoRuleInvalid)
+		return nil, fmt.Errorf("%w: the URL returned an HTML page instead of a rule list", errGeoRuleInvalid)
 	}
-	scanner := bufio.NewScanner(strings.NewReader(text))
-	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
-	out := make([]string, 0, 1024)
-	seen := make(map[string]struct{}, 1024)
-	lineNo := 0
-	for scanner.Scan() {
-		lineNo++
-		line := strings.TrimSpace(scanner.Text())
-		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, "//") || strings.HasPrefix(line, ";") {
-			continue
-		}
-		if i := strings.IndexByte(line, '#'); i >= 0 {
-			line = strings.TrimSpace(line[:i])
-		}
-		if line == "" {
-			continue
-		}
-		if strings.ContainsAny(line, "<>") {
-			return nil, fmt.Errorf("%w: line %d looks like markup", errGeoRuleInvalid, lineNo)
-		}
-		token := strings.TrimSpace(strings.Fields(line)[0])
-		normalized, ok := normalizeGeoToken(token)
-		if !ok {
-			return nil, fmt.Errorf("%w: line %d: %q is not an IP address or CIDR", errGeoRuleInvalid, lineNo, token)
-		}
-		if _, dup := seen[normalized]; dup {
-			continue
-		}
-		seen[normalized] = struct{}{}
-		out = append(out, normalized)
-	}
-	if err := scanner.Err(); err != nil {
+	rules, err := shrules.Parse(text)
+	if err != nil {
 		return nil, fmt.Errorf("%w: %v", errGeoRuleInvalid, err)
 	}
-	if len(out) == 0 {
-		return nil, fmt.Errorf("%w: the list contains no IP or CIDR entries", errGeoRuleInvalid)
+	if len(rules) == 0 {
+		return nil, fmt.Errorf("%w: the list contains no rules", errGeoRuleInvalid)
+	}
+	out := make([]string, 0, len(rules))
+	seen := make(map[string]struct{}, len(rules))
+	for _, rule := range rules {
+		line := rule.String()
+		if rule.Action == "" {
+			line = rule.Text
+			if rule.Selector.Kind != shrules.KindIP {
+				line = rule.Selector.Text()
+			}
+		}
+		if _, dup := seen[line]; dup {
+			continue
+		}
+		seen[line] = struct{}{}
+		out = append(out, line)
 	}
 	return out, nil
-}
-
-func normalizeGeoToken(token string) (string, bool) {
-	if strings.Contains(token, "/") {
-		_, network, err := net.ParseCIDR(token)
-		if err != nil {
-			return "", false
-		}
-		return network.String(), true
-	}
-	ip := net.ParseIP(token)
-	if ip == nil {
-		return "", false
-	}
-	return ip.String(), true
 }
 
 func writeGeoRuleFileAtomic(path string, data []byte) error {
@@ -187,8 +157,11 @@ func (a *API) downloadGeoRule(ctx context.Context, rawURL string) ([]string, err
 	return parseGeoRuleList(data)
 }
 
-func geoRuleFileData(cidrs []string) []byte {
-	return []byte(strings.Join(cidrs, "\n") + "\n")
+func geoRuleFileData(lines []string) []byte {
+	if len(lines) == 0 {
+		return nil
+	}
+	return []byte(strings.Join(lines, "\n") + "\n")
 }
 
 type geoRuleImportRequest struct {
@@ -241,7 +214,7 @@ func (a *API) importGeoRule(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	cidrs, err := a.downloadGeoRule(r.Context(), normalizedURL)
+	lines, err := a.downloadGeoRule(r.Context(), normalizedURL)
 	if err != nil {
 		writeErr(w, geoRuleErrStatus(err), err)
 		return
@@ -249,7 +222,7 @@ func (a *API) importGeoRule(w http.ResponseWriter, r *http.Request) {
 
 	a.geoMu.Lock()
 	defer a.geoMu.Unlock()
-	if err := writeGeoRuleFileAtomic(path, geoRuleFileData(cidrs)); err != nil {
+	if err := writeGeoRuleFileAtomic(path, geoRuleFileData(lines)); err != nil {
 		writeErr(w, http.StatusInternalServerError, err)
 		return
 	}
@@ -296,7 +269,7 @@ func (a *API) importGeoRule(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusCreated, map[string]any{
 		"ok":     true,
 		"source": source,
-		"rules":  len(cidrs),
+		"rules":  len(lines),
 	})
 }
 
@@ -335,12 +308,12 @@ func (a *API) refreshGeoRuleLocked(ctx context.Context, source panelstore.GeoRul
 		a.recordGeoRuleError(ctx, source.Name, err)
 		return err
 	}
-	cidrs, err := a.downloadGeoRule(ctx, source.URL)
+	lines, err := a.downloadGeoRule(ctx, source.URL)
 	if err != nil {
 		a.recordGeoRuleError(ctx, source.Name, err)
 		return err
 	}
-	if err := writeGeoRuleFileAtomic(path, geoRuleFileData(cidrs)); err != nil {
+	if err := writeGeoRuleFileAtomic(path, geoRuleFileData(lines)); err != nil {
 		a.recordGeoRuleError(ctx, source.Name, err)
 		return err
 	}
@@ -370,13 +343,7 @@ func (a *API) reloadGeoRules(ctx context.Context, exitNodeIDs []int64) {
 			a.logger.Warn("panel: reload rules: ", err)
 		}
 	}
-	if a.sup != nil && a.sup.IsRunning() {
-		if err := a.sup.Stop(); err != nil && a.logger != nil {
-			a.logger.Warn("panel: stop server for rules reload: ", err)
-		} else if err := a.sup.Start(); err != nil && a.logger != nil {
-			a.logger.Warn("panel: start server for rules reload: ", err)
-		}
-	}
+	a.reloadLocalServer(ctx)
 	a.redeployExitNodes(exitNodeIDs, "geoip rules updated")
 }
 

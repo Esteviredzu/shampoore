@@ -22,7 +22,7 @@
       <button class="nav-item" type="button" data-panel="nodes"><span class="material-symbols-rounded">dns</span><span data-lang="nav.nodes">Servers</span></button>
       <button class="nav-item" type="button" data-panel="routes"><span class="material-symbols-rounded">alt_route</span><span data-lang="nav.routes">Routes</span></button>
       <button class="nav-item" type="button" data-panel="users"><span class="material-symbols-rounded">group</span><span data-lang="nav.users">Users</span></button>
-      <button class="nav-item" type="button" data-panel="georules"><span class="material-symbols-rounded">public</span><span data-lang="nav.rules">Geo rules</span></button>
+      <button class="nav-item" type="button" data-panel="georules"><span class="material-symbols-rounded">public</span><span data-lang="nav.rules">Rules</span></button>
     </nav>
     <div class="sidebar__footer">
       <div class="sidebar__version">
@@ -69,6 +69,7 @@
             </div>
             <div class="domain-card__controls">
               <input class="input domain-card__input" id="subscription-domain" type="text" placeholder="sub.example.com" autocomplete="off" spellcheck="false" data-lang-title="dashboard.publicUrl" title="Public URL">
+              <button class="icon-btn hidden" id="btn-copy-domain" type="button" data-lang-title="actions.copy" title="Copy" onclick="copySubscriptionDomain()"><span class="material-symbols-rounded">content_copy</span></button>
               <button class="btn btn--filled btn--icon" type="button" data-lang-title="actions.save" title="Save" onclick="saveSubscriptionDomain()"><span class="material-symbols-rounded">save</span></button>
               <button class="icon-btn icon-btn--danger hidden" id="btn-delete-domain" type="button" data-lang-title="dashboard.deleteDomain" title="Delete domain" onclick="deleteSubscriptionDomain()"><span class="material-symbols-rounded">delete_forever</span></button>
             </div>
@@ -105,7 +106,8 @@
         <div id="users-list" class="data-list"></div>
       </section>
       <section id="view-georules" class="panel-view hidden">
-        <div class="section-head"><div><h2 data-lang="rules.title">Geo rules</h2><p data-lang="rules.subtitle">GeoIP rules and CIDR lists applied to Exit servers.</p></div><div class="section-actions"><button id="btn-refresh-georules" class="btn btn--tonal btn--icon" type="button" data-lang-title="actions.refresh" title="Refresh"><span class="material-symbols-rounded">refresh</span></button><button id="btn-apply-georules" class="btn btn--tonal" type="button"><span class="material-symbols-rounded">published_with_changes</span><span data-lang="rules.applyShort">Apply</span></button><button id="btn-add-georule-url" class="btn btn--tonal" type="button"><span class="material-symbols-rounded">link</span><span data-lang="rules.addByUrl">Add by URL</span></button><button id="btn-add-georule" class="btn btn--filled" type="button"><span class="material-symbols-rounded">add</span><span data-lang="rules.addManual">Add manually</span></button></div></div>
+        <div class="section-head"><div><h2 data-lang="rules.title">Rules</h2><p data-lang="rules.subtitle">Rule profiles applied to Exit servers and clients.</p></div><div class="section-actions"><button id="btn-add-georule" class="btn btn--filled" type="button"><span class="material-symbols-rounded">add</span><span data-lang="rules.addManual">Add manually</span></button></div></div>
+        <div id="catalog-state" class="catalog-state"></div>
         <div id="georules-list" class="geo-list"></div>
       </section>
     </main>

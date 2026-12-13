@@ -3,19 +3,26 @@ package socks5
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/Esteviredzu/shampoore/internal/egress"
 	"github.com/Esteviredzu/shampoore/internal/geofilter"
 	"github.com/Esteviredzu/shampoore/internal/logging"
 	"github.com/Esteviredzu/shampoore/internal/multiplexing"
+	"github.com/Esteviredzu/shampoore/internal/shrules"
 	"github.com/Esteviredzu/shampoore/internal/userlimit"
 )
+
+var udpIdleTimeout = 60 * time.Second
 
 const (
 	remoteResolveTimeout = 10 * time.Second
@@ -25,6 +32,8 @@ const (
 	remoteProbeReply      = "ok\n"
 	remoteProbeErrPrefix  = "err:"
 	remoteProbeNetTimeout = 3 * time.Second
+
+	udpWriteTimeout       = 10 * time.Second
 	remoteProbeMinSpacing = 100 * time.Millisecond
 
 	remoteProbeNetMinSpacing = time.Second
@@ -73,6 +82,9 @@ type RemoteHandler struct {
 	cfgMu         sync.RWMutex
 	filter        *geofilter.Filter
 	blockUnknown  bool
+	sniff         bool
+	sniffTimeout  time.Duration
+	sniffLimit    int
 	exitUpstreams map[string]string
 	lookupIP      func(context.Context, string) ([]net.IP, error)
 	dns           *dnsCache
@@ -97,6 +109,70 @@ func (s *RemoteHandler) SetGeoFilter(filter *geofilter.Filter, blockUnknown bool
 	s.filter = filter
 	s.blockUnknown = blockUnknown
 	s.cfgMu.Unlock()
+}
+
+func (s *RemoteHandler) SetSniff(enabled bool) {
+	s.cfgMu.Lock()
+	s.sniff = enabled
+	s.cfgMu.Unlock()
+}
+
+func (s *RemoteHandler) SetSniffBounds(timeout time.Duration, limit int) {
+	s.cfgMu.Lock()
+	s.sniffTimeout = timeout
+	s.sniffLimit = limit
+	s.cfgMu.Unlock()
+}
+
+func (s *RemoteHandler) sniffConfig() (bool, time.Duration, int) {
+	s.cfgMu.RLock()
+	defer s.cfgMu.RUnlock()
+	return s.sniff, s.sniffTimeout, s.sniffLimit
+}
+
+func (s *RemoteHandler) egressDialer() *egress.Dialer {
+	s.cfgMu.RLock()
+	filter := s.filter
+	blockUnknown := s.blockUnknown
+	s.cfgMu.RUnlock()
+	d := &egress.Dialer{
+		IPV4Only: s.ipv4Only,
+		Lookup: func(ctx context.Context, host string) ([]netip.Addr, error) {
+			ips, err := s.resolveDestinationIPs(ctx, host)
+			if err != nil {
+				return nil, err
+			}
+			out := make([]netip.Addr, 0, len(ips))
+			for _, ip := range ips {
+				if addr := addrFromIP(ip); addr.IsValid() {
+					out = append(out, addr)
+				}
+			}
+			return out, nil
+		},
+	}
+	if filter != nil && (blockUnknown || filter.Active()) {
+		d.Decide = filterDecider{filter: filter, blockUnknown: blockUnknown}
+	}
+	return d
+}
+
+type filterDecider struct {
+	filter       *geofilter.Filter
+	blockUnknown bool
+}
+
+func (d filterDecider) Blocking(host string, addr netip.Addr) bool {
+	decision := d.filter.Decide(geofilter.Query{Host: host, Addr: addr, Default: geofilter.ActionBypass})
+	if decision.Matched {
+		return decision.Action == geofilter.ActionBlock
+	}
+	return d.blockUnknown
+}
+
+func (d filterDecider) Decide(host string, addr netip.Addr) (shrules.Action, bool) {
+	decision := d.filter.Decide(geofilter.Query{Host: host, Addr: addr, Default: geofilter.ActionBypass})
+	return decision.Action, decision.Matched
 }
 
 func (s *RemoteHandler) SetExitUpstreams(upstreams map[string]string) {
@@ -186,7 +262,21 @@ func (s *RemoteHandler) sessionIdentity() (userID, exitNodeID string) {
 	return "", ""
 }
 
-func (s *RemoteHandler) shouldBlock(ip net.IP) bool {
+func (s *RemoteHandler) blockedByName(host string) bool {
+	if host == "" {
+		return false
+	}
+	s.cfgMu.RLock()
+	filter := s.filter
+	s.cfgMu.RUnlock()
+	if filter == nil {
+		return false
+	}
+	decision := filter.Decide(geofilter.Query{Host: host})
+	return decision.Matched && decision.Action == geofilter.ActionBlock
+}
+
+func (s *RemoteHandler) shouldBlock(host string, ip net.IP) bool {
 	s.cfgMu.RLock()
 	filter := s.filter
 	blockUnknown := s.blockUnknown
@@ -194,8 +284,15 @@ func (s *RemoteHandler) shouldBlock(ip net.IP) bool {
 	if filter == nil {
 		return false
 	}
-	if action, ok := filter.MatchAction(ip); ok {
-		return action != geofilter.ActionBypass
+	decision := filter.Decide(geofilter.Query{
+		Host: host,
+		Addr: addrFromIP(ip),
+
+		Default: geofilter.ActionBypass,
+	})
+	if decision.Matched {
+
+		return decision.Action == geofilter.ActionBlock
 	}
 	return blockUnknown
 }
@@ -244,28 +341,24 @@ func (s *RemoteHandler) geoActive() bool {
 	if filter == nil {
 		return false
 	}
-	if blockUnknown {
-		return true
-	}
-	for _, rule := range filter.Rules() {
-		if rule.Enabled && len(rule.CIDRs) > 0 {
-			return true
-		}
-	}
-	return false
+	return blockUnknown || filter.Active()
 }
 
 func (s *RemoteHandler) blockedDestination(ctx context.Context, host string) (net.IP, bool) {
 	if !s.geoActive() {
 		return nil, false
 	}
+
+	if s.blockedByName(host) {
+		return nil, true
+	}
 	ips, err := s.resolveDestinationIPs(ctx, host)
 	if err != nil {
-		s.logger.Warn("remote: resolve destination ", host, " for GeoIP check: ", err)
+		s.logger.Warn("remote: resolve destination ", host, " for rule check: ", err)
 		return nil, true
 	}
 	for _, ip := range ips {
-		if s.shouldBlock(ip) {
+		if s.shouldBlock(host, ip) {
 			return ip, true
 		}
 	}
@@ -291,7 +384,7 @@ func (s *RemoteHandler) blockedConnIP(conn net.Conn) net.IP {
 			ip = net.ParseIP(host)
 		}
 	}
-	if ip == nil || !s.shouldBlock(ip) {
+	if ip == nil || !s.shouldBlock("", ip) {
 		return nil
 	}
 	return ip
@@ -436,6 +529,70 @@ func (s *RemoteHandler) probeInternet() string {
 	return remoteProbeReply
 }
 
+func isLiteralIP(host string) bool {
+	_, err := netip.ParseAddr(host)
+	return err == nil
+}
+
+func (s *RemoteHandler) dialVia(ctx context.Context, host string, port int) (net.Conn, error) {
+	return s.egressDialer().Dial(ctx, host, port)
+}
+
+func (s *RemoteHandler) dialSniffed(stream multiplexing.Stream, streamID, host string, port int) (string, []byte, net.Conn, error) {
+	var (
+		sniffed string
+		replay  []byte
+	)
+	enabled, timeout, limit := s.sniffConfig()
+	if enabled && isLiteralIP(host) && s.hasDomainRules() {
+		sniffed, replay, _ = inspectDestination(stream, port, timeout, limit)
+		if sniffed != "" && s.shouldBlock(sniffed, nil) {
+
+			s.logger.Warn("remote: ", streamID, " blocked sniffed host ", sniffed, " for ", host)
+			return sniffed, replay, nil, fmt.Errorf("%w: %s", egress.ErrBlocked, sniffed)
+		}
+	}
+
+	conn, err := s.dialVia(s.ctx, host, port)
+	if err != nil {
+		return sniffed, replay, nil, err
+	}
+
+	if ip := remoteIP(conn); ip != nil && s.shouldBlock(sniffed, ip) {
+		_ = conn.Close()
+		s.logger.Warn("remote: ", streamID, " blocked connected IP ", ip, " for ", host)
+		return sniffed, replay, nil, fmt.Errorf("%w: %s", egress.ErrBlocked, ip)
+	}
+	return sniffed, replay, conn, nil
+}
+
+func (s *RemoteHandler) hasDomainRules() bool {
+	s.cfgMu.RLock()
+	filter := s.filter
+	s.cfgMu.RUnlock()
+	return filter != nil && filter.HasDomainRules()
+}
+
+func remoteIP(conn net.Conn) net.IP {
+	if conn == nil {
+		return nil
+	}
+	addr := conn.RemoteAddr()
+	if addr == nil {
+		return nil
+	}
+	switch a := addr.(type) {
+	case *net.TCPAddr:
+		return a.IP
+	case *net.UDPAddr:
+		return a.IP
+	}
+	if host, _, err := net.SplitHostPort(addr.String()); err == nil {
+		return net.ParseIP(host)
+	}
+	return nil
+}
+
 func (s *RemoteHandler) handleStream(stream multiplexing.Stream) {
 	streamID := stream.ID()
 	meta := stream.Metadata()
@@ -502,20 +659,34 @@ func (s *RemoteHandler) handleStream(stream multiplexing.Stream) {
 		s.logger.Info("remote: ", streamID, " -> ", target)
 	}
 
-	conn, err := dialTCP(s.ctx, target, s.ipv4Only, upstream)
+	var (
+		sniffedHost string
+		replay      []byte
+		conn        net.Conn
+		err         error
+	)
+	if upstream != "" {
+		conn, err = dialTCP(s.ctx, target, s.ipv4Only, upstream)
+	} else {
+		sniffedHost, replay, conn, err = s.dialSniffed(stream, streamID, host, port)
+	}
 	if err != nil {
 		s.logger.Warn("remote: ", streamID, " connect failed: ", err)
 		s.closeStream(stream)
 		return
 	}
-	if upstream == "" {
-		if blockedIP := s.blockedConnIP(conn); blockedIP != nil {
-			s.logger.Warn("remote: ", streamID, " blocked connected IP by GeoIP filter: ",
-				blockedIP, " (", target, ")")
+	if sniffedHost != "" {
+		s.logger.Debug("remote: ", streamID, " sniffed host ", sniffedHost, " for ", target)
+	}
+
+	if len(replay) > 0 {
+		if _, werr := conn.Write(replay); werr != nil {
+			s.logger.Warn("remote: ", streamID, " replay sniffed bytes: ", werr)
 			_ = conn.Close()
 			s.closeStream(stream)
 			return
 		}
+		replay = nil
 	}
 
 	s.logger.Debug("remote: ", streamID, " connected")
@@ -605,7 +776,10 @@ func (s *RemoteHandler) handleUDPStream(stream multiplexing.Stream, userID, host
 
 	target := net.JoinHostPort(host, strconv.Itoa(port))
 
-	conn, err := dialUDP(s.ctx, target, upstream)
+	flowCtx, flowCancel := context.WithCancel(s.ctx)
+	defer flowCancel()
+
+	conn, err := dialUDP(flowCtx, target, upstream)
 	if err != nil {
 		s.logger.Warn("remote udp: ", streamID, " dial ", target, ": ", err)
 		s.closeStream(stream)
@@ -623,9 +797,12 @@ func (s *RemoteHandler) handleUDPStream(stream multiplexing.Stream, userID, host
 
 	s.logger.Debug("remote udp: ", streamID, " -> ", target)
 
+	_ = conn.SetReadDeadline(time.Now().Add(udpIdleTimeout))
+
 	var closeOnce sync.Once
 	cleanup := func() {
 		closeOnce.Do(func() {
+			flowCancel()
 			if err := conn.Close(); err != nil {
 				s.logger.Debug("remote udp: ", streamID, " close conn: ", err)
 			}
@@ -644,7 +821,7 @@ func (s *RemoteHandler) handleUDPStream(stream multiplexing.Stream, userID, host
 	go func() {
 		defer close(watchDone)
 		select {
-		case <-s.ctx.Done():
+		case <-flowCtx.Done():
 			cleanup()
 		case <-stopWatch:
 		}
@@ -675,12 +852,15 @@ func (s *RemoteHandler) handleUDPStream(stream multiplexing.Stream, userID, host
 				return
 			}
 			s.touchUser(userID)
-			if !s.waitUser(s.ctx, userID, n) {
+			if !s.waitUser(flowCtx, userID, n) {
 				return
 			}
+			_ = conn.SetWriteDeadline(time.Now().Add(udpWriteTimeout))
 			if _, err := conn.Write(buf[:n]); err != nil {
 				return
 			}
+
+			_ = conn.SetReadDeadline(time.Now().Add(udpIdleTimeout))
 		}
 	}()
 
@@ -691,13 +871,16 @@ func (s *RemoteHandler) handleUDPStream(stream multiplexing.Stream, userID, host
 		for {
 			n, err := conn.Read(buf)
 			if err != nil {
+				if errors.Is(err, os.ErrDeadlineExceeded) {
+					s.logger.Debug("remote udp: ", streamID, " idle for ", udpIdleTimeout, ", closing the flow")
+				}
 				return
 			}
 			if n == 0 {
 				continue
 			}
 			s.touchUser(userID)
-			if !s.waitUser(s.ctx, userID, 2+n) {
+			if !s.waitUser(flowCtx, userID, 2+n) {
 				return
 			}
 			binary.BigEndian.PutUint16(out[:2], uint16(n))
@@ -705,6 +888,7 @@ func (s *RemoteHandler) handleUDPStream(stream multiplexing.Stream, userID, host
 			if _, err := stream.Write(out[:2+n]); err != nil {
 				return
 			}
+			_ = conn.SetReadDeadline(time.Now().Add(udpIdleTimeout))
 		}
 	}()
 

@@ -35,7 +35,11 @@ func BuildRuntime(
 
 	eff := d.Defaults.Merge(s.Advanced)
 
-	res, err := d.Build(ctx, s, role, logger, eff)
+	builder, err := d.Builder(role)
+	if err != nil {
+		return nil, err
+	}
+	res, err := builder(ctx, s, role, logger, eff)
 	if err != nil {
 		return nil, err
 	}

@@ -1,40 +1,80 @@
 package geofilter
 
 import (
-	"bufio"
 	"bytes"
 	"encoding/json"
 	"fmt"
 	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
+
+	"github.com/Esteviredzu/shampoore/internal/shrules"
 )
 
 const stateFileName = "rules.state.json"
 
-type Action string
+type Action = shrules.Action
 
 const (
-	ActionBypass Action = "bypass"
-	ActionBlock  Action = "block"
+	ActionBypass = shrules.ActionBypass
+	ActionBlock  = shrules.ActionBlock
+	ActionProxy  = shrules.ActionProxy
 )
 
 type RuleSet struct {
-	Name    string   `json:"name"`
-	CIDRs   []string `json:"cidrs"`
-	Enabled bool     `json:"enabled"`
-	Action  Action   `json:"action"`
+	Name  string   `json:"name"`
+	CIDRs []string `json:"cidrs"`
+	Lines []string `json:"lines,omitempty"`
+
+	Count   int    `json:"count"`
+	Enabled bool   `json:"enabled"`
+	Action  Action `json:"action"`
+}
+
+type Query struct {
+	Host string
+
+	Addr netip.Addr
+
+	Default Action
+}
+
+type Decision struct {
+	Action  Action
+	Matched bool
+
+	Profile string
+}
+
+type compiledProfile struct {
+	name     string
+	lines    []string
+	text     []byte
+	artifact []byte
+	profile  *shrules.Profile
+	defaultA Action
+}
+
+func (c *compiledProfile) source() []byte {
+	if len(c.artifact) > 0 {
+		return c.artifact
+	}
+	return c.text
 }
 
 type ruleSnapshot struct {
 	rules     []RuleSet
 	enabled   map[string]bool
-	nets      map[string][]*net.IPNet
+	compiled  []*compiledProfile
 	statePath string
 	version   uint64
+	active    bool
+	hasDomain bool
 }
 
 type Filter struct {
@@ -49,17 +89,17 @@ type Filter struct {
 }
 
 func NewFilter(action Action) *Filter {
+	if action == "" {
+		action = ActionProxy
+	}
 	f := &Filter{action: action}
 	f.snap.Store(&ruleSnapshot{
 		enabled: make(map[string]bool),
-		nets:    make(map[string][]*net.IPNet),
 	})
 	return f
 }
 
-func (f *Filter) Action() Action {
-	return f.action
-}
+func (f *Filter) Action() Action { return f.action }
 
 func (f *Filter) LoadDir(dir string) error {
 	entries, err := os.ReadDir(dir)
@@ -74,32 +114,54 @@ func (f *Filter) LoadDir(dir string) error {
 	defer f.loadMu.Unlock()
 
 	var firstErr error
-	rules := make([]RuleSet, 0, len(entries))
+
+	type profileFiles struct {
+		text     string
+		artifact string
+	}
+	byName := make(map[string]*profileFiles, len(entries))
+	order := make([]string, 0, len(entries))
 	for _, e := range entries {
 		if e.IsDir() || strings.HasPrefix(e.Name(), ".") || e.Name() == stateFileName {
 			continue
 		}
 		ext := strings.ToLower(filepath.Ext(e.Name()))
-		if ext != ".txt" && ext != ".json" {
+		switch ext {
+		case ".txt", ".rules", ".shrules", ".json":
+		default:
 			continue
 		}
+		name := strings.TrimSuffix(e.Name(), filepath.Ext(e.Name()))
+		files, ok := byName[name]
+		if !ok {
+			files = &profileFiles{}
+			byName[name] = files
+			order = append(order, name)
+		}
 		path := filepath.Join(dir, e.Name())
-		name := strings.TrimSuffix(e.Name(), ext)
+		if ext == ".shrules" {
+			files.artifact = path
+			continue
+		}
 
-		cidrs, err := loadCIDRs(path, ext)
+		if files.text == "" || textPreference(ext) < textPreference(strings.ToLower(filepath.Ext(files.text))) {
+			files.text = path
+		}
+	}
+
+	rules := make([]RuleSet, 0, len(byName))
+	sources := make(map[string]profileSources, len(byName))
+	for _, name := range order {
+		files := byName[name]
+		set, src, err := loadProfile(name, files.text, files.artifact, f.action)
 		if err != nil {
 			if firstErr == nil {
-				firstErr = fmt.Errorf("load rule %q: %w", e.Name(), err)
+				firstErr = fmt.Errorf("load rule %q: %w", name, err)
 			}
 			continue
 		}
-
-		rules = append(rules, RuleSet{
-			Name:    name,
-			CIDRs:   cidrs,
-			Enabled: false,
-			Action:  f.action,
-		})
+		rules = append(rules, set)
+		sources[name] = src
 	}
 
 	statePath := filepath.Join(dir, stateFileName)
@@ -122,17 +184,26 @@ func (f *Filter) LoadDir(dir string) error {
 			}
 		}
 
-		nets := buildNets(rules, enabled)
 		for i := range rules {
 			rules[i].Enabled = enabled[rules[i].Name]
-			rules[i].Action = f.action
+		}
+		compiled, compileErr := compileProfiles(rules, sources, f.action)
+		if compileErr != nil && firstErr == nil {
+			firstErr = compileErr
 		}
 
 		snap := &ruleSnapshot{
 			rules:     rules,
 			enabled:   enabled,
-			nets:      nets,
+			compiled:  compiled,
 			statePath: statePath,
+		}
+		for _, cp := range compiled {
+			if !enabled[cp.name] || cp.profile == nil {
+				continue
+			}
+			snap.active = snap.active || cp.profile.Active()
+			snap.hasDomain = snap.hasDomain || cp.profile.HasDomainRules()
 		}
 
 		f.mu.Lock()
@@ -144,55 +215,156 @@ func (f *Filter) LoadDir(dir string) error {
 			return firstErr
 		}
 		f.mu.Unlock()
-
 	}
 }
 
-func loadCIDRs(path, ext string) ([]string, error) {
-	data, err := os.ReadFile(path)
+func textPreference(ext string) int {
+	switch ext {
+	case ".rules":
+		return 0
+	case ".txt":
+		return 1
+	case ".json":
+		return 2
+	}
+	return 3
+}
+
+type profileSources struct {
+	text     []byte
+	artifact []byte
+}
+
+func loadProfile(name, textPath, artifactPath string, defaultAction Action) (RuleSet, profileSources, error) {
+	var src profileSources
+
+	if artifactPath != "" {
+		data, err := os.ReadFile(artifactPath)
+		if err != nil {
+			return RuleSet{}, src, err
+		}
+		if _, err := shrules.ReadArtifact(bytes.NewReader(data)); err != nil {
+			return RuleSet{}, src, fmt.Errorf("%s: %w", filepath.Base(artifactPath), err)
+		}
+		src.artifact = data
+	}
+
+	set := RuleSet{Name: name, Action: defaultAction}
+	switch {
+	case textPath != "":
+		data, err := os.ReadFile(textPath)
+		if err != nil {
+			return RuleSet{}, src, err
+		}
+		ext := strings.ToLower(filepath.Ext(textPath))
+		text := shrules.TrimBOM(string(data))
+		if ext == ".json" {
+			var js struct {
+				CIDRs []string `json:"cidrs"`
+			}
+			if err := json.Unmarshal(data, &js); err != nil {
+				return RuleSet{}, src, fmt.Errorf("%s: %w", filepath.Base(textPath), err)
+			}
+			text = strings.Join(convertLegacyCIDRs(js.CIDRs), "\n")
+		}
+		src.text = []byte(text)
+
+		if parsed, err := shrules.Parse(text); err == nil {
+			set.Count = len(parsed)
+			for _, rule := range parsed {
+				set.Lines = append(set.Lines, rule.String())
+				if rule.Selector.Kind == shrules.KindIP {
+					set.CIDRs = append(set.CIDRs, rule.Selector.Value)
+				}
+			}
+		} else if len(src.artifact) == 0 {
+			return RuleSet{}, src, err
+		}
+
+	case len(src.artifact) > 0:
+		art, _ := shrules.ReadArtifact(bytes.NewReader(src.artifact))
+		if art != nil {
+			set.Count = len(art.Rules)
+			set.CIDRs = ipLines(art.Rules)
+		}
+
+	default:
+		return RuleSet{}, src, fmt.Errorf("profile has neither text nor artifact")
+	}
+
+	return set, src, nil
+}
+
+func convertLegacyCIDRs(cidrs []string) []string {
+	out := make([]string, 0, len(cidrs))
+	for _, raw := range cidrs {
+		line := strings.TrimSpace(raw)
+		if line == "" {
+			continue
+		}
+		if !strings.Contains(line, "/") {
+			if ip := net.ParseIP(line); ip != nil {
+				if v4 := ip.To4(); v4 != nil {
+					line += "/32"
+				} else {
+					line += "/128"
+				}
+			}
+		}
+		out = append(out, line)
+	}
+	return out
+}
+
+func ipLines(rules []shrules.Rule) []string {
+	var out []string
+	for _, rule := range rules {
+		if rule.Selector.Kind == shrules.KindIP {
+			out = append(out, rule.Selector.Value)
+		}
+	}
+	return out
+}
+
+func compileProfiles(rules []RuleSet, sources map[string]profileSources, defaultAction Action) ([]*compiledProfile, error) {
+	out := make([]*compiledProfile, 0, len(rules))
+	for _, rs := range rules {
+		src := sources[rs.Name]
+		cp := &compiledProfile{
+			name:     rs.Name,
+			lines:    append([]string(nil), rs.Lines...),
+			text:     src.text,
+			artifact: src.artifact,
+			defaultA: defaultAction,
+		}
+		if rs.Enabled {
+			profile, err := compileProfile(rs.Name, cp.source(), defaultAction)
+			if err != nil {
+				return nil, err
+			}
+			cp.profile = profile
+		}
+		out = append(out, cp)
+	}
+	return out, nil
+}
+
+func compileProfile(name string, raw []byte, defaultAction Action) (*shrules.Profile, error) {
+	if len(raw) == 0 {
+		return shrules.NewProfile(name, nil, defaultAction, nil)
+	}
+	if len(raw) >= 4 && string(raw[:4]) == "SHRL" {
+		art, err := shrules.ReadArtifact(bytes.NewReader(raw))
+		if err != nil {
+			return nil, err
+		}
+		return shrules.ProfileFromArtifact(name, art)
+	}
+	rules, err := shrules.Parse(shrules.TrimBOM(string(raw)))
 	if err != nil {
 		return nil, err
 	}
-	if ext == ".json" {
-		var js struct {
-			CIDRs []string `json:"cidrs"`
-		}
-		if err := json.Unmarshal(data, &js); err != nil {
-			return nil, err
-		}
-		return cleanCIDRs(js.CIDRs), nil
-	}
-	var out []string
-	scanner := bufio.NewScanner(bytes.NewReader(data))
-	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if line == "" || strings.HasPrefix(line, "#") {
-			continue
-		}
-		if i := strings.IndexByte(line, '#'); i >= 0 {
-			line = strings.TrimSpace(line[:i])
-		}
-		if line != "" {
-			out = append(out, line)
-		}
-	}
-	if err := scanner.Err(); err != nil {
-		return nil, err
-	}
-	return cleanCIDRs(out), nil
-}
-
-func cleanCIDRs(in []string) []string {
-	out := make([]string, 0, len(in))
-	for _, c := range in {
-		c = strings.TrimSpace(c)
-		if c == "" {
-			continue
-		}
-		out = append(out, c)
-	}
-	return out
+	return shrules.NewProfile(name, rules, defaultAction, nil)
 }
 
 func readStateFile(path string) (map[string]bool, error) {
@@ -225,56 +397,70 @@ func mergeEnabled(base *ruleSnapshot, diskState map[string]bool) map[string]bool
 	return enabled
 }
 
-func buildNets(rules []RuleSet, enabled map[string]bool) map[string][]*net.IPNet {
-	nets := make(map[string][]*net.IPNet, len(rules))
-	for _, rs := range rules {
-		if !enabled[rs.Name] {
-			continue
-		}
-		nets[rs.Name] = parseCIDRs(rs.CIDRs)
-	}
-	return nets
-}
-
-func parseCIDRs(cidrs []string) []*net.IPNet {
-	var nets []*net.IPNet
-	for _, cidr := range cidrs {
-		_, n, err := net.ParseCIDR(cidr)
-		if err == nil {
-			nets = append(nets, n)
-		}
-	}
-	return nets
-}
-
 func (f *Filter) Match(ip net.IP) bool {
 	_, ok := f.MatchAction(ip)
 	return ok
 }
 
 func (f *Filter) MatchAction(ip net.IP) (Action, bool) {
-	if ip == nil {
+	addr, ok := netipFromIP(ip)
+	if !ok {
 		return "", false
 	}
+	d := f.Decide(Query{Addr: addr})
+	return d.Action, d.Matched
+}
+
+func netipFromIP(ip net.IP) (netip.Addr, bool) {
+	if ip == nil {
+		return netip.Addr{}, false
+	}
+	addr, ok := netip.AddrFromSlice(ip)
+	if !ok {
+		return netip.Addr{}, false
+	}
+	return addr.Unmap(), true
+}
+
+func (f *Filter) Decide(q Query) Decision {
 	snap := f.snap.Load()
 	if snap == nil {
-		return "", false
+		return Decision{Action: f.defaultFor(q), Matched: false}
 	}
-	for _, rs := range snap.rules {
-		if !snap.enabled[rs.Name] {
+	for _, cp := range snap.compiled {
+		if !snap.enabled[cp.name] || cp.profile == nil || !cp.profile.Active() {
 			continue
 		}
-		for _, n := range snap.nets[rs.Name] {
-			if n.Contains(ip) {
-				action := rs.Action
-				if action == "" {
-					action = f.action
-				}
-				return action, true
-			}
+		if action, ok := cp.profile.Decide(q.Host, q.Addr); ok {
+			return Decision{Action: action, Matched: true, Profile: cp.name}
 		}
 	}
-	return "", false
+	return Decision{Action: f.defaultFor(q), Matched: false}
+}
+
+func (f *Filter) DecideHost(host string, addr netip.Addr) Decision {
+	return f.Decide(Query{Host: host, Addr: addr})
+}
+
+func (f *Filter) DecideIP(addr netip.Addr) Decision {
+	return f.Decide(Query{Addr: addr})
+}
+
+func (f *Filter) defaultFor(q Query) Action {
+	if q.Default != "" {
+		return q.Default
+	}
+	return f.action
+}
+
+func (f *Filter) Active() bool {
+	snap := f.snap.Load()
+	return snap != nil && snap.active
+}
+
+func (f *Filter) HasDomainRules() bool {
+	snap := f.snap.Load()
+	return snap != nil && snap.hasDomain
 }
 
 func (f *Filter) Rules() []RuleSet {
@@ -286,6 +472,7 @@ func (f *Filter) Rules() []RuleSet {
 	for i, rs := range snap.rules {
 		out[i] = rs
 		out[i].CIDRs = append([]string(nil), rs.CIDRs...)
+		out[i].Lines = append([]string(nil), rs.Lines...)
 		out[i].Enabled = snap.enabled[rs.Name]
 	}
 	return out
@@ -310,34 +497,42 @@ func (f *Filter) SetEnabled(name string, on bool) error {
 		return fmt.Errorf("rule %q not found", name)
 	}
 
+	rules := make([]RuleSet, len(cur.rules))
+	copy(rules, cur.rules)
+	rules[idx].Enabled = on
+
 	enabled := make(map[string]bool, len(cur.enabled)+1)
 	for ruleName, ruleOn := range cur.enabled {
 		enabled[ruleName] = ruleOn
 	}
 	enabled[name] = on
 
-	nets := make(map[string][]*net.IPNet, len(cur.nets)+1)
-	for ruleName, ruleNets := range cur.nets {
-		nets[ruleName] = ruleNets
+	sources := make(map[string]profileSources, len(cur.compiled))
+	for _, cp := range cur.compiled {
+		sources[cp.name] = profileSources{text: cp.text, artifact: cp.artifact}
 	}
-	if on {
-		nets[name] = parseCIDRs(cur.rules[idx].CIDRs)
-	} else {
-		delete(nets, name)
+	compiled, err := compileProfiles(rules, sources, f.action)
+	if err != nil {
+		f.mu.Unlock()
+		return err
 	}
 
-	rules := make([]RuleSet, len(cur.rules))
-	copy(rules, cur.rules)
-	rules[idx].Enabled = on
-
-	f.version++
 	snap := &ruleSnapshot{
 		rules:     rules,
 		enabled:   enabled,
-		nets:      nets,
+		compiled:  compiled,
 		statePath: cur.statePath,
-		version:   f.version,
 	}
+	for _, cp := range compiled {
+		if !enabled[cp.name] || cp.profile == nil {
+			continue
+		}
+		snap.active = snap.active || cp.profile.Active()
+		snap.hasDomain = snap.hasDomain || cp.profile.HasDomainRules()
+	}
+
+	f.version++
+	snap.version = f.version
 	f.snap.Store(snap)
 	f.mu.Unlock()
 
@@ -356,36 +551,6 @@ func (f *Filter) EnabledCIDRs() []string {
 		}
 	}
 	return out
-}
-
-func (f *Filter) EnableAll() {
-	f.mu.Lock()
-	cur := f.snap.Load()
-	if cur == nil {
-		f.mu.Unlock()
-		return
-	}
-
-	enabled := make(map[string]bool, len(cur.rules))
-	rules := make([]RuleSet, len(cur.rules))
-	nets := make(map[string][]*net.IPNet, len(cur.rules))
-	for i, rs := range cur.rules {
-		enabled[rs.Name] = true
-		rules[i] = rs
-		rules[i].Enabled = true
-		nets[rs.Name] = parseCIDRs(rs.CIDRs)
-	}
-
-	f.version++
-	snap := &ruleSnapshot{
-		rules:     rules,
-		enabled:   enabled,
-		nets:      nets,
-		statePath: cur.statePath,
-		version:   f.version,
-	}
-	f.snap.Store(snap)
-	f.mu.Unlock()
 }
 
 func (f *Filter) saveState(snap *ruleSnapshot) error {
@@ -431,4 +596,17 @@ func (f *Filter) saveState(snap *ruleSnapshot) error {
 	}
 	f.written = snap.version
 	return nil
+}
+
+func (f *Filter) ProfileNames() []string {
+	snap := f.snap.Load()
+	if snap == nil {
+		return nil
+	}
+	out := make([]string, 0, len(snap.rules))
+	for _, rs := range snap.rules {
+		out = append(out, rs.Name)
+	}
+	sort.Strings(out)
+	return out
 }

@@ -2,8 +2,11 @@ package app
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/url"
+	"strings"
+	"sync"
 
 	"github.com/Esteviredzu/shampoore/internal/auth"
 	"github.com/Esteviredzu/shampoore/internal/capability"
@@ -41,6 +44,34 @@ type RelaySidecarProvider interface {
 	RelaySidecars() []capability.RelaySidecar
 }
 
+var (
+	sidecarsMu sync.RWMutex
+	sidecars   = map[string]func() []capability.RelaySidecar{}
+)
+
+func RegisterRelaySidecars(kind string, factory func() []capability.RelaySidecar) error {
+	kind = strings.TrimSpace(kind)
+	if kind == "" {
+		return errors.New("app: sidecar kind is required")
+	}
+	if factory == nil {
+		return fmt.Errorf("app: sidecars for %q are nil", kind)
+	}
+	sidecarsMu.Lock()
+	defer sidecarsMu.Unlock()
+	if _, exists := sidecars[kind]; exists {
+		return fmt.Errorf("app: sidecars for %q are already registered", kind)
+	}
+	sidecars[kind] = factory
+	return nil
+}
+
+func MustRegisterRelaySidecars(kind string, factory func() []capability.RelaySidecar) {
+	if err := RegisterRelaySidecars(kind, factory); err != nil {
+		panic(err)
+	}
+}
+
 func MultiKinds() []string {
 	var out []string
 	for _, d := range AllDescriptors() {
@@ -71,6 +102,12 @@ func PrimaryMultiKind() string {
 }
 
 func (d Descriptor) RelaySidecars() []capability.RelaySidecar {
+	sidecarsMu.RLock()
+	factory, ok := sidecars[d.Kind]
+	sidecarsMu.RUnlock()
+	if ok && factory != nil {
+		return factory()
+	}
 	if d.Caps.Relay == nil {
 		return nil
 	}

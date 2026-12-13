@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net"
 	"os"
 	"path/filepath"
 	"sort"
@@ -35,6 +34,10 @@ type Manager struct {
 
 	exitMu        sync.RWMutex
 	exitUpstreams map[string]string
+
+	rulesMu  sync.RWMutex
+	rulesDir string
+	sniff    bool
 
 	mu      sync.Mutex
 	entries map[string]*ManagedEntry
@@ -80,27 +83,53 @@ func New(dir string, logger *logging.Logger, filter *geofilter.Filter, blockUnkn
 		logger:       logger,
 		filter:       filter,
 		blockUnknown: blockUnknown,
-		entries:      map[string]*ManagedEntry{},
-		state:        &State{data: map[string]bool{}},
-		limits:       userlimit.New(),
+
+		sniff:   true,
+		entries: map[string]*ManagedEntry{},
+		state:   &State{data: map[string]bool{}},
+		limits:  userlimit.New(),
 	}
 }
 
-func (m *Manager) shouldBlock(ip net.IP) bool {
-	if m.filter == nil {
-		return false
-	}
-	if m.filter.Match(ip) {
-		return true
-	}
-	if m.blockUnknown {
-		return true
-	}
-	return false
-}
+func (m *Manager) SetSniffing(enabled bool) { m.sniff = enabled }
+
+func (m *Manager) sniffing() bool { return m.sniff }
 
 func (m *Manager) SetStartAll(v bool) {
 	m.startAll = v
+}
+
+func (m *Manager) SetRulesDir(dir string) {
+	m.rulesMu.Lock()
+	m.rulesDir = dir
+	m.rulesMu.Unlock()
+}
+
+func (m *Manager) ReloadRules(dir string) error {
+	if m.filter == nil {
+		return fmt.Errorf("manager: rules are not configured")
+	}
+	if dir == "" {
+		m.rulesMu.RLock()
+		dir = m.rulesDir
+		m.rulesMu.RUnlock()
+	}
+	if dir == "" {
+		return fmt.Errorf("manager: rules directory is not configured")
+	}
+	if err := m.filter.LoadDir(dir); err != nil {
+		return err
+	}
+	if m.logger != nil {
+		enabled := 0
+		for _, rule := range m.filter.Rules() {
+			if rule.Enabled {
+				enabled++
+			}
+		}
+		m.logger.Info("manager: rules reloaded from ", dir, " (", enabled, " enabled profiles)")
+	}
+	return nil
 }
 
 func (m *Manager) SetExitUpstreams(upstreams map[string]string) {
@@ -348,6 +377,7 @@ func (m *Manager) startEntrySync(me *ManagedEntry, gen uint64) error {
 
 	handler := socks5.NewRemoteHandler(ctx, mux, logger, 32768, app.IPv4Only)
 	handler.SetGeoFilter(m.filter, m.blockUnknown)
+	handler.SetSniff(m.sniff)
 	handler.SetExitUpstreams(m.exitUpstreamsSnapshot())
 	handler.SetUserLimiter(m.limits)
 	go func() {
@@ -400,6 +430,7 @@ func (m *Manager) startSessionServer(
 	sessions.SetSessionHandler(func(sctx context.Context, mux multiplexing.StreamMultiplexer) error {
 		handler := socks5.NewRemoteHandler(sctx, mux, logger, 32768, app.IPv4Only)
 		handler.SetGeoFilter(m.filter, m.blockUnknown)
+		handler.SetSniff(m.sniff)
 		handler.SetExitUpstreams(m.exitUpstreamsSnapshot())
 		handler.SetUserLimiter(m.limits)
 		err := handler.Run()

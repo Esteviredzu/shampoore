@@ -18,7 +18,7 @@ import (
 	"github.com/Esteviredzu/shampoore/internal/runtime"
 	"github.com/Esteviredzu/shampoore/internal/socks5"
 
-	_ "github.com/Esteviredzu/shampoore/internal/transport/all"
+	_ "github.com/Esteviredzu/shampoore/internal/transport/all/client"
 )
 
 func main() {
@@ -57,19 +57,11 @@ func main() {
 		lg.Warn("client: rules load: ", err)
 	}
 
-	hasEnabled := false
 	for _, r := range filter.Rules() {
-		if r.Enabled {
-			hasEnabled = true
-			break
-		}
+		lg.Info("client: rule loaded: ", r.Name, " rules=", r.Count, " enabled=", r.Enabled)
 	}
-	if !hasEnabled {
-		filter.EnableAll()
-	}
-
-	for _, r := range filter.Rules() {
-		lg.Info("client: rule loaded: ", r.Name, " cidrs=", len(r.CIDRs), " enabled=", r.Enabled)
+	if !filter.Active() {
+		lg.Info("client: no enabled rule profiles; all traffic follows the tunnel")
 	}
 
 	ctx, cancel := signal.NotifyContext(

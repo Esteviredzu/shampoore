@@ -10,6 +10,12 @@ func defaultAdvanced() Values {
 		"tun_auto_route": true,
 		"tun_dns":        "1.1.1.1:53,8.8.8.8:53",
 
+		"dns_intercept": true,
+		"dns_doh_host":  "dns.google",
+		"dns_doh_path":  "/dns-query",
+
+		"block_quic": false,
+
 		"socks5_listen": "127.0.0.1:1080",
 	}
 }

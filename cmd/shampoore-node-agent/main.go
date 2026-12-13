@@ -22,6 +22,8 @@ func main() {
 	controlSocket := flag.String("control-socket", envDefault("CONTROL_SOCKET", "/run/shampoore/shampoore.sock"), "shampoore-server control socket")
 	configsDir := flag.String("configs-dir", envDefault("CONFIGS_DIR", "/opt/shampoore/configs"), "server configs directory")
 	stateFile := flag.String("state", envDefault("STATE_FILE", "/opt/shampoore/agent-state.json"), "agent state file")
+	rulesDir := flag.String("rules-dir", envDefault("RULES_DIR", "/var/lib/shampoore/rules"), "writable directory for compiled .shrules artifacts (empty disables rule sync)")
+	rulesInterval := flag.Duration("rules-interval", envDuration("RULES_INTERVAL", 60*time.Second), "how often to check for new compiled rules")
 	interval := flag.Duration("interval", envDuration("INTERVAL", 2*time.Second), "sync interval (also the host metrics heartbeat)")
 	showVersion := flag.Bool("version", false, "print version and exit")
 	flag.Parse()
@@ -50,6 +52,8 @@ func main() {
 		ConfigsDir:    *configsDir,
 		StateFile:     *stateFile,
 		Interval:      *interval,
+		RulesDir:      *rulesDir,
+		RulesInterval: *rulesInterval,
 	})
 
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)

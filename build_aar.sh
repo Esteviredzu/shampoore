@@ -6,9 +6,9 @@ cd "$(dirname "$0")"
 rm -f shampoore.aar shampoore-sources.jar
 
 gomobile bind \
-    -target=android/arm64,android/arm \
+    -target=android/arm64 \
     -androidapi 21 \
-    -ldflags="-checklinkname=0" \
+    -ldflags="-s -w -checklinkname=0" \
     -o shampoore.aar \
     ./mobile
 

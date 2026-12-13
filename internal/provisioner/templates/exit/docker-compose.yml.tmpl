@@ -6,11 +6,11 @@ services:
       - /opt/shampoore/bin/shampoore-server
       - --configs-dir=/var/lib/shampoore/configs
       - --control-socket=/run/shampoore/shampoore.sock
-      - --rules-dir=/opt/shampoore/rules
+      - --rules-dir=/var/lib/shampoore/rules
     volumes:
       - ./bin/shampoore-server:/opt/shampoore/bin/shampoore-server:ro
       - /var/lib/shampoore/configs:/var/lib/shampoore/configs
-      - ./rules:/opt/shampoore/rules:ro
+      - /var/lib/shampoore/rules:/var/lib/shampoore/rules
       - shampoore-run:/run/shampoore
       - /etc/ssl/certs:/etc/ssl/certs:ro
 
@@ -26,6 +26,9 @@ services:
     volumes:
       - ./bin/shampoore-node-agent:/opt/shampoore/bin/shampoore-node-agent:ro
       - /var/lib/shampoore/configs:/var/lib/shampoore/configs
+      # The agent writes compiled .shrules artifacts here and the server reads
+      # them; the directory must stay writable by both containers.
+      - /var/lib/shampoore/rules:/var/lib/shampoore/rules
       - shampoore-run:/run/shampoore
       - agent_state:/opt/shampoore/state
       - /etc/ssl/certs:/etc/ssl/certs:ro

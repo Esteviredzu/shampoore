@@ -17,6 +17,10 @@ import (
 	"github.com/Esteviredzu/shampoore/internal/netdial"
 )
 
+const (
+	kind = "yandex"
+)
+
 func init() {
 	if err := app.RegisterEngine(app.EngineDescriptor{
 		Kind:        "board",
@@ -35,7 +39,7 @@ func init() {
 	}
 
 	err := app.RegisterDescriptor(app.Descriptor{
-		Kind:        "yandex",
+		Kind:        kind,
 		DisplayName: "Yandex Board",
 		Engine:      "board",
 		Description: "Yandex Board as a channel",
@@ -85,7 +89,6 @@ func init() {
 		DecodeURL: decodeURL,
 		EncodeURL: encodeURL,
 		Validate:  validate,
-		Build:     buildTransport,
 
 		FinalizeRoute:           finalizeRoute,
 		NormalizeRouteTransport: normalizeRouteTransport,
@@ -105,41 +108,57 @@ func init() {
 	}
 }
 
-func buildTransport(
-	ctx context.Context,
-	s *app.Settings,
-	role string,
-	logger logging.ContextLogger,
-	eff app.Values,
-) (*app.BuildResult, error) {
+type yandexBuildEnv struct {
+	cfg      Config
+	password string
+	resolver func(string) (string, error)
+	bypass   []string
+}
+
+func resolveBuild(s *app.Settings, role string, registry *auth.UserRegistry, logger logging.ContextLogger) (yandexBuildEnv, error) {
 	cfg := DefaultConfig()
 	if data := s.TransportData(); len(data) > 0 {
 		if err := json.Unmarshal(data, &cfg); err != nil {
-			return nil, err
+			return yandexBuildEnv{}, err
 		}
 	}
 	if err := cfg.Validate(); err != nil {
-		return nil, err
-	}
-
-	var registry *auth.UserRegistry
-	if role == "server" {
-		var registryErr error
-		registry, registryErr = buildUserRegistry(cfg.Users)
-		if registryErr != nil {
-			return nil, registryErr
-		}
+		return yandexBuildEnv{}, err
 	}
 
 	logger.Info("yandex: namespace=", cfg.Namespace)
 
 	namespace := effectiveNamespace(cfg)
 	password := pipePassword(namespace, s.EncryptionPassword)
-	passwordResolver := namespacePasswordResolver(namespace,
-		passwordResolverForRole(role, registry, s.EncryptionPassword))
 	if namespace == "" {
 		logger.Warn("yandex: transport namespace is empty; SecurePipe is not route-salted (regenerate the route config)")
 	}
+	return yandexBuildEnv{
+		cfg:      cfg,
+		password: password,
+		resolver: namespacePasswordResolver(namespace, passwordResolverForRole(role, registry, s.EncryptionPassword)),
+		bypass:   boardBypass(context.Background()),
+	}, nil
+}
+
+func boardBypass(ctx context.Context) []string {
+	hosts := boardBypassHosts()
+	bypass := append([]string{}, hosts...)
+	for _, host := range hosts {
+		bypass = append(bypass, netdial.ResolveIPv4(ctx, host)...)
+	}
+	return bypass
+}
+
+func newSession(
+	ctx context.Context,
+	s *app.Settings,
+	role string,
+	env yandexBuildEnv,
+	logger logging.ContextLogger,
+	eff app.Values,
+) (*reliability.ReliableSession, error) {
+	cfg := env.cfg
 
 	connector := func(connectCtx context.Context) (*BoardClient, error) {
 		creds, err := Bootstrap(connectCtx, cfg.Hash, cfg.UTLSProfile)
@@ -171,26 +190,63 @@ func buildTransport(
 
 	pipe := NewYandexPipeLazy(connector, logger, pipeCfg)
 
-	session, err := reliability.NewReliableSession(pipe, logger, reliability.Config{
+	return reliability.NewReliableSession(pipe, logger, reliability.Config{
 		Window:             eff.Int("reliable_window", 64),
 		ChunkSize:          eff.Int("reliable_chunk", 9000),
-		EncryptionPassword: password,
+		EncryptionPassword: env.password,
 		Role:               role,
 		UserID:             s.UserID,
-		PasswordResolver:   passwordResolver,
+		PasswordResolver:   env.resolver,
 	})
+}
+
+func buildClient(
+	ctx context.Context,
+	s *app.Settings,
+	logger logging.ContextLogger,
+	eff app.Values,
+) (*app.BuildResult, error) {
+	env, err := resolveBuild(s, app.RoleClient, nil, logger)
+	if err != nil {
+		return nil, err
+	}
+	session, err := newSession(ctx, s, app.RoleClient, env, logger, eff)
+	if err != nil {
+		return nil, err
+	}
+	return &app.BuildResult{
+		Transport:   session,
+		BypassHosts: env.bypass,
+	}, nil
+}
+
+func buildServer(
+	ctx context.Context,
+	s *app.Settings,
+	logger logging.ContextLogger,
+	eff app.Values,
+) (*app.BuildResult, error) {
+	cfg := DefaultConfig()
+	if data := s.TransportData(); len(data) > 0 {
+		if err := json.Unmarshal(data, &cfg); err != nil {
+			return nil, err
+		}
+	}
+	registry, err := buildUserRegistry(cfg.Users)
+	if err != nil {
+		return nil, err
+	}
+	env, err := resolveBuild(s, app.RoleServer, registry, logger)
+	if err != nil {
+		return nil, err
+	}
+	session, err := newSession(ctx, s, app.RoleServer, env, logger, eff)
 	if err != nil {
 		return nil, err
 	}
 
-	bypassHosts := boardBypassHosts()
-	bypass := append([]string{}, bypassHosts...)
-	for _, host := range bypassHosts {
-		bypass = append(bypass, netdial.ResolveIPv4(ctx, host)...)
-	}
-
 	var sides []app.SideService
-	if role == "server" && cfg.EffectiveWorkerEnabled() {
+	if cfg.EffectiveWorkerEnabled() {
 		workerCfg := WorkerConfig{
 			Threshold:    time.Duration(cfg.WorkerThresholdSec) * time.Second,
 			ScanInterval: time.Duration(cfg.WorkerScanSec) * time.Second,
@@ -201,26 +257,18 @@ func buildTransport(
 		sides = append(sides, NewCleanupWorker(cfg.Hash, cfg.UTLSProfile, logger, workerCfg))
 	}
 
-	if role == "server" {
-		srv := app.NewSingleSessionServer(session, logger, tunnel.Config{
-			FlushThreshold: eff.Int("mux_flush_threshold", 12000),
-			FlushInterval:  time.Duration(eff.Int("mux_flush_ms", 20)) * time.Millisecond,
-			FlushJitter:    time.Duration(eff.Int("mux_flush_jitter_ms", 10)) * time.Millisecond,
-			Registry:       registry,
-			ExitNodeID:     s.ExitNodeID,
-		}, registry, userIDs(cfg.Users))
-		return &app.BuildResult{
-			SessionServer: srv,
-			UserRegistry:  registry,
-			BypassHosts:   bypass,
-			Side:          sides,
-		}, nil
-	}
-
+	srv := app.NewSingleSessionServer(session, logger, tunnel.Config{
+		FlushThreshold: eff.Int("mux_flush_threshold", 12000),
+		FlushInterval:  time.Duration(eff.Int("mux_flush_ms", 20)) * time.Millisecond,
+		FlushJitter:    time.Duration(eff.Int("mux_flush_jitter_ms", 10)) * time.Millisecond,
+		Registry:       registry,
+		ExitNodeID:     s.ExitNodeID,
+	}, registry, userIDs(cfg.Users))
 	return &app.BuildResult{
-		Transport:   session,
-		BypassHosts: bypass,
-		Side:        sides,
+		SessionServer: srv,
+		UserRegistry:  registry,
+		BypassHosts:   env.bypass,
+		Side:          sides,
 	}, nil
 }
 

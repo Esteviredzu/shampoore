@@ -47,7 +47,11 @@ func buildSubflow(
 		ExitNodeID:         exitNodeID,
 		EncryptionPassword: password,
 	}
-	res, err := d.Build(context.Background(), settings, role, logger, d.Defaults.Merge(settings.Advanced))
+	builder, err := d.Builder(role)
+	if err != nil {
+		t.Fatalf("builder %s %s: %v", role, kind, err)
+	}
+	res, err := builder(context.Background(), settings, role, logger, d.Defaults.Merge(settings.Advanced))
 	if err != nil {
 		t.Fatalf("build %s %s: %v", role, kind, err)
 	}

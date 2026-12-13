@@ -185,9 +185,7 @@ func RegisterDescriptor(d Descriptor) error {
 	if d.Kind == "" {
 		return errors.New("app: descriptor kind is empty")
 	}
-	if d.Build == nil {
-		return fmt.Errorf("app: descriptor %q: Build is nil", d.Kind)
-	}
+
 	if d.Defaults == nil {
 		d.Defaults = NewValues()
 	}
@@ -276,6 +274,38 @@ func (d Descriptor) FieldByRole(role FieldRole) (Field, bool) {
 func (d Descriptor) HasRole(role FieldRole) bool {
 	_, ok := d.FieldByRole(role)
 	return ok
+}
+
+func ClientVisible(f Field) bool {
+	if f.Internal || f.ServerOnly {
+		return false
+	}
+	switch f.Role {
+	case RoleServerOnly, RoleDecoyRepo:
+		return false
+	}
+	return true
+}
+
+func (d Descriptor) ClientFields() []Field {
+	out := make([]Field, 0, len(d.Fields))
+	for _, f := range d.Fields {
+		if ClientVisible(f) {
+			out = append(out, f)
+		}
+	}
+	return out
+}
+
+func (d Descriptor) PanelFields() []Field {
+	out := make([]Field, 0, len(d.Fields))
+	for _, f := range d.Fields {
+		if f.Internal {
+			continue
+		}
+		out = append(out, f)
+	}
+	return out
 }
 
 func (d Descriptor) ProtocolKeys() map[FieldRole]string {

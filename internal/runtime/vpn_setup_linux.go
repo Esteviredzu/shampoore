@@ -10,6 +10,10 @@ import (
 	"github.com/Esteviredzu/shampoore/internal/multiplexing"
 )
 
+func dnsEnabledForTUN(s *app.Settings) bool {
+	return DNSSettingsFrom(s).Enabled
+}
+
 func StartClientTUN(
 	ctx context.Context,
 	s *app.Settings,
@@ -26,11 +30,15 @@ func StartClientTUN(
 		BypassHosts:  ComputeBypassHosts(s, rt),
 		DNSServers:   eff.StringSlice("tun_dns", []string{"1.1.1.1:53", "8.8.8.8:53"}),
 		ConnectedIPs: rt.ConnectedIPs,
+		InterceptDNS: dnsEnabledForTUN(s),
 	}
 	AttachMuxForTUN(mux)
 	if filter != nil {
 		AttachFilterForTUN(filter)
 	}
+	dns := AttachDNSForTUN(filter, mux, DNSSettingsFrom(s))
+	defer DetachDNSForTUN(dns)
+
 	err := StartTUN(ctx, tunCfg, mux)
 	DetachMuxForTUN(mux)
 	return err
