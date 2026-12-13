@@ -101,7 +101,7 @@
 block geosite:category-ads-all
 direct geoip:private
 direct domain:ru
-direct domain:рф
+direct domain:xn--p1ai
 direct domain:su
 direct geosite:category-ru
 direct geoip:ru
@@ -115,7 +115,7 @@ direct geoip:ru
 block geosite:category-ads-all
 block geoip:private
 block domain:ru
-block domain:рф
+block domain:xn--p1ai
 block domain:su
 block geosite:category-ru
 block geoip:ru
