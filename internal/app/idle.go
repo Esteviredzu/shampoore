@@ -10,6 +10,8 @@ import (
 
 const idleSampleEvery = time.Second
 
+var idleStreamActivityWindow = 30 * time.Second
+
 type idleLayerSource func() []transport.Layer
 
 type idleStreamCounter interface {
@@ -54,6 +56,7 @@ func (r *Runtime) SetIdleSampling(ctx context.Context) {
 
 	agg := transport.NewStatsAggregatorWithTTL(idleSampleEvery)
 	var prevSent, prevRecv int64
+	var lastTraffic time.Time
 	sample := func() idle.Sample {
 		stats := agg.Update(src())
 		sent := stats.Overall.UsefulSent
@@ -67,6 +70,9 @@ func (r *Runtime) SetIdleSampling(ctx context.Context) {
 		if dr < 0 {
 			dr = 0
 		}
+		if ds > 0 || dr > 0 {
+			lastTraffic = time.Now()
+		}
 
 		var streams int
 		var queued int64
@@ -75,6 +81,10 @@ func (r *Runtime) SetIdleSampling(ctx context.Context) {
 		}
 		if qc, ok := mux.(idleQueueCounter); ok {
 			queued = qc.QueuedBytes()
+		}
+
+		if queued == 0 && (lastTraffic.IsZero() || time.Since(lastTraffic) > idleStreamActivityWindow) {
+			streams = 0
 		}
 
 		downloading := streams > 0 || queued > 0 || dr >= 64<<10

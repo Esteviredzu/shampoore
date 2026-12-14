@@ -43,6 +43,10 @@ type relayCandidate struct {
 	instance RelayInstance
 }
 
+type relayPortPinner interface {
+	RelayPinnedPorts() map[int]int
+}
+
 func RelayInstances(node panelstore.Node, routes []panelstore.Route, nodes []panelstore.Node, local bool) ([]RelayInstance, error) {
 	if !node.IsRelay {
 		return nil, nil
@@ -111,6 +115,17 @@ func RelayInstances(node panelstore.Node, routes []panelstore.Route, nodes []pan
 		ports := make([]int, span)
 		for i := 0; i < span; i++ {
 			ports[i] = start + offset*span + i
+		}
+
+		if descriptor.Caps.Relay != nil {
+			if pinner, ok := descriptor.Caps.Relay.(relayPortPinner); ok {
+				for slot, base := range pinner.RelayPinnedPorts() {
+					if slot < 0 || slot >= span || base <= 0 {
+						continue
+					}
+					ports[slot] = base + offset
+				}
+			}
 		}
 		service := fmt.Sprintf("relay-route-%d", candidate.route.ID)
 		if candidate.route.TransportType != candidate.subflow.Type || len(candidate.route.Transports) > 0 {

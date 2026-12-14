@@ -511,14 +511,21 @@ type HealthSnapshot struct {
 	RTTVAR      time.Duration
 	QueuedBytes int64
 	Resets      uint64
+
+	LastRecv time.Time
 }
 
 func (m *TunnelMultiplexer) Health() HealthSnapshot {
+	last := time.Time{}
+	if ns := m.lastRecv.Load(); ns > 0 {
+		last = time.Unix(0, ns)
+	}
 	return HealthSnapshot{
 		SRTT:        time.Duration(m.srttNs.Load()),
 		RTTVAR:      time.Duration(m.rttvarNs.Load()),
 		QueuedBytes: m.queuedBytes.Load(),
 		Resets:      m.resetCount.Load(),
+		LastRecv:    last,
 	}
 }
 
@@ -1632,7 +1639,8 @@ func (m *TunnelMultiplexer) retireEpochLocked(epoch uint32) {
 }
 
 func (m *TunnelMultiplexer) handleFrame(f *TunnelFrame) {
-	if f != nil {
+
+	if f != nil && f.Type == FrameHello {
 		m.helloAcked.Store(true)
 	}
 	switch f.Type {

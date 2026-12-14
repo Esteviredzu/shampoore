@@ -25,14 +25,15 @@ import (
 )
 
 const (
-	dialTimeout         = 30 * time.Second
-	tlsHandshakeTimeout = 10 * time.Second
-	wsHandshakeTimeout  = 10 * time.Second
-	idleConnTimeout     = 10 * time.Minute
-	keepAlivePeriod     = 30 * time.Second
+	dialTimeout        = 30 * time.Second
+	wsHandshakeTimeout = 10 * time.Second
+	idleConnTimeout    = 10 * time.Minute
+	keepAlivePeriod    = 30 * time.Second
 
 	happyEyeballsDelay = 250 * time.Millisecond
 )
+
+var tlsHandshakeTimeout = 10 * time.Second
 
 func newDialer() *net.Dialer {
 	return &net.Dialer{
@@ -227,10 +228,20 @@ func DialContextFP(ctx context.Context, network, addr, serverName string, alpn [
 		serverName = HostFromAddr(addr)
 	}
 
-	raw, err := dialUTLSTransport(ctx, network, addr, fp)
+	host := HostFromAddr(addr)
+	exclude, maxSeg, _ := failedHandshakes.retryPlan(addr)
+	tcpStart := time.Now()
+	raw, err := dialUTLSTransport(ctx, network, addr, fp, exclude, maxSeg)
 	if err != nil {
-		return nil, fmt.Errorf("utlsdial: dial %s: %w", addr, err)
+		if errors.Is(err, netdial.ErrAllAddressesExcluded) {
+
+			raw, err = dialUTLSTransport(ctx, network, addr, fp, nil, maxSeg)
+		}
+		if err != nil {
+			return nil, fmt.Errorf("utlsdial: dial %s: %w", addr, err)
+		}
 	}
+	tcpTook := time.Since(tcpStart)
 
 	cfg := &utls.Config{
 		ServerName:         serverName,
@@ -238,7 +249,8 @@ func DialContextFP(ctx context.Context, network, addr, serverName string, alpn [
 		MinVersion:         utls.VersionTLS12,
 		InsecureSkipVerify: insecureSkipVerify.Load(),
 	}
-	uconn, err := newUConnFP(raw, cfg, fp, alpn)
+	counting := &countingConn{Conn: raw}
+	uconn, err := newUConnFP(counting, cfg, fp, alpn)
 	if err != nil {
 		_ = raw.Close()
 		return nil, fmt.Errorf("utlsdial: client hello: %w", err)
@@ -247,19 +259,23 @@ func DialContextFP(ctx context.Context, network, addr, serverName string, alpn [
 	handshakeCtx, cancel := context.WithTimeout(ctx, tlsHandshakeTimeout)
 	defer cancel()
 	if err := uconn.HandshakeContext(handshakeCtx); err != nil {
+		failedAddr := raw.RemoteAddr().String()
+		logHandshakeFailure(raw, counting.written, tcpTook, err)
 		_ = raw.Close()
+		failedHandshakes.noteFailure(host, failedAddr)
 		return nil, fmt.Errorf("utlsdial: tls handshake %s: %w", serverName, err)
 	}
+	failedHandshakes.forget(host)
 	return &tlsConn{UConn: uconn}, nil
 }
 
-func dialUTLSTransport(ctx context.Context, network, addr string, fp Fingerprint) (net.Conn, error) {
+func dialUTLSTransport(ctx context.Context, network, addr string, fp Fingerprint, exclude map[string]bool, maxSeg int) (net.Conn, error) {
 	proxyURL, err := proxyForTarget(addr)
 	if err != nil {
 		return nil, err
 	}
 	if proxyURL == nil {
-		return newDialer().DialContext(ctx, network, addr)
+		return netdial.DialContextExcluding(ctx, network, addr, exclude, maxSeg)
 	}
 	if proxyURL.Scheme != "http" && proxyURL.Scheme != "https" {
 		return nil, fmt.Errorf("utlsdial: unsupported proxy scheme %q", proxyURL.Scheme)

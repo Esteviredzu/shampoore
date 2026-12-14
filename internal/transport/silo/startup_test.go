@@ -148,3 +148,81 @@ func countPrefix(store *fakeStore, prefix string) int {
 	}
 	return n
 }
+
+type slowDeleteStore struct {
+	*fakeStore
+	deletes atomic.Int32
+	holdDel chan struct{}
+}
+
+func (s *slowDeleteStore) RemoveObject(ctx context.Context, bucket, object string, opts minio.RemoveObjectOptions) error {
+	s.deletes.Add(1)
+	select {
+	case <-s.holdDel:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	return s.fakeStore.RemoveObject(ctx, bucket, object, opts)
+}
+
+func TestSiloStartDoesNotDeleteHistoryInline(t *testing.T) {
+	store := &slowDeleteStore{fakeStore: newFakeStore("bucket"), holdDel: make(chan struct{})}
+	cfg := testPipeConfig()
+	cfg.FlushMs = 5
+
+	_, readPrefix := buildPrefixes(&cfg, "client")
+	for i := 0; i < 50; i++ {
+		key := fmt.Sprintf("%smsg_%020d_1", readPrefix, i)
+		store.putObject(key, appendBatchMessage(nil, []byte("stale")), time.Now().Add(-time.Hour))
+	}
+
+	pipe, err := newPipeWithStore(&cfg, "client", testLogger{}, store)
+	if err != nil {
+		t.Fatalf("new pipe: %v", err)
+	}
+	start := time.Now()
+	if err := pipe.Start(context.Background()); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	elapsed := time.Since(start)
+	defer func() {
+		close(store.holdDel)
+		stopCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = pipe.Stop(stopCtx)
+	}()
+	if elapsed > time.Second {
+		t.Fatalf("pipe start took %s with 50 stale objects: history was deleted inline", elapsed)
+	}
+	if got := store.deletes.Load(); got != 0 {
+		t.Fatalf("start-up issued %d inline deletes", got)
+	}
+}
+
+func TestPipesShareOneMinioClientPerEndpoint(t *testing.T) {
+	base := DefaultConfig()
+	base.Endpoint, base.AccessKey, base.SecretKey = "s3.shared.test", "ak", "sk"
+
+	a, err := newMinioStore(&base)
+	if err != nil {
+		t.Fatalf("first store: %v", err)
+	}
+	same := base
+	b, err := newMinioStore(&same)
+	if err != nil {
+		t.Fatalf("second store: %v", err)
+	}
+	if a != b {
+		t.Fatal("two pipes on the same endpoint built two minio clients")
+	}
+
+	other := base
+	other.AccessKey = "other"
+	c, err := newMinioStore(&other)
+	if err != nil {
+		t.Fatalf("other store: %v", err)
+	}
+	if c == a {
+		t.Fatal("different credentials reused another endpoint's client")
+	}
+}

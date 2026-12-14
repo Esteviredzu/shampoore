@@ -25,7 +25,6 @@ import (
 	"github.com/Esteviredzu/shampoore/internal/multiplexing/tunnel"
 	"github.com/Esteviredzu/shampoore/internal/net/stealth"
 	"github.com/Esteviredzu/shampoore/internal/net/utlsdial"
-	"github.com/Esteviredzu/shampoore/internal/netdial"
 	"github.com/Esteviredzu/shampoore/internal/transport/muserserver"
 )
 
@@ -212,10 +211,8 @@ func connectLiveKitRoomWithSession(ctx context.Context, url, token string, event
 		return nil, err
 	}
 	room := lksdk.NewRoom(cb)
-	opts := []lksdk.ConnectOption{lksdk.WithConnectTimeout(connectTimeout)}
 
-	opts = append(opts, lksdk.WithICEProxyDialer(netdial.NewProtectedDialer()))
-	err := room.JoinWithContextAndToken(ctx, url, token, opts...)
+	err := room.JoinWithContextAndToken(ctx, url, token, defaultRoomConnectOptions().options()...)
 	if err != nil {
 		return nil, err
 	}
@@ -454,7 +451,8 @@ func (m *MultiServer) openSession(
 		OnParticipantLeft: func(identity string) {
 			m.logger.Info("livekit: client ", identity, " left room ", room)
 			session.touch()
-			session.peerLeft()
+
+			session.peerLeftIf(identity)
 		},
 		OnDisconnected: func() {
 			session.closeKeepRoom("server room disconnected")
@@ -475,9 +473,21 @@ func (m *MultiServer) openSession(
 	pipe := newPipe(roomConn.LocalParticipant(), m.cfg.DataTopic, userID)
 
 	pipe.SetAdoptFirstPacket(true)
+	pipe.SetRoomConnectedFunc(func() bool {
+		return sessionCtx.Err() == nil
+	})
 	pipe.SetDeadHandler(func() {
 		go session.closeKeepRoom("heartbeat timeout")
 	})
+
+	pipe.SetWarmHandler(func(err error) {
+		if err != nil {
+			m.logger.Warn("livekit: exit publisher warm-up failed; the first frame will retry: ", err)
+			return
+		}
+		m.logger.Info("livekit: exit publisher datachannel warmed up (room=", room, ")")
+	})
+	pipe.prewarm()
 	password := m.password
 	var resolver func(string) (string, error)
 	if m.registry != nil {
@@ -720,10 +730,14 @@ func (s *activeSession) setRemote(identity string) {
 	s.mu.Lock()
 	pipe := s.pipe
 	s.mu.Unlock()
-	if pipe != nil {
-
-		pipe.PeerJoined(identity)
+	if pipe == nil {
+		return
 	}
+
+	if identity != "" && identity == s.identity {
+		return
+	}
+	pipe.PeerJoined(identity)
 }
 
 func (s *activeSession) peerLeft() {
@@ -733,6 +747,20 @@ func (s *activeSession) peerLeft() {
 	if pipe != nil {
 		pipe.PeerLeft()
 	}
+}
+
+func (s *activeSession) peerLeftIf(identity string) {
+	s.mu.Lock()
+	pipe := s.pipe
+	s.mu.Unlock()
+	if pipe == nil {
+		return
+	}
+	rid := pipe.GetRemoteID()
+	if rid != "" && identity != "" && rid != identity {
+		return
+	}
+	pipe.PeerLeft()
 }
 
 func (s *activeSession) close(reason string) {

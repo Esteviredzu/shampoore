@@ -388,6 +388,7 @@ func (t *wsTransport) runLoop() {
 	}
 	delay := base
 	reconnect := false
+	handshakeStreak := 0
 
 	for {
 		select {
@@ -399,6 +400,7 @@ func (t *wsTransport) runLoop() {
 		established, lifetime, err := t.connectAndServe(ctx, reconnect)
 		if established {
 			reconnect = true
+			handshakeStreak = 0
 			if lifetime >= stableSessionLifetime {
 				delay = base
 			}
@@ -406,15 +408,18 @@ func (t *wsTransport) runLoop() {
 		if err != nil && ctx.Err() == nil {
 			if utlsdial.HandshakeTimeout(err) {
 
-				wait := handshakeTimeoutDelay()
-				t.logger.Warn("raw_ws: tls handshake timed out, retrying in ", wait, ": ", err)
+				handshakeStreak++
+				wait := handshakeTimeoutDelay(handshakeStreak)
+				t.logger.Warn("raw_ws: tls handshake timed out (", handshakeStreak, " in a row), retrying in ", wait, ": ", err)
 				if t.sleepReconnect(ctx, wait) {
+
 					delay = base
 					continue
 				}
 				delay = handshakeTimeoutBase
 				continue
 			}
+			handshakeStreak = 0
 			wait := nextBackoffDelay(delay)
 			t.logger.Warn("raw_ws: connection lost, reconnecting in ", wait, ": ", err)
 			if t.sleepReconnect(ctx, wait) {
@@ -430,9 +435,14 @@ func (t *wsTransport) runLoop() {
 const (
 	handshakeTimeoutBase   = 12 * time.Second
 	handshakeTimeoutJitter = 3 * time.Second
+
+	handshakeFirstRetry = 3 * time.Second
 )
 
-func handshakeTimeoutDelay() time.Duration {
+func handshakeTimeoutDelay(streak int) time.Duration {
+	if streak <= 1 {
+		return handshakeFirstRetry
+	}
 	jitter := handshakeTimeoutJitter
 	if jitter <= 0 {
 		return handshakeTimeoutBase
@@ -1387,6 +1397,8 @@ func (t *wsTransport) WalkLayers() []transport.Layer {
 		Kind: "pipe", Type: "raw_ws", Engine: "sws", Name: "ws", Snapshot: t.ctr.Snapshot(),
 	}}
 }
+
+func (t *wsTransport) SelfHealing() bool { return true }
 
 func (t *wsTransport) readLoop(ctx context.Context, sess *wsSession) {
 	conn := sess.conn

@@ -9,6 +9,7 @@ import (
 	"github.com/Esteviredzu/shampoore/internal/app"
 	"github.com/Esteviredzu/shampoore/internal/multipipe/status"
 	"github.com/Esteviredzu/shampoore/internal/multiplexing"
+	"github.com/Esteviredzu/shampoore/internal/multiplexing/tunnel"
 	"github.com/Esteviredzu/shampoore/internal/transport"
 )
 
@@ -35,6 +36,10 @@ func (a *atomicString) Load() string {
 
 type statusReporter interface {
 	MultipipeStatus() status.Snapshot
+}
+
+type lastRecvReporter interface {
+	Health() tunnel.HealthSnapshot
 }
 
 func GetMultipipeStatus() string {
@@ -110,6 +115,11 @@ func singleSubflow(mux multiplexing.StreamMultiplexer) status.Subflow {
 				entry.LastError = "transport session ended"
 			default:
 			}
+		}
+	}
+	if lr, ok := mux.(lastRecvReporter); ok {
+		if idle := status.IdleMsSince(lr.Health().LastRecv, time.Now()); idle > 0 {
+			entry.IdleMs = idle
 		}
 	}
 	return entry

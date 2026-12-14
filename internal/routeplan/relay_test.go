@@ -52,7 +52,7 @@ func TestRelayInstancesUseUniqueServicesAndPorts(t *testing.T) {
 	if got := byRoute[13]; got.SignalHostPort() != 8097 {
 		t.Fatalf("jellyfin signal port = %d, want broker 8097", got.SignalHostPort())
 	}
-	if got := byRoute[14]; len(got.Ports) != 3 || got.Ports[0] != 7880 || got.Ports[1] != 7881 || got.Ports[2] != 7882 {
+	if got := byRoute[14]; len(got.Ports) != 4 || got.Ports[0] != 7880 || got.Ports[1] != 7881 || got.Ports[2] != 7882 || got.Ports[3] != 5349 {
 		t.Fatalf("livekit instance = %+v", got)
 	}
 }
@@ -147,5 +147,39 @@ func TestMultiParentsListsEveryParentOfSharedChild(t *testing.T) {
 	parents := MultiParents([]panelstore.Route{child, bond, flow})
 	if got := parents[child.ID]; len(got) != 2 {
 		t.Fatalf("multi parents = %+v, want bond and flowmux", got)
+	}
+}
+
+func TestLiveKitTURNPortsArePinnedToIANA(t *testing.T) {
+	relay := panelstore.Node{ID: 1, Name: "relay", IsRelay: true}
+	exit := panelstore.Node{ID: 2, Name: "exit", IsExit: true}
+	nodes := []panelstore.Node{relay, exit}
+	routes := []panelstore.Route{
+		{ID: 14, Name: "livekit-a", RelayNodeID: relay.ID, ExitNodeID: exit.ID, TransportType: "livekit_datachannel",
+			Transport: []byte(`{"signal_url":"wss://lk-a.example.com","room":"r"}`), Enabled: true},
+		{ID: 15, Name: "livekit-b", RelayNodeID: relay.ID, ExitNodeID: exit.ID, TransportType: "livekit_datachannel",
+			Transport: []byte(`{"signal_url":"wss://lk-b.example.com","room":"r"}`), Enabled: true},
+	}
+	instances, err := RelayInstances(relay, routes, nodes, false)
+	if err != nil {
+		t.Fatalf("relay instances: %v", err)
+	}
+	if len(instances) != 2 {
+		t.Fatalf("instances = %d, want 2", len(instances))
+	}
+
+	for idx, wantTURN := range []int{5349, 5350} {
+		got := instances[idx]
+		if len(got.Ports) != 4 {
+			t.Fatalf("instance %d ports = %v, want 4 entries", idx, got.Ports)
+		}
+		if got.Ports[3] != wantTURN {
+			t.Fatalf("instance %d TURN/TLS port = %d, want %d (ports=%v)",
+				idx, got.Ports[3], wantTURN, got.Ports)
+		}
+
+		if got.Ports[1] < 7881 || got.Ports[2] < 7882 {
+			t.Fatalf("instance %d RTC ports were displaced: %v", idx, got.Ports)
+		}
 	}
 }

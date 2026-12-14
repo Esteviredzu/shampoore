@@ -193,6 +193,42 @@ func waitForSessionCount(t *testing.T, server *MultiServer, want int) {
 	})
 }
 
+func TestExitSessionStaysSilentUntilTheClientSpeaks(t *testing.T) {
+	registry := newSubscriptionRegistry(t, auth.UserSpec{UserID: "alice", Enabled: true})
+	server, _, _ := newTestMultiServer(t, Config{IdleTimeoutMs: 60_000}, registry)
+	startTestMultiServer(t, server)
+	waitForSessionCount(t, server, 1)
+
+	server.mu.Lock()
+	session := server.sessions["test-alice"]
+	server.mu.Unlock()
+	if session == nil {
+		t.Fatal("alice session was not registered")
+	}
+	session.mu.Lock()
+	pipe := session.pipe
+	session.mu.Unlock()
+	if pipe == nil {
+		t.Fatal("session pipe is missing")
+	}
+
+	if pipe.heartbeatReady() {
+		t.Fatal("exit unlocked keepalives before any client payload")
+	}
+	if pipe.dataSent.Load() != 0 || pipe.dataRecv.Load() != 0 {
+		t.Fatalf("exit carried traffic before the client spoke: sent=%d recv=%d",
+			pipe.dataSent.Load(), pipe.dataRecv.Load())
+	}
+
+	session.pushIncoming([]byte("client-data"), "alice-mobile")
+	waitForCondition(t, 2*time.Second, "peer adopted", func() bool {
+		return pipe.PeerPresent() && pipe.GetRemoteID() == "alice-mobile"
+	})
+	if pipe.heartbeatReady() {
+		t.Fatal("exit unlocked keepalives without having sent a real frame")
+	}
+}
+
 func TestExitSessionAdoptsFirstPacketFromUnknownIdentity(t *testing.T) {
 	registry := newSubscriptionRegistry(t, auth.UserSpec{UserID: "alice", Enabled: true})
 	server, dialer, _ := newTestMultiServer(t, Config{IdleTimeoutMs: 60_000}, registry)

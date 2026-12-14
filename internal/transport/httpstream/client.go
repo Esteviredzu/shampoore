@@ -25,18 +25,44 @@ import (
 const (
 	sendAckTimeout   = 20 * time.Second
 	httpRequestLimit = 25 * time.Second
-	recvQueueCap     = 1024
-	sendQueueCap     = 4096
+
+	recvQueueCap = 1024
+	sendQueueCap = 4096
 )
 
 var errPeerClosed = errors.New("httpstream: peer closed session")
 
+type fatalDownlink struct{ err error }
+
+func (f fatalDownlink) Error() string { return f.err.Error() }
+func (f fatalDownlink) Unwrap() error { return f.err }
+
+func fatal(err error) error {
+	if err == nil {
+		return nil
+	}
+	if !errors.Is(err, transport.ErrTransportReset) {
+		err = fmt.Errorf("%w: %v", transport.ErrTransportReset, err)
+	}
+	return fatalDownlink{err: err}
+}
+
+func isFatalDownlink(err error) bool {
+	var f fatalDownlink
+	return errors.As(err, &f)
+}
+
 const (
 	handshakeTimeoutBase   = 12 * time.Second
 	handshakeTimeoutJitter = 3 * time.Second
+
+	handshakeFirstRetry = 3 * time.Second
 )
 
-func handshakeTimeoutDelay() time.Duration {
+func handshakeTimeoutDelay(streak int) time.Duration {
+	if streak <= 1 {
+		return handshakeFirstRetry
+	}
 	if handshakeTimeoutJitter <= 0 {
 		return handshakeTimeoutBase
 	}
@@ -44,6 +70,8 @@ func handshakeTimeoutDelay() time.Duration {
 }
 
 var requestTimeout = httpRequestLimit
+
+var downlinkHeadersTimeout = 10 * time.Second
 
 const (
 	downlinkAckWatermark         = 1 << 20
@@ -684,7 +712,7 @@ func (c *Client) sendUplinkFrame(ctx context.Context, seq uint64, frame []byte, 
 				return ctx.Err()
 			}
 			if utlsdial.HandshakeTimeout(err) {
-				if !c.waitHandshakeRetry(ctx) {
+				if !c.waitHandshakeRetry(ctx, attempt+1) {
 					return ctx.Err()
 				}
 				continue
@@ -740,11 +768,11 @@ func (c *Client) waitRetry(ctx context.Context, attempt int) bool {
 	}
 }
 
-func (c *Client) waitHandshakeRetry(ctx context.Context) bool {
+func (c *Client) waitHandshakeRetry(ctx context.Context, streak int) bool {
 	select {
 	case <-ctx.Done():
 		return false
-	case <-time.After(handshakeTimeoutDelay()):
+	case <-time.After(handshakeTimeoutDelay(streak)):
 		return true
 	}
 }
@@ -778,6 +806,7 @@ func (c *Client) runDownlink(ctx context.Context, _ context.Context) {
 
 	base := c.cfg.ReconnectDelay
 	delay := base
+	handshakeStreak := 0
 	for {
 		if ctx.Err() != nil {
 			return
@@ -788,6 +817,7 @@ func (c *Client) runDownlink(ctx context.Context, _ context.Context) {
 			return
 		}
 		if err == nil {
+			handshakeStreak = 0
 			if time.Since(started) >= defaultStableSessionLifetime {
 				delay = base
 			}
@@ -812,15 +842,45 @@ func (c *Client) runDownlink(ctx context.Context, _ context.Context) {
 			continue
 		}
 
+		if !isFatalDownlink(err) {
+			if c.logger != nil {
+				c.logger.Warn("httpstream: downlink interrupted, resuming from cursor ",
+					c.downlinkCursor.Load(), ": ", err)
+			}
+			wait := delay + time.Duration(mrand.Int64N(int64(delay/4)+1))
+			timer := time.NewTimer(wait)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return
+			case <-c.netWake:
+				if !timer.Stop() {
+					select {
+					case <-timer.C:
+					default:
+					}
+				}
+				delay = base
+				continue
+			case <-timer.C:
+			}
+			delay *= 2
+			if delay > c.cfg.ReconnectMax {
+				delay = c.cfg.ReconnectMax
+			}
+			continue
+		}
+
 		c.signalReset(err)
 		if c.logger != nil {
 			c.logger.Warn("httpstream: downlink lost, reconnecting in ", delay, ": ", err)
 		}
 		if utlsdial.HandshakeTimeout(err) {
 
-			wait := handshakeTimeoutDelay()
+			handshakeStreak++
+			wait := handshakeTimeoutDelay(handshakeStreak)
 			if c.logger != nil {
-				c.logger.Warn("httpstream: tls handshake timed out, backing off ", wait)
+				c.logger.Warn("httpstream: tls handshake timed out (", handshakeStreak, " in a row), backing off ", wait)
 			}
 			timer := time.NewTimer(wait)
 			select {
@@ -841,6 +901,7 @@ func (c *Client) runDownlink(ctx context.Context, _ context.Context) {
 			delay = handshakeTimeoutBase
 			continue
 		}
+		handshakeStreak = 0
 		wait := delay + time.Duration(mrand.Int64N(int64(delay/4)+1))
 		timer := time.NewTimer(wait)
 		select {
@@ -915,7 +976,7 @@ func (c *Client) downlinkStream(ctx context.Context) error {
 	headersCtx, cancelHeaders := context.WithCancel(streamCtx)
 	defer cancelHeaders()
 	var headersFired atomic.Bool
-	headerTimer := time.AfterFunc(requestTimeout, func() {
+	headerTimer := time.AfterFunc(downlinkHeadersTimeout, func() {
 		headersFired.Store(true)
 		cancelHeaders()
 	})
@@ -926,7 +987,7 @@ func (c *Client) downlinkStream(ctx context.Context) error {
 	headerTimer.Stop()
 	if err != nil {
 		if headersFired.Load() && streamCtx.Err() == nil {
-			return fmt.Errorf("%w: httpstream: downlink headers timeout", transport.ErrTransportReset)
+			return fmt.Errorf("httpstream: downlink headers timeout after %s", downlinkHeadersTimeout)
 		}
 		return err
 	}
@@ -937,7 +998,12 @@ func (c *Client) downlinkStream(ctx context.Context) error {
 	}
 	if resp.StatusCode != http.StatusOK {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-		return fmt.Errorf("httpstream: downlink status %d", resp.StatusCode)
+		err := fmt.Errorf("httpstream: downlink status %d", resp.StatusCode)
+		if resp.StatusCode >= 400 && resp.StatusCode < 500 {
+
+			return fatal(err)
+		}
+		return err
 	}
 
 	var rotating atomic.Bool
@@ -962,7 +1028,8 @@ func (c *Client) downlinkStream(ctx context.Context) error {
 			case rotating.Load():
 				return nil
 			case idleFired.Load():
-				return fmt.Errorf("%w: httpstream: downlink idle timeout", transport.ErrTransportReset)
+
+				return fmt.Errorf("httpstream: downlink idle timeout after %s", c.cfg.ReadIdleTimeout)
 			case ctx.Err() != nil:
 				return ctx.Err()
 			case errors.Is(err, io.EOF):
@@ -1090,7 +1157,7 @@ func (c *Client) pollOnce(ctx context.Context) (bool, error) {
 
 func (c *Client) handleDownlinkFrame(frame decodedFrame) error {
 	if frame.SessionID != c.sid {
-		return fmt.Errorf("%w: httpstream: downlink session mismatch", transport.ErrTransportReset)
+		return fatal(fmt.Errorf("httpstream: downlink session mismatch"))
 	}
 	if err := c.observeServerGeneration(frame.Epoch); err != nil {
 		return err
@@ -1101,7 +1168,7 @@ func (c *Client) handleDownlinkFrame(frame decodedFrame) error {
 		c.lastDataAt.Store(time.Now().UnixNano())
 		return nil
 	case frameClose:
-		return errPeerClosed
+		return fatal(errPeerClosed)
 	case frameEpochReset:
 
 		c.genResetPending.Store(true)
@@ -1109,11 +1176,11 @@ func (c *Client) handleDownlinkFrame(frame decodedFrame) error {
 		c.downlinkNext.Store(1)
 		c.downlinkCursor.Store(0)
 		c.clearReset()
-		return fmt.Errorf("%w: httpstream: server requested epoch reset", transport.ErrTransportReset)
+		return fatal(fmt.Errorf("httpstream: server requested epoch reset"))
 	case frameData:
 		return c.deliverDownlink(frame)
 	default:
-		return fmt.Errorf("httpstream: unexpected downlink frame kind %d", frame.Kind)
+		return fatal(fmt.Errorf("httpstream: unexpected downlink frame kind %d", frame.Kind))
 	}
 }
 
@@ -1134,20 +1201,19 @@ func (c *Client) observeServerGeneration(epoch uint32) error {
 	c.resetUplinkSequence()
 	c.downlinkNext.Store(1)
 	c.downlinkCursor.Store(0)
-	return fmt.Errorf("%w: httpstream: server session restarted", transport.ErrTransportReset)
+	return fatal(fmt.Errorf("httpstream: server session restarted"))
 }
 
 func (c *Client) deliverDownlink(frame decodedFrame) error {
 	if frame.Seq == 0 {
-		return fmt.Errorf("%w: httpstream: downlink frame without sequence", transport.ErrTransportReset)
+		return fatal(fmt.Errorf("httpstream: downlink frame without sequence"))
 	}
 	expected := c.downlinkNext.Load()
 	if frame.Seq < expected {
 		return nil
 	}
 	if frame.Seq > expected {
-		return fmt.Errorf("%w: httpstream: downlink gap (got %d, want %d)",
-			transport.ErrTransportReset, frame.Seq, expected)
+		return fatal(fmt.Errorf("httpstream: downlink gap (got %d, want %d)", frame.Seq, expected))
 	}
 	for _, msg := range frame.Messages {
 

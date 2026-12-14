@@ -3,6 +3,29 @@ rtc:
   tcp_port: {{ index .Ports 1 }}
   udp_port: {{ index .Ports 2 }}
   use_external_ip: true
+# Embedded TURN, TLS-only. The client runs relay-only ICE, so this is the only
+# candidate type it can use: without a reachable TURN the room never connects.
+#
+# UDP TURN is deliberately left off. The client reaches TURNS over TCP/443-style
+# TLS through a protected socket, which is what lets it survive Cloudflare and a
+# raised Android tun0; a public UDP port would be neither proxied nor routable
+# through Cloudflare.
+#
+# The certificate is not generated here: pion verifies TURN/TLS against the
+# system roots, so a self-signed cert would be rejected. TurnCertsDir holds the
+# Caddy data volume, and the container entrypoint resolves <domain>.crt/.key and
+# exports LIVEKIT_TURN_CERT_FILE/LIVEKIT_TURN_KEY_FILE. When no certificate
+# exists yet (ACME pending, or a local relay with no Caddy) it disables TURN
+# instead of failing the whole LiveKit process.
+turn:
+  enabled: true
+  domain: {{ .TurnDomain }}
+  tls_port: {{ index .Ports 3 }}
+  # Relay sockets stay inside the container: the peer they relay to is the SFU
+  # itself, so no relay port range needs publishing.
+  relay_range_start: 30000
+  relay_range_end: 31000
+  ttl_seconds: 3600
 keys:
   "{{ .APIKey }}": "{{ .APISecret }}"
 logging:

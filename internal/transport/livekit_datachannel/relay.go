@@ -4,6 +4,7 @@ import (
 	"bytes"
 	_ "embed"
 	"fmt"
+	"net"
 	"strings"
 	"text/template"
 
@@ -24,8 +25,18 @@ func (relayProvider) RelaySecrets() []string {
 	return []string{"livekit_api_key", "livekit_api_secret"}
 }
 
-func (relayProvider) RelayPortSpan() int        { return 3 }
+func (relayProvider) RelayPortSpan() int        { return 4 }
 func (relayProvider) RelaySignalPortIndex() int { return 0 }
+
+func (relayProvider) RelayPinnedPorts() map[int]int {
+	return map[int]int{turnTLSPortSlot: defaultTURNTLSPort}
+}
+
+const (
+	turnTLSPortSlot = 3
+
+	defaultTURNTLSPort = 5349
+)
 
 func (relayProvider) SupportsDecoy() bool { return false }
 
@@ -39,35 +50,40 @@ func (relayProvider) RelayAsset(ctx capability.RelayContext) (capability.RelayAs
 	if name == "" {
 		name = "livekit"
 	}
-	ports := make([]int, 0, 3)
+	ports := make([]int, 0, 4)
 	for _, port := range ctx.Ports {
 		if port > 0 {
 			ports = append(ports, port)
 		}
 	}
-	if len(ports) < 3 {
-		ports = []int{7880, 7881, 7882}
+	if len(ports) < 4 {
+		ports = []int{7880, 7881, 7882, defaultTURNTLSPort}
 	}
+
+	turnDomain := turnDomainFor(strings.TrimSpace(ctx.Domain))
 	configFile := "livekit-" + name + ".yaml"
 	compose, err := renderTemplate("livekit-relay", relayComposeTemplate, struct {
 		Name       string
 		ConfigFile string
 		LocalRelay bool
 		Ports      []int
+		TurnDomain string
 	}{
 		Name:       name,
 		ConfigFile: configFile,
 		LocalRelay: ctx.LocalRelay,
 		Ports:      ports,
+		TurnDomain: turnDomain,
 	})
 	if err != nil {
 		return capability.RelayAsset{}, err
 	}
 	config, err := renderTemplate("livekit-config", livekitTemplate, struct {
-		APIKey    string
-		APISecret string
-		Ports     []int
-	}{APIKey: apiKey, APISecret: apiSecret, Ports: ports})
+		APIKey     string
+		APISecret  string
+		Ports      []int
+		TurnDomain string
+	}{APIKey: apiKey, APISecret: apiSecret, Ports: ports, TurnDomain: turnDomain})
 	if err != nil {
 		return capability.RelayAsset{}, err
 	}
@@ -82,6 +98,23 @@ func (relayProvider) RelayAsset(ctx capability.RelayContext) (capability.RelayAs
 			Data: config,
 		}},
 	}, nil
+}
+
+func turnDomainFor(domain string) string {
+	domain = strings.TrimSpace(domain)
+	if domain == "" {
+		return "localhost"
+	}
+
+	if host, _, err := net.SplitHostPort(domain); err == nil && host != "" {
+		domain = host
+	}
+	domain = strings.Trim(domain, "[]")
+	if net.ParseIP(domain) != nil {
+
+		return domain
+	}
+	return strings.ToLower(domain)
 }
 
 func renderTemplate(name, source string, data any) ([]byte, error) {

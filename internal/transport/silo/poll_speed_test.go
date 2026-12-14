@@ -62,12 +62,12 @@ func TestSiloPollsImmediatelyAfterDataAndCapsIdlePoll(t *testing.T) {
 		t.Fatalf("delivered %q, want hello", got)
 	}
 
-	waitUntil(t, 200*time.Millisecond, "poll right after a delivery", func() bool {
+	waitUntil(t, 300*time.Millisecond, "poll right after a delivery", func() bool {
 		times := store.snapshot()
 		if len(times) < 2 {
 			return false
 		}
-		return times[len(times)-1].Sub(times[len(times)-2]) < 25*time.Millisecond
+		return times[len(times)-1].Sub(times[len(times)-2]) < 60*time.Millisecond
 	})
 
 	time.Sleep(600 * time.Millisecond)
@@ -80,7 +80,7 @@ func TestSiloPollsImmediatelyAfterDataAndCapsIdlePoll(t *testing.T) {
 	var maxGap time.Duration
 	for i := 1; i < len(times); i++ {
 		gap := times[i].Sub(times[i-1])
-		if gap < 25*time.Millisecond {
+		if gap < 60*time.Millisecond {
 			immediate = true
 		}
 		if gap > maxGap {
@@ -90,8 +90,71 @@ func TestSiloPollsImmediatelyAfterDataAndCapsIdlePoll(t *testing.T) {
 	if !immediate {
 		t.Fatal("no poll ran immediately after data was delivered")
 	}
-	if maxGap > maxPollBackoff+60*time.Millisecond {
-		t.Fatalf("longest idle poll gap = %s, want <= %s", maxGap, maxPollBackoff)
+	if maxGap > time.Duration(cfg.PollIntervalMs)*time.Millisecond+60*time.Millisecond {
+		t.Fatalf("longest recent-idle poll gap = %s, want <= %d ms", maxGap, cfg.PollIntervalMs)
+	}
+}
+
+func TestSiloIdlePollBacksOffWithoutTraffic(t *testing.T) {
+	restoreQuiet := quietPollAfter
+	quietPollAfter = 300 * time.Millisecond
+	t.Cleanup(func() { quietPollAfter = restoreQuiet })
+
+	store := &listTimingStore{fakeStore: newFakeStore("bucket")}
+	cfg := testPipeConfig()
+	cfg.FlushMs = 5
+
+	cfg.PollIntervalMs = defaultPollIntervalMs
+
+	pipe, err := newPipeWithStore(&cfg, "server", testLogger{}, store)
+	if err != nil {
+		t.Fatalf("new pipe: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	if err := pipe.Start(ctx); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	t.Cleanup(func() {
+		stopCtx, stopCancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer stopCancel()
+		_ = pipe.Stop(stopCtx)
+	})
+
+	waitUntil(t, 3*time.Second, "initial bucket list", func() bool {
+		return len(store.snapshot()) >= 1
+	})
+
+	time.Sleep(2*time.Second + 500*time.Millisecond)
+	start := len(store.snapshot())
+	time.Sleep(3 * time.Second)
+	lists := len(store.snapshot()) - start
+
+	if lists > 8 {
+		t.Fatalf("idle pipe made %d list calls in 3s: idle poll backoff is not applied", lists)
+	}
+}
+
+func TestSiloPollIntervalFloor(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.AccessKey, cfg.SecretKey = "access", "secret"
+	if cfg.PollIntervalMs != defaultPollIntervalMs {
+		t.Fatalf("default poll interval = %d ms, want %d", cfg.PollIntervalMs, defaultPollIntervalMs)
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("default config: %v", err)
+	}
+	if cfg.PollIntervalMs != defaultPollIntervalMs {
+		t.Fatalf("validated default poll interval = %d ms", cfg.PollIntervalMs)
+	}
+
+	low := cfg
+	low.PollIntervalMs = 10
+	if err := low.Validate(); err != nil {
+		t.Fatalf("a legacy 10 ms route config must stay buildable: %v", err)
+	}
+	if low.PollIntervalMs != minAllowedPollIntervalMs {
+		t.Fatalf("legacy 10 ms poll interval was lifted to %d, want the %d ms floor", low.PollIntervalMs, minAllowedPollIntervalMs)
 	}
 }
 

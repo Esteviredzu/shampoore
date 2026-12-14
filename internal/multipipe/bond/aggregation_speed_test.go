@@ -23,25 +23,56 @@ func TestStarvedTubeGetsAFirstChunk(t *testing.T) {
 	fast.metrics.recordDelivery(now, 12000, now.Add(-40*time.Millisecond), 0, time.Time{}, false)
 	fast.inflightBytes.Store(1024)
 
+	const bulkChunk = 16000
 	got := map[*subflow]int{}
-	for i := 0; i < 3; i++ {
-		sf := s.pickDelayAware(1200, maxReorderChunks, true)
+	for i := 0; i < 6; i++ {
+		sf := s.pickDelayAware(bulkChunk, maxReorderChunks, true)
 		if sf == nil {
 			t.Fatal("pick returned nil on a healthy pool")
 		}
 		got[sf]++
-		sf.inflightBytes.Store(1200)
+		sf.inflightBytes.Store(bulkChunk)
 	}
 
 	if got[fast] == 0 {
 		t.Fatal("the fast tube was never picked")
 	}
 	if got[mid] == 0 {
-		t.Fatalf("an idle 250ms tube never received a chunk (%v): bond is not aggregating", got)
+		t.Fatalf("an idle 250ms tube never received a bulk chunk (%v): bond is not aggregating", got)
 	}
-
 	if !isStragglerRTT(900*time.Millisecond, 40*time.Millisecond) && got[far] == 0 {
 		t.Fatal("a non-straggler idle tube was skipped")
+	}
+}
+
+func TestInteractiveChunkIsNotFedToAnIdleSlowTube(t *testing.T) {
+	s := newScheduler([]string{"raw_ws", "jellyfin"}, []tubeLike{newFakeTube(), newFakeTube()})
+	now := time.Now()
+	fast, slow := s.list()[0], s.list()[1]
+	for _, sf := range []*subflow{fast, slow} {
+		sf.confirmed.Store(true)
+	}
+	for n := 0; n < 8; n++ {
+		fast.metrics.recordRTT(now, 40*time.Millisecond)
+		slow.metrics.recordRTT(now, 250*time.Millisecond)
+	}
+	fast.metrics.recordDelivery(now, 12000, now.Add(-40*time.Millisecond), 0, time.Time{}, false)
+	slow.metrics.recordDelivery(now, 12000, now.Add(-250*time.Millisecond), 0, time.Time{}, false)
+
+	picks := map[*subflow]int{}
+	for i := 0; i < 50; i++ {
+		sf := s.pickDelayAware(1200, maxReorderChunks, true)
+		if sf == nil {
+			t.Fatal("pick returned nil on a healthy pool")
+		}
+		picks[sf]++
+	}
+	if picks[slow] != 0 {
+		t.Fatalf("an idle 250ms tube received %d/50 interactive chunks", picks[slow])
+	}
+
+	if isStragglerRTT(250*time.Millisecond, 40*time.Millisecond) {
+		t.Fatal("a 250ms tube next to a 40ms one must not become a straggler: bulk aggregation needs it")
 	}
 }
 

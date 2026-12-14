@@ -58,12 +58,28 @@ func (tt *transportTube) Degraded() bool {
 	return false
 }
 
+func (tt *transportTube) SelfHealing() bool {
+	if tt == nil || tt.t == nil {
+		return false
+	}
+	if s, ok := tt.t.(interface{ SelfHealing() bool }); ok {
+		return s.SelfHealing()
+	}
+	return false
+}
+
 func (tt *transportTube) RestartTransport(ctx context.Context) error {
 	if tt == nil || tt.t == nil {
 		return nil
 	}
 	if ctx == nil {
 		ctx = context.Background()
+	}
+
+	if r, ok := tt.t.(interface {
+		RestartTransport(context.Context) error
+	}); ok {
+		return r.RestartTransport(ctx)
 	}
 	stopCtx, cancel := context.WithTimeout(ctx, tubeRestartStopTimeout)
 	stopErr := tt.t.Stop(stopCtx)
@@ -1052,6 +1068,7 @@ func (m *Mux) MultipipeStatus() status.Snapshot {
 			entry.TxBytes = snap.SentBytes
 			entry.RxBytes = snap.RecvBytes
 			entry.LastError = snap.LastError
+			entry.IdleMs = status.IdleMsSince(snap.LastRecv, now)
 			if elapsed > 0 {
 				if d := snap.SentBytes - m.statusTx[name]; d > 0 {
 					entry.TxBps = int64(float64(d) / elapsed.Seconds())

@@ -52,6 +52,8 @@ func main() {
 	debug := app.LogLevel == "debug" || app.LogLevel == "trace"
 	lg := logging.New("client", debug)
 
+	netdial.InstallDefaultDialers()
+
 	filter := geofilter.NewFilter(geofilter.ActionBypass)
 	if err := filter.LoadDir(*rulesDir); err != nil {
 		lg.Warn("client: rules load: ", err)

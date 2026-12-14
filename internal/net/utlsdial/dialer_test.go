@@ -6,12 +6,14 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -721,5 +723,118 @@ func TestTransportDialersUseTheHappyEyeballsDialer(t *testing.T) {
 	ws := NewWebSocketDialer(ProfileChrome)
 	if ws.NetDialContext == nil || ws.NetDialTLSContext == nil {
 		t.Fatal("websocket dialer is missing its dial functions")
+	}
+}
+
+func TestHandshakeFailureChangesTheNextDial(t *testing.T) {
+	resetHandshakeFailuresForTest()
+	t.Cleanup(resetHandshakeFailuresForTest)
+
+	if ex, mss, n := failedHandshakes.retryPlan("example.test:443"); ex != nil || mss != 0 || n != 0 {
+		t.Fatalf("fresh host got exclude=%v mss=%d failures=%d, want a plain dial", ex, mss, n)
+	}
+
+	failedHandshakes.noteFailure("example.test", "203.0.113.10:443")
+	ex, mss, n := failedHandshakes.retryPlan("example.test:443")
+	if !ex["203.0.113.10:443"] {
+		t.Fatalf("failed address not excluded: %v", ex)
+	}
+	if mss != handshakeMSS {
+		t.Fatalf("retry max segment = %d, want %d", mss, handshakeMSS)
+	}
+	if n != 1 {
+		t.Fatalf("failures = %d, want 1", n)
+	}
+
+	failedHandshakes.forget("example.test")
+	if ex, _, _ := failedHandshakes.retryPlan("example.test:443"); ex != nil {
+		t.Fatalf("a forgotten host still excludes %v", ex)
+	}
+}
+
+func TestHandshakeFailureExpiresAndCounts(t *testing.T) {
+	resetHandshakeFailuresForTest()
+	t.Cleanup(resetHandshakeFailuresForTest)
+
+	failedHandshakes.noteFailure("example.test", "203.0.113.10:443")
+	failedHandshakes.noteFailure("example.test", "203.0.113.10:443")
+	if _, _, n := failedHandshakes.retryPlan("example.test:443"); n != 2 {
+		t.Fatalf("failures = %d, want 2", n)
+	}
+
+	failedHandshakes.mu.Lock()
+	prev := failedHandshakes.entries["example.test"]
+	prev.lastSeen = time.Now().Add(-handshakeFailureTTL - time.Second)
+	failedHandshakes.entries["example.test"] = prev
+	failedHandshakes.mu.Unlock()
+	if ex, mss, n := failedHandshakes.retryPlan("example.test:443"); ex != nil || mss != 0 || n != 0 {
+		t.Fatalf("expired failure still changes the dial: exclude=%v mss=%d n=%d", ex, mss, n)
+	}
+}
+
+func TestFailedHandshakeLogsDiagnosticsAndRotates(t *testing.T) {
+	resetHandshakeFailuresForTest()
+	t.Cleanup(resetHandshakeFailuresForTest)
+
+	var lines []string
+	var mu sync.Mutex
+	prevLog := handshakeLogf
+	handshakeLogf = func(format string, args ...any) {
+		mu.Lock()
+		lines = append(lines, fmt.Sprintf(format, args...))
+		mu.Unlock()
+	}
+	t.Cleanup(func() { handshakeLogf = prevLog })
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			_ = c.SetReadDeadline(time.Now().Add(5 * time.Second))
+			buf := make([]byte, 4096)
+			_, _ = c.Read(buf)
+			_, _ = c.Write(buf[:1])
+			time.Sleep(2 * time.Second)
+			_ = c.Close()
+		}
+	}()
+
+	prevTimeout := tlsHandshakeTimeout
+	tlsHandshakeTimeout = 300 * time.Millisecond
+	t.Cleanup(func() { tlsHandshakeTimeout = prevTimeout })
+
+	fp := Resolve(ProfileChrome)
+	_, err = DialContextFP(context.Background(), "tcp", ln.Addr().String(), "example.test", HTTP1ALPN, fp)
+	if err == nil {
+		t.Fatal("a silent server completed the handshake")
+	}
+	if !HandshakeTimeout(err) {
+		t.Fatalf("silent-server error = %v, want a handshake timeout", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(lines) != 1 {
+		t.Fatalf("diagnostic lines = %d, want 1: %v", len(lines), lines)
+	}
+	line := lines[0]
+	for _, want := range []string{"remote=" + ln.Addr().String(), "family=4", "wrote_bytes=", "tls handshake failed"} {
+		if !strings.Contains(line, want) {
+			t.Fatalf("diagnostic %q lacks %q", line, want)
+		}
+	}
+	if strings.Contains(line, "wrote_bytes=0 ") {
+		t.Fatalf("ClientHello bytes were not counted: %q", line)
+	}
+	ex, mss, _ := failedHandshakes.retryPlan(ln.Addr().String())
+	if !ex[ln.Addr().String()] || mss != handshakeMSS {
+		t.Fatalf("retry plan after failure = exclude %v mss %d", ex, mss)
 	}
 }

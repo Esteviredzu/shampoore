@@ -4,13 +4,16 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"net/url"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
-	"github.com/livekit/server-sdk-go/v2"
+	lksdk "github.com/livekit/server-sdk-go/v2"
+	"github.com/pion/webrtc/v4"
+	"golang.org/x/net/proxy"
 
 	"github.com/Esteviredzu/shampoore/internal/core/channel/vp8"
 	"github.com/Esteviredzu/shampoore/internal/logging"
@@ -20,11 +23,56 @@ import (
 )
 
 const (
-	connectTimeout = 5 * time.Second
+	connectTimeout = 30 * time.Second
+
+	joinTimeout = connectTimeout + 10*time.Second
 
 	reconnectBaseDelay = 500 * time.Millisecond
 	reconnectMaxDelay  = 2 * time.Second
+
+	resolveAllTimeout = 5 * time.Second
 )
+
+var iceTransportPolicy = webrtc.ICETransportPolicyRelay
+
+var iceProxyDialer = func() proxy.Dialer { return netdial.NewProtectedDialer() }
+
+func SetICEDialerFactory(fn func() proxy.Dialer) {
+	if fn == nil {
+		iceProxyDialer = func() proxy.Dialer { return netdial.NewProtectedDialer() }
+		return
+	}
+	iceProxyDialer = fn
+}
+
+func ICEDialerFactory() func() proxy.Dialer {
+	return iceProxyDialer
+}
+
+type roomConnectOptions struct {
+	Timeout            time.Duration
+	ICETransportPolicy webrtc.ICETransportPolicy
+	ProxyDialer        proxy.Dialer
+}
+
+func defaultRoomConnectOptions() roomConnectOptions {
+	return roomConnectOptions{
+		Timeout:            connectTimeout,
+		ICETransportPolicy: iceTransportPolicy,
+		ProxyDialer:        iceProxyDialer(),
+	}
+}
+
+func (o roomConnectOptions) options() []lksdk.ConnectOption {
+	opts := []lksdk.ConnectOption{
+		lksdk.WithConnectTimeout(o.Timeout),
+		lksdk.WithICETransportPolicy(o.ICETransportPolicy),
+	}
+	if o.ProxyDialer != nil {
+		opts = append(opts, lksdk.WithICEProxyDialer(o.ProxyDialer))
+	}
+	return opts
+}
 
 type Provider struct {
 	cfg    Config
@@ -45,12 +93,16 @@ type Provider struct {
 	publishMu      sync.Mutex
 	publishTracker publishFailureTracker
 
+	iceHosts atomic.Pointer[[]string]
+
 	started  atomic.Bool
 	stopped  atomic.Bool
 	stopOnce sync.Once
 	wg       sync.WaitGroup
 
 	connectedOnce atomic.Bool
+
+	relayOnly atomic.Bool
 }
 
 func NewProvider(
@@ -77,6 +129,8 @@ func NewProvider(
 		disconnected: make(chan struct{}, 1),
 		pipe:         newPipe(nil, cfg.DataTopic, ""),
 	}
+
+	p.relayOnly.Store(true)
 	p.ctx, p.cancel = context.WithCancel(ctx)
 
 	if err := p.start(ctx); err != nil {
@@ -147,6 +201,14 @@ func (p *Provider) connect() error {
 		return err
 	}
 
+	opts := defaultRoomConnectOptions()
+
+	if p.relayOnly.Load() {
+		opts.ICETransportPolicy = webrtc.ICETransportPolicyRelay
+	} else {
+		opts.ICETransportPolicy = webrtc.ICETransportPolicyAll
+	}
+
 	cb := &lksdk.RoomCallback{
 		ParticipantCallback: lksdk.ParticipantCallback{
 			OnDataPacket: func(data lksdk.DataPacket, params lksdk.DataReceiveParams) {
@@ -165,26 +227,39 @@ func (p *Provider) connect() error {
 			},
 		},
 		OnParticipantConnected: func(rp *lksdk.RemoteParticipant) {
-			p.logger.Info("livekit: remote participant joined: ", rp.Identity())
+			if rp == nil {
+				return
+			}
+			identity := rp.Identity()
+			if p.logger != nil {
+				p.logger.Info("livekit: remote participant joined: ", identity)
+			}
 			p.pipeMu.Lock()
 			pipe := p.pipe
 			p.pipeMu.Unlock()
-			if pipe != nil {
-				if pipe.PeerJoined(rp.Identity()) {
-
-					pipe.SignalReset(fmt.Errorf("%w: livekit: peer joined", transport.ErrTransportReset))
-				}
+			if pipe == nil {
+				return
 			}
+			if !pipe.PeerJoined(identity) {
+
+				return
+			}
+
+			pipe.DrainOutbound()
+			pipe.firePeerReset()
+			pipe.SignalReset(fmt.Errorf("%w: livekit: peer joined", transport.ErrTransportReset))
 		},
 		OnParticipantDisconnected: func(rp *lksdk.RemoteParticipant) {
 			identity := ""
 			if rp != nil {
 				identity = rp.Identity()
 			}
-			if identity != "" {
-				p.logger.Warn("livekit: remote participant left: ", identity)
-			} else {
-				p.logger.Warn("livekit: remote participant left")
+			if p.logger != nil {
+				if identity != "" {
+					p.logger.Warn("livekit: remote participant left: ", identity)
+				} else {
+					p.logger.Warn("livekit: remote participant left")
+				}
 			}
 			p.pipeMu.Lock()
 			pipe := p.pipe
@@ -193,10 +268,13 @@ func (p *Provider) connect() error {
 				return
 			}
 
-			if rid := pipe.GetRemoteID(); rid == "" || identity == "" || rid == identity {
-				pipe.PeerLeft()
-				pipe.SignalReset(fmt.Errorf("%w: livekit: peer left", transport.ErrTransportReset))
+			rid := pipe.GetRemoteID()
+			if rid != "" && identity != "" && rid != identity {
+				return
 			}
+			pipe.PeerLeft()
+			pipe.firePeerReset()
+			pipe.SignalReset(fmt.Errorf("%w: livekit: peer left", transport.ErrTransportReset))
 		},
 		OnDisconnected: func() {
 			p.roomMu.Lock()
@@ -205,17 +283,17 @@ func (p *Provider) connect() error {
 			if closing {
 				return
 			}
-			p.logger.Warn("livekit: room disconnected unexpectedly")
+			if p.logger != nil {
+				p.logger.Warn("livekit: room disconnected unexpectedly")
+			}
 			p.signalDisconnected()
 		},
 	}
 
 	room := lksdk.NewRoom(cb)
-	ctx, cancel := context.WithTimeout(p.ctx, connectTimeout)
-	opts := []lksdk.ConnectOption{lksdk.WithConnectTimeout(connectTimeout)}
 
-	opts = append(opts, lksdk.WithICEProxyDialer(netdial.NewProtectedDialer()))
-	err = room.JoinWithContextAndToken(ctx, signalURL, token, opts...)
+	ctx, cancel := context.WithTimeout(p.ctx, joinTimeout)
+	err = room.JoinWithContextAndToken(ctx, signalURL, token, opts.options()...)
 	cancel()
 	if err != nil {
 		return fmt.Errorf("livekit: connect: %w", err)
@@ -226,6 +304,17 @@ func (p *Provider) connect() error {
 		return errors.New("livekit: provider stopped during connect")
 	}
 
+	if opts.ICETransportPolicy == webrtc.ICETransportPolicyRelay && !roomAdvertisesTURN(room) {
+		if p.logger != nil {
+			p.logger.Warn("livekit: the SFU advertises no TURN server; falling back to P2P media. " +
+				"Enable rtc.turn_servers or turn.enabled on the server to keep traffic on the relay")
+		}
+		p.relayOnly.Store(false)
+		room.Disconnect()
+		return errors.New("livekit: relay-only media needs a TURN server")
+	}
+	p.rememberICEServers(room)
+
 	p.roomMu.Lock()
 	p.room = room
 
@@ -234,9 +323,7 @@ func (p *Provider) connect() error {
 	p.pipeMu.Lock()
 	reused := p.connectedOnce.Load()
 	if p.pipe == nil {
-		p.pipe = newPipe(room.LocalParticipant, p.cfg.DataTopic, "")
-	} else {
-		p.pipe.UpdateLocal(room.LocalParticipant)
+		p.pipe = newPipe(nil, p.cfg.DataTopic, "")
 	}
 	pipe := p.pipe
 	p.pipeMu.Unlock()
@@ -245,24 +332,33 @@ func (p *Provider) connect() error {
 		p.requestReconnect("peer heartbeat lost")
 	})
 	pipe.SetPublishErrorHandler(p.notePublishError)
+	pipe.SetRoomConnectedFunc(p.isRoomConnected)
+	pipe.SetWarmHandler(p.logWarmResult)
 
-	pipe.PeerLeft()
-	pipe.SetAdoptFirstPacket(true)
+	if !reused {
+		pipe.PeerLeft()
+		pipe.SetAdoptFirstPacket(true)
+	}
 	if rps := room.GetRemoteParticipants(); len(rps) > 0 {
 		pipe.SetRemoteID(rps[0].Identity())
 	}
+	p.rememberICEServers(room)
 	if reused {
 		pipe.SignalReset(fmt.Errorf("%w: livekit: room reconnected", transport.ErrTransportReset))
 	}
+
+	pipe.AttachLocal(room.LocalParticipant)
 
 	p.roomMu.Lock()
 	p.closing = false
 	p.roomMu.Unlock()
 
-	p.logger.Info("livekit: room=", roomName,
-		" identity=", p.identity,
-		" remote=", pipe.GetRemoteID(),
-		" topic=", p.cfg.DataTopic)
+	if p.logger != nil {
+		p.logger.Info("livekit: room=", roomName,
+			" identity=", p.identity,
+			" remote=", pipe.GetRemoteID(),
+			" topic=", p.cfg.DataTopic)
+	}
 
 	return nil
 }
@@ -292,6 +388,17 @@ func (t *publishFailureTracker) observeFailure(now, lastOK time.Time) bool {
 	}
 	t.first = time.Time{}
 	return true
+}
+
+func (p *Provider) logWarmResult(err error) {
+	if p.logger == nil {
+		return
+	}
+	if err != nil {
+		p.logger.Warn("livekit: publisher warm-up failed; the first frame will retry: ", err)
+		return
+	}
+	p.logger.Info("livekit: publisher datachannel warmed up")
 }
 
 func (p *Provider) notePublishError(err error) {
@@ -435,7 +542,7 @@ func (p *Provider) Stop(ctx context.Context) error {
 		pipe := p.pipe
 		p.pipeMu.Unlock()
 		if pipe != nil {
-			if err := pipe.Stop(ctx); err != nil {
+			if err := pipe.Stop(ctx); err != nil && p.logger != nil {
 				p.logger.Warn("livekit: stop pipe: ", err)
 			}
 		}
@@ -456,26 +563,281 @@ func (p *Provider) Stop(ctx context.Context) error {
 func (p *Provider) Tunnel() *vp8.Tunnel { return nil }
 
 func (p *Provider) BypassHosts() []string {
+	hosts := signalBypassHosts(p.cfg.SignalURL)
+	if extra := p.iceHosts.Load(); extra != nil {
+		hosts = appendUnique(hosts, *extra...)
+	}
+	return hosts
+}
+
+func roomAdvertisesTURN(room *lksdk.Room) bool {
+	if room == nil || room.LocalParticipant == nil {
+		return false
+	}
+	for _, pc := range []*webrtc.PeerConnection{
+		room.LocalParticipant.GetPublisherPeerConnection(),
+		room.LocalParticipant.GetSubscriberPeerConnection(),
+	} {
+		if pc == nil {
+			continue
+		}
+		for _, server := range pc.GetConfiguration().ICEServers {
+			for _, raw := range server.URLs {
+				lower := strings.ToLower(strings.TrimSpace(raw))
+				if strings.HasPrefix(lower, "turn:") || strings.HasPrefix(lower, "turns:") {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func (p *Provider) rememberICEServers(room *lksdk.Room) {
+	if room == nil || room.LocalParticipant == nil {
+		return
+	}
+	var hosts []string
+	for _, pc := range []*webrtc.PeerConnection{
+		room.LocalParticipant.GetPublisherPeerConnection(),
+		room.LocalParticipant.GetSubscriberPeerConnection(),
+	} {
+		if pc == nil {
+			continue
+		}
+		cfg := pc.GetConfiguration()
+		for _, server := range cfg.ICEServers {
+			for _, raw := range server.URLs {
+				host := iceServerHost(raw)
+				if host == "" {
+					continue
+				}
+				hosts = appendUnique(hosts, host)
+				hosts = appendUnique(hosts, resolveAllIPs(context.Background(), host)...)
+			}
+		}
+	}
+	if len(hosts) == 0 {
+		return
+	}
+	p.iceHosts.Store(&hosts)
+}
+
+func iceServerHost(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return ""
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "stun", "stuns", "turn", "turns":
+	default:
+		return ""
+	}
+	rest := u.Opaque
+	if rest == "" {
+		rest = u.Host
+	}
+	if rest == "" {
+		return ""
+	}
+	if i := strings.IndexAny(rest, "?#"); i >= 0 {
+		rest = rest[:i]
+	}
+	if host, _, splitErr := net.SplitHostPort(rest); splitErr == nil {
+		return strings.Trim(host, "[]")
+	}
+
+	return strings.Trim(rest, "[]")
+}
+
+func appendUnique(dst []string, items ...string) []string {
+	seen := make(map[string]struct{}, len(dst)+len(items))
+	for _, item := range dst {
+		seen[item] = struct{}{}
+	}
+	for _, item := range items {
+		item = strings.TrimSpace(item)
+		if item == "" {
+			continue
+		}
+		if _, ok := seen[item]; ok {
+			continue
+		}
+		seen[item] = struct{}{}
+		dst = append(dst, item)
+	}
+	return dst
+}
+
+func signalBypassHosts(signalURL string) []string {
 	seen := make(map[string]struct{})
 	var bypass []string
 	add := func(raw string) {
-		u, err := url.Parse(raw)
+		u, err := url.Parse(strings.TrimSpace(raw))
 		if err != nil || u.Hostname() == "" {
 			return
 		}
 		host := u.Hostname()
-		for _, item := range append([]string{host}, netdial.ResolveIPv4(context.Background(), host)...) {
-			if _, ok := seen[item]; ok || item == "" {
+		candidates := append([]string{host}, resolveAllIPs(context.Background(), host)...)
+		for _, item := range candidates {
+			if item == "" {
+				continue
+			}
+			if _, ok := seen[item]; ok {
 				continue
 			}
 			seen[item] = struct{}{}
 			bypass = append(bypass, item)
 		}
 	}
-	add(p.cfg.SignalURL)
+	add(signalURL)
 	return bypass
 }
 
-func (p *Provider) ConnectedIPs() []string { return nil }
+func resolveAllIPs(ctx context.Context, host string) []string {
+	if ip := net.ParseIP(strings.Trim(host, "[]")); ip != nil {
+		return []string{ip.String()}
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	rctx, cancel := context.WithTimeout(ctx, resolveAllTimeout)
+	defer cancel()
+	addrs, err := net.DefaultResolver.LookupIPAddr(rctx, host)
+	if err != nil {
+		return netdial.ResolveIPv4(ctx, host)
+	}
+	out := make([]string, 0, len(addrs))
+	seen := make(map[string]struct{}, len(addrs))
+	for _, addr := range addrs {
+		if addr.IP == nil {
+			continue
+		}
+		s := addr.IP.String()
+		if _, ok := seen[s]; ok {
+			continue
+		}
+		seen[s] = struct{}{}
+		out = append(out, s)
+	}
+	return out
+}
+
+func iceBypassAddrs(pcs []*webrtc.PeerConnection) []string {
+	seen := make(map[string]struct{})
+	var out []string
+	add := func(addr string) {
+		addr = strings.Trim(strings.TrimSpace(addr), "[]")
+		if addr == "" || net.ParseIP(addr) == nil {
+			return
+		}
+		if _, ok := seen[addr]; ok {
+			return
+		}
+		seen[addr] = struct{}{}
+		out = append(out, addr)
+	}
+
+	for _, pc := range pcs {
+		if pc == nil {
+			continue
+		}
+
+		if pair, err := selectedICEPair(pc); err == nil && pair != nil {
+			if pair.Remote != nil {
+				add(pair.Remote.Address)
+			}
+			if pair.Local != nil {
+				add(pair.Local.Address)
+			}
+		}
+		for _, cand := range candidateStatsAddrs(pc) {
+			add(cand)
+		}
+	}
+	return out
+}
+
+func candidateStatsAddrs(pc *webrtc.PeerConnection) []string {
+	if pc == nil {
+		return nil
+	}
+	report := pc.GetStats()
+	var out []string
+	for _, stat := range report {
+		cand, ok := stat.(webrtc.ICECandidateStats)
+		if !ok {
+			continue
+		}
+		if cand.IP != "" {
+			out = append(out, cand.IP)
+		}
+	}
+	return out
+}
+
+func selectedICEPair(pc *webrtc.PeerConnection) (*webrtc.ICECandidatePair, error) {
+	if pc == nil {
+		return nil, errors.New("livekit: nil peer connection")
+	}
+	if sctp := pc.SCTP(); sctp != nil {
+		if tr := sctp.Transport(); tr != nil {
+			if ice := tr.ICETransport(); ice != nil {
+				return ice.GetSelectedCandidatePair()
+			}
+		}
+	}
+	for _, sender := range pc.GetSenders() {
+		if tr := sender.Transport(); tr != nil {
+			if ice := tr.ICETransport(); ice != nil {
+				return ice.GetSelectedCandidatePair()
+			}
+		}
+	}
+	for _, receiver := range pc.GetReceivers() {
+		if tr := receiver.Transport(); tr != nil {
+			if ice := tr.ICETransport(); ice != nil {
+				return ice.GetSelectedCandidatePair()
+			}
+		}
+	}
+	return nil, errors.New("livekit: no ICE transport")
+}
+
+func (p *Provider) ConnectedIPs() []string {
+	p.roomMu.Lock()
+	room := p.room
+	p.roomMu.Unlock()
+	if room == nil {
+		return nil
+	}
+	lp := room.LocalParticipant
+	if lp == nil {
+		return nil
+	}
+	var pcs []*webrtc.PeerConnection
+	if pc := lp.GetPublisherPeerConnection(); pc != nil {
+		pcs = append(pcs, pc)
+	}
+	if pc := lp.GetSubscriberPeerConnection(); pc != nil {
+		pcs = append(pcs, pc)
+	}
+	return iceBypassAddrs(pcs)
+}
+
+func (p *Provider) isRoomConnected() bool {
+	p.roomMu.Lock()
+	room := p.room
+	closing := p.closing
+	p.roomMu.Unlock()
+	if room == nil || closing {
+		return false
+	}
+	return room.ConnectionState() == lksdk.ConnectionStateConnected
+}
 
 func (p *Provider) ConnectedIPsFunc() func() []string { return p.ConnectedIPs }

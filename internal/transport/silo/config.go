@@ -12,6 +12,12 @@ const (
 	maxAllowedFileSizeKB = 8192
 
 	kind = "silo"
+
+	minAllowedPollIntervalMs = 100
+
+	defaultPollIntervalMs = 250
+
+	maxPollIntervalMs = 1000
 )
 
 type Config struct {
@@ -46,7 +52,7 @@ func DefaultConfig() Config {
 		MinFileSizeKB:  256,
 		MaxFileSizeKB:  512,
 		FlushMs:        50,
-		PollIntervalMs: 10,
+		PollIntervalMs: defaultPollIntervalMs,
 	}
 }
 
@@ -81,7 +87,10 @@ func (c *Config) Validate() error {
 		c.FlushMs = 50
 	}
 	if c.PollIntervalMs <= 0 {
-		c.PollIntervalMs = 10
+		c.PollIntervalMs = defaultPollIntervalMs
+	} else if c.PollIntervalMs < minAllowedPollIntervalMs {
+
+		c.PollIntervalMs = minAllowedPollIntervalMs
 	}
 	return nil
 }

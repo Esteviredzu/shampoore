@@ -34,7 +34,7 @@ const (
 	defaultReconnectDelay   = 500 * time.Millisecond
 	defaultReconnectMax     = 15 * time.Second
 
-	defaultReadIdleTimeout       = 28 * time.Second
+	defaultReadIdleTimeout       = 20 * time.Second
 	defaultTokenTTL              = 5 * time.Minute
 	defaultTokenLeeway           = 90 * time.Second
 	defaultSessionTTL            = 2 * time.Minute
@@ -44,7 +44,7 @@ const (
 	defaultReorderCapacity       = 4096
 	defaultReorderMaxBytes       = 16 << 20
 	defaultDownlinkReplayBytes   = 4 << 20
-	defaultKeepAliveInterval     = 20 * time.Second
+	defaultKeepAliveInterval     = 10 * time.Second
 	defaultStableSessionLifetime = 15 * time.Second
 
 	defaultDeliveryTimeout = 30 * time.Second

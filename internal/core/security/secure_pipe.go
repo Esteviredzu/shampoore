@@ -93,6 +93,9 @@ type SecurePipe struct {
 	handshakeCancel context.CancelFunc
 	handshakeWG     sync.WaitGroup
 
+	ctxMu sync.Mutex
+	ctx   context.Context
+
 	maxPlaintext int
 	ctr          transport.Counters
 }
@@ -219,10 +222,13 @@ func (p *SecurePipe) Start(ctx context.Context) error {
 	if err := p.inner.Start(ctx); err != nil {
 		return err
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	p.ctxMu.Lock()
+	p.ctx = ctx
+	p.ctxMu.Unlock()
 	if p.role == RoleClient && strings.TrimSpace(p.identity.UserID) != "" && len(p.password) > 0 {
-		if ctx == nil {
-			ctx = context.Background()
-		}
 		loopCtx, cancel := context.WithCancel(ctx)
 		p.handshakeMu.Lock()
 		previous := p.handshakeCancel
@@ -280,6 +286,70 @@ func (p *SecurePipe) Stop(ctx context.Context) error {
 	case <-ctx.Done():
 	}
 	return err
+}
+
+func (p *SecurePipe) ResetSession() {
+	if p == nil || p.role != RoleClient {
+		return
+	}
+	if strings.TrimSpace(p.identity.UserID) == "" {
+		return
+	}
+
+	p.handshakeMu.Lock()
+	p.handshakeAck.Store(false)
+	p.handshakeAt.Store(0)
+	restart := p.handshakeCancel
+	p.handshakeCancel = nil
+	p.handshakeMu.Unlock()
+	if restart != nil {
+		restart()
+	}
+
+	p.sendMu.Lock()
+	password := string(p.password)
+	p.sendMu.Unlock()
+	if strings.TrimSpace(password) == "" {
+		return
+	}
+
+	p.recvMu.Lock()
+	if p.recvState != nil && len(p.recvState.salt) > 0 {
+		p.retireSaltLocked(p.recvState.salt)
+	}
+	p.recvState = nil
+	p.replay = replayWindow{}
+	p.recvMu.Unlock()
+
+	if err := p.initSendLocked(password); err != nil {
+		p.warn("secure-pipe: reset session: ", err)
+		return
+	}
+	p.ready.Store(true)
+
+	p.ctxMu.Lock()
+	baseCtx := p.ctx
+	p.ctxMu.Unlock()
+	if baseCtx != nil {
+		loopCtx, cancel := context.WithCancel(baseCtx)
+		p.handshakeMu.Lock()
+		previous := p.handshakeCancel
+		p.handshakeCancel = cancel
+		p.handshakeMu.Unlock()
+		if previous != nil {
+			previous()
+		}
+		p.handshakeWG.Add(1)
+		go p.handshakeLoop(loopCtx)
+	}
+}
+
+func (p *SecurePipe) ResetSessionIfHandshaken() bool {
+	if p == nil || p.role != RoleClient || strings.TrimSpace(p.identity.UserID) == "" {
+		return false
+	}
+	p.ResetSession()
+	return true
 }
 
 func (p *SecurePipe) handshakeDue() bool {

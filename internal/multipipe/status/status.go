@@ -3,6 +3,7 @@ package status
 import (
 	"fmt"
 	"strings"
+	"time"
 )
 
 const (
@@ -50,6 +51,15 @@ type Subflow struct {
 	TxBytes   int64  `json:"tx_bytes"`
 	RxBytes   int64  `json:"rx_bytes"`
 	LastError string `json:"last_error"`
+
+	IdleMs int64 `json:"idle_ms,omitempty"`
+}
+
+func IdleMsSince(last time.Time, now time.Time) int64 {
+	if last.IsZero() || now.Before(last) {
+		return 0
+	}
+	return now.Sub(last).Milliseconds()
 }
 
 type Snapshot struct {

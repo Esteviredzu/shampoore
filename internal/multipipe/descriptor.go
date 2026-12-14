@@ -100,6 +100,16 @@ func (p *multiProvider) NotifyNetworkChanged() {
 	}
 }
 
+func (p *multiProvider) BypassHosts() []string {
+	var out []string
+	for _, pr := range p.providers {
+		if bp, ok := pr.(interface{ BypassHosts() []string }); ok {
+			out = append(out, bp.BypassHosts()...)
+		}
+	}
+	return out
+}
+
 func build(
 	ctx context.Context,
 	s *app.Settings,

@@ -80,7 +80,47 @@ func newS3Transport(cfg *Config) http.RoundTripper {
 	})
 }
 
-func newMinioStore(cfg *Config) (objectStore, error) {
+type sharedStoreKey struct {
+	endpoint string
+	access   string
+	secret   string
+	profile  string
+}
+
+var (
+	sharedStoreMu sync.Mutex
+	sharedStores  = map[sharedStoreKey]*minioStore{}
+)
+
+const maxSharedStores = 64
+
+func newMinioStore(cfg *Config) (*minioStore, error) {
+	key := sharedStoreKey{
+		endpoint: strings.TrimSpace(cfg.Endpoint),
+		access:   cfg.AccessKey,
+		secret:   cfg.SecretKey,
+		profile:  strings.TrimSpace(cfg.UTLSProfile),
+	}
+	sharedStoreMu.Lock()
+	defer sharedStoreMu.Unlock()
+	if store, ok := sharedStores[key]; ok && store != nil {
+		return store, nil
+	}
+	if len(sharedStores) >= maxSharedStores {
+		for k, old := range sharedStores {
+			old.CloseIdleConnections()
+			delete(sharedStores, k)
+		}
+	}
+	store, err := newOwnMinioStore(cfg)
+	if err != nil {
+		return nil, err
+	}
+	sharedStores[key] = store
+	return store, nil
+}
+
+func newOwnMinioStore(cfg *Config) (*minioStore, error) {
 	tr := newS3Transport(cfg)
 	cl, err := minio.New(cfg.Endpoint, &minio.Options{
 		Creds:     credentials.NewStaticV4(cfg.AccessKey, cfg.SecretKey, ""),
@@ -124,6 +164,7 @@ type Pipe struct {
 	deferMu       sync.Mutex
 	deferred      map[string]*deferredBatch
 	pendingDelete map[string]struct{}
+	staleHistory  []string
 
 	ctr transport.Counters
 	wg  sync.WaitGroup
@@ -131,6 +172,9 @@ type Pipe struct {
 	sawTraffic atomic.Bool
 
 	lastWrite atomic.Int64
+
+	lastDeliveredAt atomic.Int64
+	activityOrigin  time.Time
 
 	healthMu     sync.Mutex
 	listFailures int
@@ -221,7 +265,7 @@ func resolveUpload(msg uploadMsg, err error) {
 
 const stopFlushTimeout = 2 * time.Second
 
-const bucketTimeout = 15 * time.Second
+const bucketTimeout = 5 * time.Second
 
 var s3RequestTimeout = 15 * time.Second
 
@@ -230,8 +274,6 @@ var downloadSilenceLimit = 15 * time.Minute
 var pendingDeleteInterval = 500 * time.Millisecond
 
 var purgeTimeout = 15 * time.Second
-
-var staleInlineDeleteBudget = 250 * time.Millisecond
 
 func NewPipe(cfg *Config, role string, logger logging.ContextLogger) (*Pipe, error) {
 	store, err := newMinioStore(cfg)
@@ -458,12 +500,11 @@ func (p *Pipe) Start(ctx context.Context) error {
 	}
 	p.mu.Unlock()
 
-	bucketCtx, cancelBucket := context.WithTimeout(ctx, bucketTimeout)
-	if err := ensureBucket(bucketCtx, p.store, p.cfg.Bucket); err != nil {
-		cancelBucket()
+	startCtx, cancelStart := context.WithTimeout(ctx, bucketTimeout)
+	defer cancelStart()
+	if err := ensureBucket(startCtx, p.store, p.cfg.Bucket); err != nil {
 		return fmt.Errorf("silo: ensure bucket %q: %w", p.cfg.Bucket, err)
 	}
-	cancelBucket()
 
 	p.mu.Lock()
 	if p.started {
@@ -499,9 +540,7 @@ func (p *Pipe) Start(ctx context.Context) error {
 	p.headMu.Unlock()
 	p.sawTraffic.Store(false)
 
-	initCtx, cancelInit := context.WithTimeout(pipeCtx, s3RequestTimeout)
-	_, _ = p.initializeReadCursor(initCtx)
-	cancelInit()
+	_, _ = p.initializeReadCursor(startCtx)
 
 	p.mu.Lock()
 	if pipeCtx.Err() != nil || !p.started {
@@ -686,9 +725,7 @@ func (p *Pipe) Stop(ctx context.Context) error {
 	}
 	p.netMu.Unlock()
 	p.wg.Wait()
-	if closer, ok := p.store.(interface{ CloseIdleConnections() }); ok {
-		closer.CloseIdleConnections()
-	}
+
 	return nil
 }
 
@@ -933,7 +970,11 @@ func (p *Pipe) upload(_ context.Context, buf []byte) error {
 	return nil
 }
 
-const maxPollBackoff = 150 * time.Millisecond
+var quietPollAfter = 5 * time.Second
+
+var pollBurstPolls = 6
+
+const pollBurstFloor = 25 * time.Millisecond
 
 const (
 	listErrorBackoffBase  = 500 * time.Millisecond
@@ -969,18 +1010,45 @@ func nextPollDelay(cur, base, max time.Duration) time.Duration {
 	return cur
 }
 
+func (p *Pipe) quietFor(now time.Time) time.Duration {
+	last := p.activityOrigin
+	if t := p.lastWrite.Load(); t != 0 {
+		if v := time.Unix(0, t); v.After(last) {
+			last = v
+		}
+	}
+	if t := p.lastDeliveredAt.Load(); t != 0 {
+		if v := time.Unix(0, t); v.After(last) {
+			last = v
+		}
+	}
+	if last.IsZero() {
+		return 0
+	}
+	return now.Sub(last)
+}
+
 func (p *Pipe) receiveLoop(ctx context.Context) {
 	defer p.wg.Done()
 
 	base := time.Duration(p.cfg.PollIntervalMs) * time.Millisecond
 	if base <= 0 {
-		base = 800 * time.Millisecond
+		base = time.Duration(defaultPollIntervalMs) * time.Millisecond
+	}
+
+	if base > time.Duration(maxPollIntervalMs)*time.Millisecond {
+		base = time.Duration(maxPollIntervalMs) * time.Millisecond
+	}
+	if base < time.Duration(minAllowedPollIntervalMs)*time.Millisecond {
+		base = time.Duration(minAllowedPollIntervalMs) * time.Millisecond
 	}
 	delay := base
 	errorDelay := time.Duration(0)
 	inError := false
 	lastProgress := time.Now()
 	sawTraffic := p.sawTraffic.Load()
+	burst := 0
+	p.activityOrigin = lastProgress
 
 	poll := func() bool {
 		if p.idleHead(lastProgress) {
@@ -1013,13 +1081,18 @@ func (p *Pipe) receiveLoop(ctx context.Context) {
 
 			delay = 0
 			lastProgress = time.Now()
+			burst = pollBurstPolls
 			return true
 		}
-		next := nextPollDelay(delay, base, maxPollBackoff)
-		if base >= 800*time.Millisecond {
-			delay = stealth.Jitter(stealth.JitterSpec{Base: next, Spread: 0.2, Min: base, Max: 3 * time.Second})
+
+		if burst > 0 {
+			burst--
+			delay = pollBurstFloor
 		} else {
 			delay = base
+			if p.quietFor(time.Now()) >= quietPollAfter {
+				delay = nextPollDelay(delay, base, time.Duration(maxPollIntervalMs)*time.Millisecond)
+			}
 		}
 		if sawTraffic && downloadSilenceLimit > 0 && time.Since(lastProgress) >= downloadSilenceLimit {
 			p.failSession(fmt.Errorf("silo: downlink silent for %s", downloadSilenceLimit))
@@ -1044,17 +1117,15 @@ func (p *Pipe) receiveLoop(ctx context.Context) {
 
 			return stealth.JitterSpec{Base: 0, Min: 0, Max: 0}
 		}
-		if base >= 800*time.Millisecond {
-			max := maxPollBackoff
-			if p.idleState() >= idle.Idle {
 
-				if cur+cur/2 > max {
-					max = cur + cur/2
-				}
-			}
-			return stealth.JitterSpec{Base: cur, Spread: 0.2, Min: cur, Max: max}
+		if cur > time.Duration(maxPollIntervalMs)*time.Millisecond {
+			cur = time.Duration(maxPollIntervalMs) * time.Millisecond
 		}
-		return stealth.JitterSpec{Base: cur, Min: cur, Max: cur}
+		floor := base
+		if burst > 0 {
+			floor = pollBurstFloor
+		}
+		return stealth.JitterSpec{Base: cur, Spread: 0.2, Min: floor, Max: time.Duration(maxPollIntervalMs) * time.Millisecond}
 	}, p.pollWake, func(ctx context.Context) bool {
 		select {
 		case <-p.deadCh:
@@ -1070,7 +1141,7 @@ func (p *Pipe) receiveLoop(ctx context.Context) {
 
 func (p *Pipe) pendingDeleteEmpty() bool {
 	p.deferMu.Lock()
-	empty := len(p.pendingDelete) == 0
+	empty := len(p.pendingDelete) == 0 && len(p.staleHistory) == 0
 	p.deferMu.Unlock()
 	return empty
 }
@@ -1220,24 +1291,26 @@ func (p *Pipe) initializeReadCursor(ctx context.Context) (bool, error) {
 	p.historyHead = last
 	p.headMu.Unlock()
 
-	budget := time.Now().Add(staleInlineDeleteBudget)
+	p.deferMu.Lock()
 	for _, obj := range history {
-		key := obj.key
-		if time.Now().After(budget) || ctx.Err() != nil {
-			p.scheduleDelete(key)
-			continue
-		}
-		delCtx, cancel := context.WithTimeout(ctx, s3RequestTimeout)
-		ok := p.removeObject(delCtx, key)
-		cancel()
-		if !ok {
-			p.scheduleDelete(key)
-		}
+		p.staleHistory = append(p.staleHistory, obj.key)
 	}
-	if p.logger != nil {
+	p.deferMu.Unlock()
+	p.scheduleDeleteFromHistory()
+	if p.logger != nil && len(history) > 0 {
 		p.logger.Info("silo: skipped ", len(history), " existing objects up to ", last)
 	}
 	return true, nil
+}
+
+func (p *Pipe) scheduleDeleteFromHistory() {
+	p.deferMu.Lock()
+	for len(p.staleHistory) > 0 && len(p.pendingDelete) < maxPendingDeletes {
+		key := p.staleHistory[0]
+		p.staleHistory = p.staleHistory[1:]
+		p.pendingDelete[key] = struct{}{}
+	}
+	p.deferMu.Unlock()
 }
 
 func (p *Pipe) initReadHead(ctx context.Context) (string, []listedObject, bool, error) {
@@ -1384,6 +1457,7 @@ func (p *Pipe) isPendingDelete(key string) bool {
 }
 
 func (p *Pipe) retryPendingDeletes(ctx context.Context) {
+	p.scheduleDeleteFromHistory()
 	p.flushDeletes(ctx)
 }
 
@@ -1435,6 +1509,7 @@ func (p *Pipe) processFile(ctx context.Context, obj listedObject) bool {
 	p.ctr.NetworkRecv.Add(int64(len(data)))
 	if len(messages) > 0 {
 		p.sawTraffic.Store(true)
+		p.lastDeliveredAt.Store(time.Now().UnixNano())
 	}
 	for _, msg := range messages {
 		p.ctr.UsefulRecv.Add(int64(len(msg)))

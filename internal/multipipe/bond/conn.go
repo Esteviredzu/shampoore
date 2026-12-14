@@ -31,6 +31,10 @@ type restartableTube interface {
 	TransportGeneration() uint32
 }
 
+type selfHealingTube interface {
+	SelfHealing() bool
+}
+
 const (
 	writeTimeout    = 5 * time.Second
 	samplePeriod    = 2 * time.Second
@@ -574,6 +578,10 @@ func (bc *BondConn) effectiveSendBudget() time.Duration {
 	return budget
 }
 
+func (bc *BondConn) coldPoolBudget() time.Duration {
+	return bc.effectiveSendBudget()
+}
+
 func (bc *BondConn) noteNetworkChange() {
 	bc.networkGraceUntil.Store(time.Now().Add(networkChangeSendBudget).UnixNano())
 	bc.signalSched()
@@ -969,8 +977,15 @@ func (bc *BondConn) requestTubeRestart(sf *subflow) {
 	if sf == nil || bc.ctx.Err() != nil || bc.isClosed() || bc.terminalErr() != nil {
 		return
 	}
-	if _, ok := sf.loadTube().(restartableTube); !ok {
+	tube := sf.loadTube()
+	if tube == nil {
+		return
+	}
+	if _, ok := tube.(restartableTube); !ok {
+		return
+	}
 
+	if sh, ok := tube.(selfHealingTube); ok && sh.SelfHealing() {
 		return
 	}
 	sf.restartPending.Store(true)
@@ -1229,7 +1244,7 @@ func (bc *BondConn) sendChunk(sf *subflow, chunk queuedChunk) {
 				}
 
 				if !bc.sched.isDead(path) {
-					bc.markAlive(path)
+					bc.sched.noteSendSuccess(path)
 				}
 				return
 			}
@@ -2768,22 +2783,13 @@ func (bc *BondConn) enqueueFirst(ctx context.Context, chunk queuedChunk, deadlin
 	dup.kind = chunkDuplicate
 	subs := bc.sched.list()
 	targets := make([]*subflow, 0, len(subs))
-	proven := false
+
+	fanOut := !bc.sched.anyWarm()
 	for _, sf := range subs {
 		if sf == primary || bc.sched.isDead(sf) {
 			continue
 		}
-		if sf.confirmed.Load() {
-			proven = true
-			targets = append(targets, sf)
-		}
-	}
-	if !proven {
-		targets = targets[:0]
-		for _, sf := range subs {
-			if sf == primary || bc.sched.isDead(sf) {
-				continue
-			}
+		if fanOut || sf.confirmed.Load() {
 			targets = append(targets, sf)
 		}
 	}

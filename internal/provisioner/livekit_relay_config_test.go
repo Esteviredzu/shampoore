@@ -38,20 +38,49 @@ func TestLiveKitRelayConfigConsistency(t *testing.T) {
 		t.Fatalf("Caddyfile has no LiveKit WS upstream:\n%s", caddy)
 	}
 	compose := string(files["docker-compose.yml"].Data)
-	for _, want := range []string{"relay-route-12:", "livekit/livekit-server", `"7881:7881"`, `"7882:7882/udp"`, "./livekit-relay-route-12.yaml"} {
+	for _, want := range []string{
+		"relay-route-12:",
+		"livekit/livekit-server",
+		`"7881:7881"`,
+		`"7882:7882/udp"`,
+
+		"5349:5349",
+		"./livekit-relay-route-12.yaml",
+
+		"caddy_data:/turn-certs:ro",
+		"LIVEKIT_TURN_CERT",
+		"LIVEKIT_TURN_ENABLED=false",
+	} {
 		if !strings.Contains(compose, want) {
 			t.Fatalf("relay compose missing %q:\n%s", want, compose)
 		}
+	}
+	if !strings.Contains(compose, "volumes:\n  caddy_data:") {
+		t.Fatalf("relay compose does not declare the caddy_data volume:\n%s", compose)
 	}
 	yamlFile, ok := files["livekit-relay-route-12.yaml"]
 	if !ok {
 		t.Fatalf("livekit config file is missing: %v", files)
 	}
 	yaml := string(yamlFile.Data)
-	for _, want := range []string{"port: 7880", "tcp_port: 7881", "udp_port: 7882", `"relay-key": "relay-secret"`} {
+	for _, want := range []string{
+		"port: 7880",
+		"tcp_port: 7881",
+		"udp_port: 7882",
+		`"relay-key": "relay-secret"`,
+
+		"turn:",
+		"enabled: true",
+		"tls_port: 5349",
+		"domain: lk.example.com",
+	} {
 		if !strings.Contains(yaml, want) {
 			t.Fatalf("livekit yaml missing %q:\n%s", want, yaml)
 		}
+	}
+
+	if strings.Contains(yaml, "turn_udp") || strings.Contains(yaml, "\n  udp_port: 3478") {
+		t.Fatalf("livekit yaml enables TURN/UDP:\n%s", yaml)
 	}
 	localResult, err := RenderRelayPlan(relayNode, RenderOptions{Routes: routes, Nodes: nodes, LocalRelay: true})
 	if err != nil {

@@ -18,8 +18,11 @@ func NewTransport(p transport.Pipe) transport.Transport {
 	return &pipeTransport{pipe: p}
 }
 
-func (t *pipeTransport) Start(ctx context.Context) error { return t.pipe.Start(ctx) }
-func (t *pipeTransport) Stop(ctx context.Context) error  { return t.pipe.Stop(ctx) }
+func (t *pipeTransport) Start(ctx context.Context) error {
+
+	return t.pipe.Start(ctx)
+}
+func (t *pipeTransport) Stop(ctx context.Context) error { return t.pipe.Stop(ctx) }
 
 func (t *pipeTransport) Send(ctx context.Context, data []byte) error {
 	if err := t.pipe.SendMessage(ctx, data, ""); err != nil {
@@ -54,6 +57,8 @@ func (t *pipeTransport) WalkLayers() []transport.Layer {
 	}
 	return nil
 }
+
+func (t *pipeTransport) SelfHealing() bool { return true }
 
 func (t *pipeTransport) Ready() <-chan struct{} {
 	if r, ok := t.pipe.(interface{ Ready() <-chan struct{} }); ok {

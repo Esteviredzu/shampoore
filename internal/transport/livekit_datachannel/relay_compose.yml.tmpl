@@ -1,12 +1,52 @@
   {{ .Name }}:
     image: livekit/livekit-server:latest
     restart: unless-stopped
-    command:
-      - --config
-      - /etc/livekit.yaml
+    # Resolve the TURN certificate from the Caddy data volume before starting the
+    # server. pion verifies TURN/TLS against the system roots, so the cert must be
+    # the real ACME one; when it is not there yet we start without TURN rather
+    # than crash-loop the whole LiveKit container.
+    #
+    # Caddy stores ACME material under an issuer directory whose name depends on
+    # the CA (acme-v02.api.letsencrypt.org-directory, acme.zerossl.com-v2-dv90,
+    # a custom ACME server, ...), and the exact layout has changed between Caddy
+    # versions, so the file is located with find instead of a hardcoded path.
+    #
+    # Every shell `$` is doubled here because docker compose interpolates the
+    # compose file itself: `$$` is the escape that survives as a single `$` inside
+    # the container. LiveKit 1.13 reads the certificate from LIVEKIT_TURN_CERT and
+    # LIVEKIT_TURN_KEY (there is no *_FILE variant).
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        domain='{{ .TurnDomain }}'
+        cert=$$(find /turn-certs -type f -name "$$domain.crt" 2>/dev/null | head -n 1)
+        key=$$(find /turn-certs -type f -name "$$domain.key" 2>/dev/null | head -n 1)
+        # Caddy always keeps the pair side by side; if only the cert matched, take
+        # the sibling key so a renamed private key file cannot disable TURN.
+        if [ -n "$$cert" ] && [ -z "$$key" ]; then
+          sibling="$${cert%.crt}.key"
+          if [ -s "$$sibling" ]; then
+            key="$$sibling"
+          fi
+        fi
+        if [ -n "$$cert" ] && [ -n "$$key" ] && [ -s "$$cert" ] && [ -s "$$key" ]; then
+          echo "livekit: TURN certificate: $$cert" >&2
+          export LIVEKIT_TURN_CERT="$$cert"
+          export LIVEKIT_TURN_KEY="$$key"
+        else
+          echo "livekit: no TURN certificate for $$domain under /turn-certs yet; starting without TURN (Caddy may still be issuing it)" >&2
+          export LIVEKIT_TURN_ENABLED=false
+        fi
+        exec /livekit-server --config /etc/livekit.yaml
     ports:
 {{ if .LocalRelay }}      - "127.0.0.1:{{ index .Ports 0 }}:7880"
 {{ end }}      - "{{ index .Ports 1 }}:{{ index .Ports 1 }}"
       - "{{ index .Ports 2 }}:{{ index .Ports 2 }}/udp"
+      # TURN/TLS. Published on all interfaces: TURNS is terminated by LiveKit
+      # itself, not by Caddy, so it must be reachable directly and must not be
+      # sent through the Cloudflare proxy.
+      - "{{ index .Ports 3 }}:{{ index .Ports 3 }}"
     volumes:
       - ./{{ .ConfigFile }}:/etc/livekit.yaml:ro
+      - caddy_data:/turn-certs:ro

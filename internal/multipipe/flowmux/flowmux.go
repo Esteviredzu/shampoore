@@ -656,6 +656,7 @@ func (m *FlowMux) MultipipeStatus() status.Snapshot {
 		entry.TxBytes = sf.txBytes.Load()
 		entry.RxBytes = sf.rxBytes.Load()
 		entry.LastError = sf.lastError()
+		entry.IdleMs = status.IdleMsSince(sf.mux.Health().LastRecv, time.Now())
 		out.Subflows = append(out.Subflows, entry)
 	}
 	return out

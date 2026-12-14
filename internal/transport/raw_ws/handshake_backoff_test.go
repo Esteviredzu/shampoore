@@ -7,9 +7,15 @@ import (
 	"time"
 )
 
-func TestHandshakeTimeoutBackoffIsSlow(t *testing.T) {
+func TestHandshakeTimeoutBackoffIsFastThenSlow(t *testing.T) {
+	if got := handshakeTimeoutDelay(1); got != handshakeFirstRetry {
+		t.Fatalf("first handshake retry delay = %s, want %s", got, handshakeFirstRetry)
+	}
+	if handshakeFirstRetry > 3*time.Second {
+		t.Fatalf("handshakeFirstRetry = %s, want <= 3s", handshakeFirstRetry)
+	}
 	for i := 0; i < 50; i++ {
-		got := handshakeTimeoutDelay()
+		got := handshakeTimeoutDelay(2 + i%3)
 		if got < handshakeTimeoutBase {
 			t.Fatalf("handshake delay = %s, want >= %s", got, handshakeTimeoutBase)
 		}

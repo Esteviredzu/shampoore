@@ -35,6 +35,8 @@ var (
 
 	defaultTransportOnce sync.Once
 
+	defaultResolverOnce sync.Once
+
 	warnLogf = log.Printf
 
 	protectWarnMu sync.Mutex
@@ -148,6 +150,77 @@ func ListenPacket(ctx context.Context, network, address string) (net.PacketConn,
 	return lc.ListenPacket(ctx, network, address)
 }
 
+var ErrAllAddressesExcluded = errors.New("netdial: every resolved address is excluded")
+
+func DialContextExcluding(ctx context.Context, network, addr string, exclude map[string]bool, maxSegment int) (net.Conn, error) {
+	if len(exclude) == 0 && maxSegment <= 0 {
+		return DialContext(ctx, network, addr)
+	}
+	if !protected() {
+		warnUnprotected()
+	}
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil || host == "" {
+		return DialContext(ctx, network, addr)
+	}
+
+	addrs := []string{addr}
+	if net.ParseIP(host) == nil {
+		var ips []net.IPAddr
+		if r := platformResolver(); r != nil {
+			ips, err = r.LookupIPAddr(ctx, host)
+		} else {
+			ips, err = net.DefaultResolver.LookupIPAddr(ctx, host)
+		}
+		if err != nil {
+			return nil, err
+		}
+		addrs = addrs[:0]
+		for _, ip := range ips {
+			candidate := net.JoinHostPort(ip.IP.String(), port)
+			if exclude[candidate] {
+				continue
+			}
+			addrs = append(addrs, candidate)
+		}
+		if len(addrs) == 0 {
+			return nil, ErrAllAddressesExcluded
+		}
+	} else if exclude[addr] {
+		return nil, ErrAllAddressesExcluded
+	}
+
+	control := Control
+	if maxSegment > 0 {
+		base := control
+		control = func(network, address string, c syscall.RawConn) error {
+			if err := base(network, address, c); err != nil {
+				return err
+			}
+			return setTCPMaxSegment(c, maxSegment)
+		}
+	}
+	d := net.Dialer{
+		Timeout:       dialTimeout,
+		FallbackDelay: happyEyeballsDelay,
+		Control:       control,
+	}
+	var firstErr error
+	for _, candidate := range addrs {
+		conn, err := d.DialContext(ctx, network, candidate)
+		if err == nil {
+			return conn, nil
+		}
+		if firstErr == nil {
+			firstErr = err
+		}
+	}
+	if firstErr == nil {
+		firstErr = ErrAllAddressesExcluded
+	}
+	return nil, firstErr
+}
+
 func NewHTTPTransport() *http.Transport {
 	return &http.Transport{
 		Proxy:                 http.ProxyFromEnvironment,
@@ -165,6 +238,18 @@ func InstallDefaultTransport() {
 	defaultTransportOnce.Do(func() {
 		http.DefaultTransport = NewHTTPTransport()
 	})
+}
+
+func InstallDefaultResolver() {
+	defaultResolverOnce.Do(func() {
+		installPlatformDefaultResolver()
+	})
+}
+
+func InstallDefaultDialers() {
+	InstallDefaultTransport()
+	InstallDefaultResolver()
+	installDefaultWebSocketDialer()
 }
 
 func ResolveIPv4(ctx context.Context, host string) []string {
@@ -189,16 +274,9 @@ func ResolveIPv4(ctx context.Context, host string) []string {
 		defer cancel()
 	}
 
-	resolver := &net.Resolver{
-		PreferGo: true,
-		Dial: func(ctx context.Context, network, address string) (net.Conn, error) {
-
-			return DialContext(ctx, network, address)
-		},
-	}
+	resolver := platformResolver()
 	ips, err := resolver.LookupIP(rctx, "ip4", host)
 	if err != nil {
-
 		ips, err = net.DefaultResolver.LookupIP(rctx, "ip4", host)
 	}
 	if err != nil {

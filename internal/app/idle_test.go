@@ -2,9 +2,12 @@ package app
 
 import (
 	"encoding/json"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/Esteviredzu/shampoore/internal/idle"
+	"github.com/Esteviredzu/shampoore/internal/transport"
 )
 
 func TestRuntimeOwnsIdleController(t *testing.T) {
@@ -56,5 +59,55 @@ func TestIdleStatsJSONContract(t *testing.T) {
 		if _, ok := decoded[key]; !ok {
 			t.Fatalf("JSON payload is missing %q: %s", key, data)
 		}
+	}
+}
+
+type idleTestMux struct {
+	streams int
+	bytes   atomic.Int64
+}
+
+func (m *idleTestMux) ActiveStreams() int { return m.streams }
+func (m *idleTestMux) QueuedBytes() int64 { return 0 }
+
+func (m *idleTestMux) layers() []transport.Layer {
+	return []transport.Layer{{Kind: "mux", Snapshot: transport.Snapshot{UsefulRecv: m.bytes.Load()}}}
+}
+
+func TestIdleSamplerForgetsSilentStreams(t *testing.T) {
+	restoreWindow := idleStreamActivityWindow
+	idleStreamActivityWindow = 2 * time.Second
+	t.Cleanup(func() { idleStreamActivityWindow = restoreWindow })
+
+	mux := &idleTestMux{streams: 3}
+	rt := NewRuntime(nil, nil, nil, nil)
+	rt.Idle = idle.NewWithOptions(idle.Options{IdleAfter: 200 * time.Millisecond, DrainFor: 100 * time.Millisecond})
+	rt.SetIdleTelemetry(mux.layers, mux)
+	rt.SetIdleSampling(t.Context())
+	t.Cleanup(rt.StopIdleSampling)
+
+	mux.bytes.Add(4096)
+	waitForState(t, rt.Idle, idle.Active)
+
+	deadline := time.Now().Add(5 * time.Second)
+	for rt.Idle.State() == idle.Active {
+		if time.Now().After(deadline) {
+			t.Fatalf("controller still %s with %d silent streams", rt.Idle.State(), mux.streams)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+
+	mux.bytes.Add(4096)
+	waitForState(t, rt.Idle, idle.Active)
+}
+
+func waitForState(t *testing.T, ctl *idle.Controller, want idle.State) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for ctl.State() != want {
+		if time.Now().After(deadline) {
+			t.Fatalf("controller state = %s, want %s", ctl.State(), want)
+		}
+		time.Sleep(20 * time.Millisecond)
 	}
 }

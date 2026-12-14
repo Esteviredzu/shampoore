@@ -32,9 +32,11 @@ services:
 {{- range .Services }}
 {{ printf "%s" .Compose }}
 {{- end }}
-{{ if or (not .LocalRelay) .UsesAgent }}volumes:
-{{- if not .LocalRelay }}
+{{/* The LiveKit relay always mounts caddy_data to read its TURN certificate, so the
+     volume must be declared even when Caddy itself is not deployed (LocalRelay). */}}
+{{ if .Services }}volumes:
   caddy_data:
+{{- if not .LocalRelay }}
   caddy_config:
 {{- end }}
 {{- if .UsesAgent }}

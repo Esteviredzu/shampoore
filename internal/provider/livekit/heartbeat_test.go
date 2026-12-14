@@ -19,17 +19,27 @@ func TestPushIncomingFiltersHeartbeat(t *testing.T) {
 	if got := len(p.recvCh); got != 0 {
 		t.Fatalf("heartbeat reached the mux queue: %d", got)
 	}
-	if !p.peerHeartbeat.Load() {
-		t.Fatal("heartbeat did not enable peer detection")
+	if p.peerHeartbeat.Load() {
+		t.Fatal("a heartbeat before real payload was trusted")
 	}
-	snap := p.ctr.Snapshot()
-	if snap.MessagesRecv != 0 || snap.UsefulRecv != 0 {
+	if p.dataRecv.Load() != 0 {
+		t.Fatalf("heartbeat counted as data: %d", p.dataRecv.Load())
+	}
+	if snap := p.ctr.Snapshot(); snap.MessagesRecv != 0 || snap.UsefulRecv != 0 {
 		t.Fatalf("heartbeat was accounted as payload: %+v", snap)
 	}
 
 	p.PushIncoming([]byte("payload"), "remote")
 	if got := len(p.recvCh); got != 1 {
 		t.Fatalf("payload was not enqueued: %d", got)
+	}
+
+	p.PushIncoming(heartbeatPayload, "remote")
+	if got := len(p.recvCh); got != 1 {
+		t.Fatalf("post-handshake heartbeat reached the mux queue: %d", got)
+	}
+	if !p.peerHeartbeat.Load() {
+		t.Fatal("heartbeat did not enable peer detection after the handshake")
 	}
 }
 

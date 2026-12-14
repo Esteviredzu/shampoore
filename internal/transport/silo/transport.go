@@ -44,6 +44,8 @@ func (t *siloTransport) Degraded() bool {
 	return false
 }
 
+func (t *siloTransport) SelfHealing() bool { return true }
+
 func (t *siloTransport) MaxMessageSize() int   { return t.pipe.MaxMessageSize() }
 func (t *siloTransport) BytesDelivered() int64 { return t.bytesDelivered.Load() }
 func (t *siloTransport) BytesAcked() int64     { return t.bytesAcked.Load() }

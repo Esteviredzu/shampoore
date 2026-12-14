@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	mrand "math/rand/v2"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -24,7 +25,14 @@ const (
 
 	recvQueueSize = 1024
 
-	publishTimeout = 5 * time.Second
+	publishTimeout = connectTimeout + 5*time.Second
+
+	publishRetryWindow = 2*publishTimeout + 10*time.Second
+
+	warmEnqueueTimeout = 100 * time.Millisecond
+
+	outboundQueueSize = 1024
+	maxOutboundBytes  = 4 << 20
 
 	resetDedupWindow = 250 * time.Millisecond
 )
@@ -32,17 +40,47 @@ const (
 var (
 	recvOverflowWait = 5 * time.Second
 	recvOverflowTick = 10 * time.Millisecond
+
+	publishRetryBackoff = 250 * time.Millisecond
+
+	warmRetryWindow = publishTimeout
 )
+
+var publishFunc atomic.Pointer[func(*lksdk.LocalParticipant, []byte, ...lksdk.DataPublishOption) error]
+
+func init() {
+	fn := func(local *lksdk.LocalParticipant, data []byte, opts ...lksdk.DataPublishOption) error {
+		return local.PublishDataPacket(lksdk.UserData(data), opts...)
+	}
+	publishFunc.Store(&fn)
+}
+
+func currentPublishFunc() func(*lksdk.LocalParticipant, []byte, ...lksdk.DataPublishOption) error {
+	if fn := publishFunc.Load(); fn != nil {
+		return *fn
+	}
+	return func(*lksdk.LocalParticipant, []byte, ...lksdk.DataPublishOption) error {
+		return errors.New("livekit: publish is not configured")
+	}
+}
 
 var (
 	heartbeatPayload = []byte("LKHB\x00\x01\x02\x03")
 
-	pipeHeartbeatInterval = 5 * time.Second
+	pipeHeartbeatInterval = 3 * time.Second
 	pipeHeartbeatTimeout  = 20 * time.Second
 
 	idleHeartbeatInterval     = 30 * time.Second
 	deepIdleHeartbeatInterval = 60 * time.Second
 )
+
+type outboundItem struct {
+	data      []byte
+	heartbeat bool
+
+	warm bool
+	gen  uint64
+}
 
 func isHeartbeatPayload(data []byte) bool {
 	if bytes.HasPrefix(data, []byte("LKHB")) {
@@ -65,6 +103,9 @@ type Pipe struct {
 
 	lastSentNs atomic.Int64
 
+	dataSent atomic.Int64
+	dataRecv atomic.Int64
+
 	peerPresent atomic.Bool
 
 	adoptFirst atomic.Bool
@@ -77,6 +118,9 @@ type Pipe struct {
 	onDead func()
 
 	onPublishError func(error)
+	onWarm         func(error)
+	roomConnected  func() bool
+	onPeerReset    func()
 
 	resetMu   sync.Mutex
 	lastReset time.Time
@@ -84,17 +128,27 @@ type Pipe struct {
 	ready     chan struct{}
 	readyOnce sync.Once
 
-	ctxMu     sync.Mutex
-	ctx       context.Context
-	cancel    context.CancelFunc
-	started   atomic.Bool
-	closeOnce sync.Once
-	closed    chan struct{}
-	wg        sync.WaitGroup
+	warmOK  atomic.Bool
+	warmGen atomic.Uint64
+
+	ctxMu   sync.Mutex
+	ctx     context.Context
+	cancel  context.CancelFunc
+	started atomic.Bool
+	closed  chan struct{}
+
+	closedFlag atomic.Bool
+	wg         sync.WaitGroup
 
 	bytesSent atomic.Int64
 	bytesRecv atomic.Int64
 	dropped   atomic.Int64
+
+	outbound      chan outboundItem
+	outboundBytes atomic.Int64
+	outboundWake  chan struct{}
+
+	sendMu sync.RWMutex
 
 	ctr transport.Counters
 }
@@ -111,6 +165,8 @@ func newPipe(
 		resetCh:           make(chan error, 1),
 		closed:            make(chan struct{}),
 		ready:             make(chan struct{}),
+		outbound:          make(chan outboundItem, outboundQueueSize),
+		outboundWake:      make(chan struct{}, 1),
 		heartbeatInterval: pipeHeartbeatInterval,
 		heartbeatTimeout:  pipeHeartbeatTimeout,
 	}
@@ -172,8 +228,33 @@ func (p *Pipe) LastPublishOK() time.Time {
 	return time.Unix(0, ns)
 }
 
+func (p *Pipe) isClosed() bool {
+	return p != nil && p.closedFlag.Load()
+}
+
+func (p *Pipe) SetPeerResetHandler(fn func()) {
+	p.deadMu.Lock()
+	p.onPeerReset = fn
+	p.deadMu.Unlock()
+}
+
+func (p *Pipe) firePeerReset() {
+	p.deadMu.Lock()
+	fn := p.onPeerReset
+	p.deadMu.Unlock()
+	if fn != nil {
+		fn()
+	}
+}
+
 func (p *Pipe) PeerJoined(id string) bool {
 	previous := p.GetRemoteID()
+	if previous != "" && previous != id {
+		if p.peerPresent.Load() {
+			return false
+		}
+
+	}
 	p.SetRemoteID(id)
 	p.peerPresent.Store(true)
 	p.ResetLiveness()
@@ -185,6 +266,38 @@ func (p *Pipe) PeerLeft() {
 	p.peerHeartbeat.Store(false)
 	p.peerPresent.Store(false)
 	p.ResetLiveness()
+
+	p.DrainOutbound()
+}
+
+func (p *Pipe) DrainOutbound() int {
+	if p == nil {
+		return 0
+	}
+	dropped := 0
+	var probes []outboundItem
+	for {
+		select {
+		case item := <-p.outbound:
+			p.outboundBytes.Add(-int64(len(item.data)))
+			switch {
+			case item.warm:
+				probes = append(probes, item)
+			case !item.heartbeat:
+				dropped++
+			}
+		default:
+			for _, item := range probes {
+				select {
+				case p.outbound <- item:
+					p.outboundBytes.Add(int64(len(item.data)))
+				default:
+				}
+			}
+			p.signalOutbound()
+			return dropped
+		}
+	}
 }
 
 func (p *Pipe) PeerPresent() bool { return p.peerPresent.Load() }
@@ -234,6 +347,58 @@ func (p *Pipe) UpdateLocal(l *lksdk.LocalParticipant) {
 	}
 }
 
+func (p *Pipe) AttachLocal(l *lksdk.LocalParticipant) {
+	p.localMu.Lock()
+	p.local = l
+	p.localMu.Unlock()
+	if l == nil {
+		return
+	}
+	p.prewarm()
+	p.readyOnce.Do(func() { close(p.ready) })
+}
+
+func (p *Pipe) prewarm() {
+	if p == nil {
+		return
+	}
+	p.localMu.RLock()
+	local := p.local
+	p.localMu.RUnlock()
+	if local == nil {
+
+		return
+	}
+	p.warmOK.Store(false)
+	gen := p.warmGen.Add(1)
+
+	ctx, cancel := context.WithTimeout(context.Background(), warmEnqueueTimeout)
+	err := p.enqueue(ctx, outboundItem{warm: true, gen: gen})
+	cancel()
+	if err != nil {
+
+		return
+	}
+	p.signalOutbound()
+}
+
+func (p *Pipe) Warm() bool { return p != nil && p.warmOK.Load() }
+
+func (p *Pipe) SetWarmHandler(fn func(error)) {
+	p.deadMu.Lock()
+	p.onWarm = fn
+	p.deadMu.Unlock()
+}
+
+func (p *Pipe) reportWarm(err error) {
+	p.deadMu.Lock()
+	fn := p.onWarm
+	p.deadMu.Unlock()
+	if fn != nil {
+		fn(err)
+	}
+}
+
 func (p *Pipe) SetRemoteID(id string) { p.remoteID.Store(&id) }
 
 func (p *Pipe) GetRemoteID() string {
@@ -246,15 +411,30 @@ func (p *Pipe) GetRemoteID() string {
 
 func (p *Pipe) Start(ctx context.Context) error {
 	p.ctxMu.Lock()
-	if !p.started.CompareAndSwap(false, true) {
+	if p.started.Swap(true) {
 		p.ctxMu.Unlock()
 		return nil
 	}
+
+	if p.closedFlag.Load() {
+		p.recvCh = make(chan []byte, recvQueueSize)
+		p.resetCh = make(chan error, 1)
+		p.closed = make(chan struct{})
+		p.outbound = make(chan outboundItem, outboundQueueSize)
+		p.outboundWake = make(chan struct{}, 1)
+		p.outboundBytes.Store(0)
+		p.closedFlag.Store(false)
+		p.deadFired.Store(false)
+	}
 	p.ctx, p.cancel = context.WithCancel(ctx)
 	runCtx := p.ctx
-	p.wg.Add(1)
+	p.wg.Add(2)
 	p.ctxMu.Unlock()
 	p.ResetLiveness()
+	go func() {
+		defer p.wg.Done()
+		p.publishWorker(runCtx)
+	}()
 	go func() {
 		defer p.wg.Done()
 		p.heartbeatLoop(runCtx)
@@ -285,12 +465,13 @@ func (p *Pipe) heartbeatLoop(ctx context.Context) {
 		interval := p.heartbeatIntervalNow()
 		return stealth.JitterSpec{Base: interval, Spread: 0.2, Min: interval}
 	}, func(ctx context.Context) bool {
-		select {
-		case <-p.closed:
+		if p.isClosed() {
 			return false
-		default:
 		}
-		p.sendHeartbeat()
+
+		if p.heartbeatReady() && p.heartbeatDue(time.Now()) {
+			p.sendHeartbeat()
+		}
 
 		timeout := p.heartbeatTimeout
 		if timeout <= 0 {
@@ -307,32 +488,40 @@ func (p *Pipe) heartbeatLoop(ctx context.Context) {
 		}
 		if time.Since(time.Unix(0, p.lastRecv.Load())) >= timeout {
 			p.fireDead()
-			return false
+
+			return true
 		}
 		return true
 	})
 }
 
 func (p *Pipe) sendHeartbeat() {
-	rid := p.GetRemoteID()
-	p.localMu.RLock()
-	local := p.local
-	p.localMu.RUnlock()
-	if local == nil {
+	select {
+	case <-p.closed:
 		return
+	default:
 	}
-	opts := []lksdk.DataPublishOption{
-		lksdk.WithDataPublishReliable(true),
-		lksdk.WithDataPublishTopic(p.topic),
+	select {
+	case p.outbound <- outboundItem{heartbeat: true}:
+		p.signalOutbound()
+	default:
 	}
-	if rid != "" {
-		opts = append(opts, lksdk.WithDataPublishDestination([]string{rid}))
-	}
+}
 
-	payload := make([]byte, 12+mrand.IntN(21))
-	copy(payload, "LKHB")
-	_, _ = rand.Read(payload[4:])
-	_ = local.PublishDataPacket(lksdk.UserData(payload), opts...)
+func (p *Pipe) heartbeatReady() bool {
+	return p.peerPresent.Load() && p.dataSent.Load() > 0 && p.dataRecv.Load() > 0
+}
+
+func (p *Pipe) heartbeatDue(now time.Time) bool {
+	interval := p.heartbeatIntervalNow()
+	if interval <= 0 {
+		interval = pipeHeartbeatInterval
+	}
+	last := p.lastSentNs.Load()
+	if last <= 0 {
+		return true
+	}
+	return now.Sub(time.Unix(0, last)) >= interval
 }
 
 func (p *Pipe) fireDead() {
@@ -348,6 +537,20 @@ func (p *Pipe) fireDead() {
 }
 
 func (p *Pipe) PushIncoming(data []byte, senderIdentity string) {
+	select {
+	case <-p.closed:
+		return
+	default:
+	}
+
+	if isHeartbeatPayload(data) {
+
+		if p.dataRecv.Load() > 0 {
+			p.peerHeartbeat.Store(true)
+		}
+		return
+	}
+
 	rid := p.GetRemoteID()
 	if rid != "" && senderIdentity != "" && senderIdentity != rid {
 		if p.peerPresent.Load() || !p.adoptFirst.Load() {
@@ -362,18 +565,14 @@ func (p *Pipe) PushIncoming(data []byte, senderIdentity string) {
 	if rid == "" && senderIdentity != "" {
 		p.SetRemoteID(senderIdentity)
 	}
-	select {
-	case <-p.closed:
-		return
-	default:
+
+	if senderIdentity != "" {
+		p.adoptFirst.Store(false)
 	}
 
 	p.peerPresent.Store(true)
 	p.noteIncoming()
-	if isHeartbeatPayload(data) {
-		p.peerHeartbeat.Store(true)
-		return
-	}
+	p.dataRecv.Add(1)
 
 	select {
 	case p.recvCh <- data:
@@ -417,9 +616,41 @@ func (p *Pipe) pushWithBackpressure(data []byte) {
 
 func (p *Pipe) Dropped() int64 { return p.dropped.Load() }
 
+func (p *Pipe) SetRoomConnectedFunc(fn func() bool) {
+	p.deadMu.Lock()
+	p.roomConnected = fn
+	p.deadMu.Unlock()
+}
+
+func (p *Pipe) roomIsConnected() bool {
+	p.deadMu.Lock()
+	fn := p.roomConnected
+	p.deadMu.Unlock()
+	if fn == nil {
+		return true
+	}
+	return fn()
+}
+
+func retryablePublishError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	if strings.Contains(msg, "publish timed out") {
+		return false
+	}
+	return strings.Contains(msg, "ensure publisher connected") ||
+		strings.Contains(msg, "datachannel not found") ||
+		strings.Contains(msg, "could not connect after")
+}
+
 func (p *Pipe) SendMessage(ctx context.Context, data []byte, _ string) error {
 	if len(data) > maxPacketSize {
 		return errors.New("livekit: message exceeds max packet size")
+	}
+	if ctx == nil {
+		ctx = context.Background()
 	}
 	select {
 	case <-ctx.Done():
@@ -437,11 +668,104 @@ func (p *Pipe) SendMessage(ctx context.Context, data []byte, _ string) error {
 		return io.EOF
 	}
 
+	cp := make([]byte, len(data))
+	copy(cp, data)
+	if err := p.enqueue(ctx, outboundItem{data: cp}); err != nil {
+		return err
+	}
+	p.signalOutbound()
+	return nil
+}
+
+func (p *Pipe) enqueue(ctx context.Context, item outboundItem) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	for {
+
+		if p.outboundBytes.Load()+int64(len(item.data)) <= maxOutboundBytes {
+			p.sendMu.RLock()
+			if p.closedFlag.Load() {
+				p.sendMu.RUnlock()
+				return io.EOF
+			}
+			select {
+			case p.outbound <- item:
+				p.sendMu.RUnlock()
+				p.outboundBytes.Add(int64(len(item.data)))
+				return nil
+			default:
+				p.sendMu.RUnlock()
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-p.closed:
+			return io.EOF
+		case <-p.outboundWake:
+		}
+	}
+}
+
+func (p *Pipe) signalOutbound() {
+	select {
+	case p.outboundWake <- struct{}{}:
+	default:
+	}
+}
+
+func (p *Pipe) publishWorker(ctx context.Context) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-p.closed:
+			return
+		case item := <-p.outbound:
+
+			p.outboundBytes.Add(-int64(len(item.data)))
+			p.publishItem(ctx, item)
+			p.signalOutbound()
+		}
+	}
+}
+
+func (p *Pipe) publishItem(ctx context.Context, item outboundItem) {
+	if item.heartbeat {
+
+		if !p.heartbeatReady() {
+			return
+		}
+	}
+
+	if item.warm {
+		err := p.warmPublisher(ctx)
+		if err != nil {
+			p.reportWarm(err)
+			return
+		}
+		if p.warmGen.Load() == item.gen {
+			p.warmOK.Store(true)
+		}
+		p.reportWarm(nil)
+		return
+	}
+
+	payload := item.data
+	if item.heartbeat {
+		payload = p.nextHeartbeatPayload()
+	}
+
 	p.localMu.RLock()
 	local := p.local
 	p.localMu.RUnlock()
 	if local == nil {
-		return errors.New("livekit: not connected")
+
+		if !item.heartbeat {
+			p.dropped.Add(1)
+		}
+		return
 	}
 
 	opts := []lksdk.DataPublishOption{
@@ -452,38 +776,111 @@ func (p *Pipe) SendMessage(ctx context.Context, data []byte, _ string) error {
 		opts = append(opts, lksdk.WithDataPublishDestination([]string{rid}))
 	}
 
-	errCh := make(chan error, 1)
-	go func() {
-		errCh <- local.PublishDataPacket(lksdk.UserData(data), opts...)
-	}()
-	timer := time.NewTimer(publishTimeout)
-	defer timer.Stop()
+	deadline := time.Now().Add(publishRetryWindow)
+	for {
+		err := p.publishOnce(ctx, local, payload, opts)
+		if err == nil {
+
+			if !item.heartbeat {
+				p.notePublished(len(item.data))
+			}
+			return
+		}
+		if errors.Is(err, context.Canceled) || errors.Is(err, io.EOF) {
+			return
+		}
+		if !retryablePublishError(err) || !p.roomIsConnected() || time.Now().After(deadline) {
+			p.reportPublishError(err)
+
+			if !item.heartbeat {
+				p.SignalReset(fmt.Errorf("%w: livekit: publish failed: %v", transport.ErrTransportReset, err))
+			}
+			return
+		}
+		select {
+		case <-time.After(publishRetryBackoff):
+		case <-ctx.Done():
+			return
+		case <-p.closed:
+			return
+		}
+	}
+}
+
+func (p *Pipe) nextHeartbeatPayload() []byte {
+	payload := make([]byte, 12+mrand.IntN(21))
+	copy(payload, "LKHB")
+	_, _ = rand.Read(payload[4:])
+	return payload
+}
+
+func (p *Pipe) warmPublisher(ctx context.Context) error {
+	p.localMu.RLock()
+	local := p.local
+	p.localMu.RUnlock()
+	if local == nil {
+		return errors.New("livekit: warm-up without a local participant")
+	}
+
+	opts := []lksdk.DataPublishOption{
+		lksdk.WithDataPublishReliable(true),
+		lksdk.WithDataPublishTopic(p.topic),
+	}
+
+	deadline := time.Now().Add(warmRetryWindow)
+	for {
+		err := p.publishOnce(ctx, local, p.nextHeartbeatPayload(), opts)
+		if err == nil {
+			return nil
+		}
+		if errors.Is(err, context.Canceled) || errors.Is(err, io.EOF) {
+			return err
+		}
+		if !retryablePublishError(err) || !p.roomIsConnected() || time.Now().After(deadline) {
+			return err
+		}
+		select {
+		case <-time.After(publishRetryBackoff):
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-p.closed:
+			return io.EOF
+		}
+	}
+}
+
+func (p *Pipe) publishOnce(ctx context.Context, local *lksdk.LocalParticipant, data []byte, opts []lksdk.DataPublishOption) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	errCh := make(chan error, 1)
+	fn := currentPublishFunc()
+	go func() {
+		errCh <- fn(local, data, opts...)
+	}()
+	timer := time.NewTimer(publishTimeout)
+	defer timer.Stop()
 	select {
 	case err := <-errCh:
-		if err != nil {
-			p.reportPublishError(err)
-			return err
-		}
-	case <-timer.C:
-		err := fmt.Errorf("livekit: publish timed out after %s", publishTimeout)
-		p.reportPublishError(err)
 		return err
+	case <-timer.C:
+		return fmt.Errorf("livekit: publish timed out after %s", publishTimeout)
 	case <-ctx.Done():
 		return ctx.Err()
 	case <-p.closed:
 		return io.EOF
 	}
+}
+
+func (p *Pipe) notePublished(n int) {
 	p.lastSentNs.Store(time.Now().UnixNano())
-	n := int64(len(data))
-	p.bytesSent.Add(n)
-	p.ctr.UsefulSent.Add(n)
-	p.ctr.NetworkSent.Add(n)
+	p.dataSent.Add(1)
+	size := int64(n)
+	p.bytesSent.Add(size)
+	p.ctr.UsefulSent.Add(size)
+	p.ctr.NetworkSent.Add(size)
 	p.ctr.MessagesSent.Add(1)
 	p.ctr.FramesSent.Add(1)
-	return nil
 }
 
 func (p *Pipe) ReceiveMessage(ctx context.Context) ([]byte, error) {
@@ -511,16 +908,26 @@ func (p *Pipe) WalkLayers() []transport.Layer {
 }
 
 func (p *Pipe) Stop(_ context.Context) error {
-	p.closeOnce.Do(func() {
-		p.ctxMu.Lock()
-		cancel := p.cancel
-		p.ctxMu.Unlock()
-		if cancel != nil {
-			cancel()
-		}
+	p.ctxMu.Lock()
+	wasStarted := p.started.Swap(false)
+	cancel := p.cancel
+	p.cancel = nil
+	p.ctxMu.Unlock()
+	if wasStarted && cancel != nil {
+		cancel()
+	}
+
+	p.signalOutbound()
+
+	p.sendMu.Lock()
+	closedNow := p.closedFlag.CompareAndSwap(false, true)
+	if closedNow {
 		close(p.closed)
-	})
-	p.wg.Wait()
+	}
+	p.sendMu.Unlock()
+	if wasStarted {
+		p.wg.Wait()
+	}
 	return nil
 }
 

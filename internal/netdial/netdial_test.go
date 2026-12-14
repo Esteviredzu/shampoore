@@ -2,6 +2,7 @@ package netdial
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"net"
@@ -114,4 +115,36 @@ func TestNetdialWarnsWithoutProtector(t *testing.T) {
 	if warnings.Load() != 0 {
 		t.Fatalf("warning repeated %d times, want it rate limited", warnings.Load())
 	}
+}
+
+func TestDialContextExcludingSkipsExcludedLiteral(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			_ = c.Close()
+		}
+	}()
+	addr := ln.Addr().String()
+
+	if _, err := DialContextExcluding(context.Background(), "tcp", addr, nil, 0); err != nil {
+		t.Fatalf("plain dial: %v", err)
+	}
+	_, err = DialContextExcluding(context.Background(), "tcp", addr, map[string]bool{addr: true}, 0)
+	if !errors.Is(err, ErrAllAddressesExcluded) {
+		t.Fatalf("dial with the only address excluded = %v, want ErrAllAddressesExcluded", err)
+	}
+
+	conn, err := DialContextExcluding(context.Background(), "tcp", addr, nil, 1200)
+	if err != nil {
+		t.Fatalf("dial with TCP_MAXSEG: %v", err)
+	}
+	_ = conn.Close()
 }

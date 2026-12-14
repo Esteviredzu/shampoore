@@ -68,6 +68,12 @@ func (p *testPipe) sentMessages() [][]byte {
 	return out
 }
 
+func (p *testPipe) reset() {
+	p.mu.Lock()
+	p.sent = nil
+	p.mu.Unlock()
+}
+
 func makeShard(seq uint32, idx, total int, payload []byte) []byte {
 	buf := make([]byte, fecShardHeaderSize+len(payload))
 	buf[0] = fecTypeShard

@@ -35,6 +35,8 @@ const (
 
 	slowArrivalSkewIdle = 2 * time.Second
 
+	interactiveArrivalSkew = 60 * time.Millisecond
+
 	stragglerRTTFactor = 6.0
 
 	stragglerRTTMargin = 150 * time.Millisecond
@@ -345,6 +347,9 @@ type subflow struct {
 
 	lastProbe    atomic.Int64
 	lastDataFail atomic.Int64
+	lastSendAt   atomic.Int64
+
+	warm atomic.Bool
 
 	probeSentAt atomic.Int64
 	lastPong    atomic.Int64
@@ -403,6 +408,15 @@ func (s *scheduler) hasSubflows() bool {
 func (s *scheduler) anyConfirmed() bool {
 	for _, sf := range s.list() {
 		if sf.confirmed.Load() && !s.isDead(sf) {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *scheduler) anyWarm() bool {
+	for _, sf := range s.list() {
+		if sf.warm.Load() && !s.isDead(sf) {
 			return true
 		}
 	}
@@ -567,8 +581,9 @@ func newScheduler(names []string, tubes []tubeLike) *scheduler {
 }
 
 func (s *scheduler) MarkDead(sf *subflow, err error) {
-
-	sf.metrics.recordLoss()
+	if sf == nil {
+		return
+	}
 	if err != nil {
 		sf.setLastError(err)
 	}
@@ -712,6 +727,14 @@ func (s *scheduler) hasRecentInbound(sf *subflow, window time.Duration) bool {
 	return time.Since(time.Unix(0, recv)) <= window
 }
 
+func (s *scheduler) noteSendSuccess(sf *subflow) {
+	if sf == nil {
+		return
+	}
+	sf.lastSendAt.Store(time.Now().UnixNano())
+	sf.warm.Store(true)
+}
+
 func (s *scheduler) markProbeAlive(sf *subflow, hold time.Duration) {
 	if sf == nil {
 		return
@@ -721,7 +744,12 @@ func (s *scheduler) markProbeAlive(sf *subflow, hold time.Duration) {
 			return
 		}
 	}
-	s.MarkAlive(sf)
+	if sf.everReady.Load() && sf.confirmed.Load() {
+
+		sf.errorCount.Store(0)
+		sf.deadUntil.Store(0)
+		sf.parked.Store(false)
+	}
 }
 
 func (s *scheduler) drainQueues() int {
@@ -1057,6 +1085,13 @@ func hasMeasuredSubflow(subs []*subflow, now time.Time, nowNs int64) bool {
 	return false
 }
 
+func starvedSkew(chunkSize int) time.Duration {
+	if chunkSize > smallDatagramBytes {
+		return slowArrivalSkewIdle
+	}
+	return interactiveArrivalSkew
+}
+
 func (s *scheduler) pickDelayAwarePass(subs []*subflow, now time.Time, nowNs int64, chunkSize, maxReorder int, filter scanFilter, excludeUnmeasured bool) *subflow {
 	if chunkSize <= 0 {
 		chunkSize = 1024
@@ -1153,7 +1188,8 @@ func (s *scheduler) pickDelayAwarePass(subs []*subflow, now time.Time, nowNs int
 		demoted := false
 		if isStragglerRTT(srtt, fastSRTT) {
 			demoted = true
-		} else if sf.metrics.lossRate() > stragglerLossLimit {
+		} else if rttSamples > 0 && sf.metrics.lossRate() > stragglerLossLimit {
+
 			demoted = true
 		} else if until := sf.quarantineUntil.Load(); until > nowNs {
 			demoted = true
@@ -1221,7 +1257,7 @@ func (s *scheduler) pickDelayAwarePass(subs []*subflow, now time.Time, nowNs int
 			if c.arrival <= minArrival+1e-6 {
 				continue
 			}
-			if c.arrival-minArrival > slowArrivalSkewIdle.Seconds() {
+			if c.arrival-minArrival > starvedSkew(chunkSize).Seconds() {
 				continue
 			}
 			if c.sf.queuedBytes.Load() > 0 || c.sf.inflightBytes.Load() > 0 {
@@ -1250,7 +1286,7 @@ func (s *scheduler) pickDelayAwarePass(subs []*subflow, now time.Time, nowNs int
 		skew := slowArrivalSkew.Seconds()
 		idleTube := c.sf.queuedBytes.Load() == 0 && c.sf.inflightBytes.Load() < int64(minInflightChunks*chunkSize)
 		if idleTube {
-			skew = slowArrivalSkewIdle.Seconds()
+			skew = starvedSkew(chunkSize).Seconds()
 		}
 		if fastestOpen && deltaT > skew {
 			continue
@@ -1340,8 +1376,8 @@ func (s *scheduler) pickFastestFittingLive(chunkSize int) *subflow {
 	nowNs := now.UnixNano()
 	for pass := 0; pass < 3; pass++ {
 		var best *subflow
+		var bestArrival time.Duration
 		var bestBw float64
-		var bestRTT time.Duration
 		for _, sf := range subs {
 			if sf.deadUntil.Load() > nowNs {
 				continue
@@ -1368,10 +1404,11 @@ func (s *scheduler) pickFastestFittingLive(chunkSize int) *subflow {
 				continue
 			}
 
-			if best == nil || bw > bestBw || (bw == bestBw && srtt < bestRTT) {
+			arrival := s.arrivalEstimate(sf, srtt, bw, chunkSize)
+			if best == nil || arrival < bestArrival || (arrival == bestArrival && bw > bestBw) {
 				best = sf
+				bestArrival = arrival
 				bestBw = bw
-				bestRTT = srtt
 			}
 		}
 		if best != nil {
@@ -1381,6 +1418,15 @@ func (s *scheduler) pickFastestFittingLive(chunkSize int) *subflow {
 	return nil
 }
 
+func (s *scheduler) arrivalEstimate(sf *subflow, srtt time.Duration, bw float64, chunkSize int) time.Duration {
+	arrival := srtt / 2
+	if bw <= 0 {
+		return arrival
+	}
+	ahead := float64(sf.queuedBytes.Load() + sf.inflightBytes.Load() + int64(chunkSize))
+	return arrival + time.Duration(ahead/bw*float64(time.Second))
+}
+
 func (s *scheduler) demoted(sf *subflow, subs []*subflow, now time.Time, nowNs int64) bool {
 	if sf == nil {
 		return false
@@ -1388,10 +1434,11 @@ func (s *scheduler) demoted(sf *subflow, subs []*subflow, now time.Time, nowNs i
 	if until := sf.quarantineUntil.Load(); until > nowNs {
 		return true
 	}
-	if sf.metrics.lossRate() > stragglerLossLimit {
+	srtt, _, _, samples := sf.metrics.rttStats(now)
+
+	if samples > 0 && sf.metrics.lossRate() > stragglerLossLimit {
 		return true
 	}
-	srtt, _, _, samples := sf.metrics.rttStats(now)
 	if samples == 0 {
 		return false
 	}
@@ -1507,6 +1554,8 @@ type SubflowSnapshot struct {
 	Degraded bool
 
 	Restarting bool
+
+	LastRecv time.Time
 }
 
 func (s *scheduler) Snapshot() []SubflowSnapshot {
@@ -1568,6 +1617,9 @@ func (s *scheduler) Snapshot() []SubflowSnapshot {
 			Degraded:         sf.degraded(),
 			Restarting:       sf.restarting.Load() || sf.restartPending.Load(),
 		})
+		if ns := sf.lastRecv.Load(); ns > 0 {
+			out[len(out)-1].LastRecv = time.Unix(0, ns)
+		}
 	}
 	return out
 }

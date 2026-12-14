@@ -18,6 +18,7 @@ import (
 	"github.com/Esteviredzu/shampoore/internal/net/utlsdial"
 	"github.com/Esteviredzu/shampoore/internal/netdial"
 	lk "github.com/Esteviredzu/shampoore/internal/provider/livekit"
+	"golang.org/x/net/proxy"
 )
 
 var defaults = app.Values{
@@ -202,6 +203,7 @@ func buildClient(
 	logger.Info("livekit_datachannel: signal_url=", cfg.SignalURL,
 		" room=", cfg.Room, " user=", cfg.UserID)
 
+	installTURNDialer(cfg.SignalURL)
 	provider, err := lk.NewProvider(ctx, cfg, logger)
 	if err != nil {
 		return nil, err
@@ -214,6 +216,14 @@ func buildClient(
 	}
 	if strings.TrimSpace(s.EncryptionPassword) != "" {
 		logger.Info("livekit_datachannel: XChaCha20-Poly1305 encryption enabled")
+	}
+
+	if resetter, ok := pipe.(interface{ ResetSessionIfHandshaken() bool }); ok {
+		provider.Pipe().SetPeerResetHandler(func() {
+			if resetter.ResetSessionIfHandshaken() {
+				logger.Info("livekit_datachannel: peer changed; restarting the secure handshake")
+			}
+		})
 	}
 
 	t := lk.NewTransport(pipe)
@@ -237,6 +247,7 @@ func buildServer(
 	logger logging.ContextLogger,
 	eff app.Values,
 ) (*app.BuildResult, error) {
+	installTURNDialer(cfg.SignalURL)
 	registry, err := lk.BuildUserRegistry(cfg.Users)
 	if err != nil {
 		return nil, err
@@ -256,6 +267,12 @@ func buildServer(
 		UserRegistry:  registry,
 		BypassHosts:   bypassHosts(ctx, cfg.SignalURL),
 	}, nil
+}
+
+func installTURNDialer(signalURL string) {
+	lk.SetICEDialerFactory(func() proxy.Dialer {
+		return newTURNRewriteDialer(signalURL, nil)
+	})
 }
 
 func validate(raw json.RawMessage) error {
