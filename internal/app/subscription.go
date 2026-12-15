@@ -56,6 +56,20 @@ func ParseSubscription(raw []byte) ([]*Settings, error) {
 func ParseSubscriptionSource(src string) ([]*Settings, error) {
 	src = strings.TrimSpace(src)
 	if strings.HasPrefix(src, URLScheme+"://") {
+
+		if IsBundle(src) {
+			settings, err := DecodeBundle(src)
+			if err == nil {
+				out := make([]*Settings, 0, len(settings))
+				for i := range settings {
+					out = append(out, &settings[i])
+				}
+				return out, nil
+			}
+			if !looksLikeLegacyLink(src) {
+				return nil, err
+			}
+		}
 		s, err := ParseURL(src)
 		if err != nil {
 			return nil, err
@@ -63,6 +77,10 @@ func ParseSubscriptionSource(src string) ([]*Settings, error) {
 		return []*Settings{s}, nil
 	}
 	return ParseSubscription([]byte(src))
+}
+
+func looksLikeLegacyLink(src string) bool {
+	return strings.Contains(src, "?")
 }
 
 func parseLinkList(values []string) ([]*Settings, error) {

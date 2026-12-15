@@ -18,6 +18,7 @@ import (
 	"github.com/Esteviredzu/shampoore/internal/multipipe/status"
 	"github.com/Esteviredzu/shampoore/internal/multiplexing"
 	"github.com/Esteviredzu/shampoore/internal/multiplexing/tunnel"
+	"github.com/Esteviredzu/shampoore/internal/retry"
 	"github.com/Esteviredzu/shampoore/internal/transport"
 )
 
@@ -210,11 +211,13 @@ func build(
 		fmCfg.ExitNodeID = s.ExitNodeID
 		fmCfg.Idle = idle.Current()
 
+		gate := retry.FromContext(ctx)
 		fm, err := flowmux.New(transports, names, logger, fmCfg)
 		if err != nil {
 			stopAll(outcomes)
 			return nil, fmt.Errorf("multipipe: flowmux: %w", err)
 		}
+		fm.SetRetryGate(gate)
 		result.StreamMux = fm
 		result.NewMux = func() multiplexing.StreamMultiplexer {
 			rebuilt, err := flowmux.New(transports, names, logger, fmCfg)
@@ -224,17 +227,20 @@ func build(
 				}
 				return nil
 			}
+			rebuilt.SetRetryGate(gate)
 			return rebuilt
 		}
 		logger.Info("multipipe: flowmux enabled, subflows=", len(transports))
 		return result, nil
 
 	case "bond":
+		gate := retry.FromContext(ctx)
 		bm, err := bond.NewMux(transports, names, logger)
 		if err != nil {
 			stopAll(outcomes)
 			return nil, fmt.Errorf("multipipe: bond: %w", err)
 		}
+		bm.SetRetryGate(gate)
 		bm.SetIdentity(s.UserID, s.ExitNodeID)
 		result.StreamMux = bm
 		result.NewMux = func() multiplexing.StreamMultiplexer {
@@ -245,6 +251,7 @@ func build(
 				}
 				return nil
 			}
+			rebuilt.SetRetryGate(gate)
 			rebuilt.SetIdentity(s.UserID, s.ExitNodeID)
 			return rebuilt
 		}

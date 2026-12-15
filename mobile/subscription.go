@@ -18,14 +18,10 @@ func ConfigLinks(subscription string) (string, error) {
 		if setting == nil {
 			continue
 		}
-		userID := strings.TrimSpace(setting.UserID)
-		if userID == "" {
-			userID = app.TransportUserIDForKind(setting.Type, setting.Transport)
+		if err := app.ValidateClientIdentity(setting); err != nil {
+			return "", fmt.Errorf("mobile: config %d (%s): %w", i, setting.Type, err)
 		}
-		if userID != "" && strings.TrimSpace(setting.EncryptionPassword) == "" {
-			return "", fmt.Errorf("mobile: config %d (%s) has user %q but no encryption_password", i, setting.Type, userID)
-		}
-		link, err := app.EncodeURL(setting)
+		link, err := app.EncodeBundleLink(setting)
 		if err != nil {
 			return "", fmt.Errorf("mobile: encode config %d: %w", i, err)
 		}

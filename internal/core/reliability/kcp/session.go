@@ -196,6 +196,15 @@ func (s *Session) SetIdleController(c *idle.Controller) {
 	}
 }
 
+func (s *Session) ResetPools() {
+	if s == nil {
+		return
+	}
+	if r, ok := s.pipe.(transport.PoolResetter); ok {
+		r.ResetPools()
+	}
+}
+
 func (s *Session) Ready() <-chan struct{} {
 	if r, ok := s.pipe.(interface{ Ready() <-chan struct{} }); ok {
 		if ch := r.Ready(); ch != nil {

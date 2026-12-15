@@ -400,7 +400,11 @@ func (p *MuxProxy) DialUDP(meta *M.Metadata) (net.PacketConn, error) {
 		"udp":  true,
 	})
 	if err != nil {
-		return nil, fmt.Errorf("muxproxy: udp open stream: %w", err)
+
+		stream, err = openDatagramStream(mux, host, port)
+		if err != nil {
+			return nil, fmt.Errorf("muxproxy: udp open stream: %w", err)
+		}
 	}
 
 	return newDatagramStream(stream, datagramAddr(addr)), nil

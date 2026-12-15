@@ -572,6 +572,10 @@ func TestNackRetransmitsLostChunk(t *testing.T) {
 
 	sender.sched.MarkAlive(sender.sched.subflows[0])
 
+	subs := sender.sched.list()
+	sender.sched.RecordRTT(subs[0], 10*time.Millisecond)
+	sender.sched.RecordRTT(subs[1], 900*time.Millisecond)
+
 	receiver := newBondConn(ctx, []string{"0-silo", "1-raw_ws"},
 		[]tubeLike{receiverA, receiverB}, logger,
 		connOptions{maxReorder: 256, gapTimeout: 2 * time.Second})
@@ -928,7 +932,7 @@ func TestPeerSessionResetRestartsBothStreams(t *testing.T) {
 	if err := sender.Close(); err != nil {
 		t.Fatalf("close sender: %v", err)
 	}
-	sender = newBondConnWithRetired(ctx, names, []tubeLike{tubeA, tubeB}, testLogger{}, []uint32{oldSession})
+	sender = newBondConnWithRetired(ctx, names, []tubeLike{tubeA, tubeB}, testLogger{}, []uint32{oldSession}, nil)
 	defer func() { _ = sender.Close() }()
 
 	if _, err := sender.Write([]byte("restarted")); err != nil {

@@ -91,7 +91,7 @@ func TestYandexGeneratedLinkAndExitConfigShareSecurePipeKey(t *testing.T) {
 
 func parseYandexLink(t *testing.T, link string) *app.Settings {
 	t.Helper()
-	parsed, err := app.ParseURL(link)
+	parsed, err := app.ParseSource(link)
 	if err != nil {
 		t.Fatalf("parse generated link: %v", err)
 	}

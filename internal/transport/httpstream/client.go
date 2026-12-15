@@ -19,6 +19,7 @@ import (
 	"github.com/Esteviredzu/shampoore/internal/idle"
 	"github.com/Esteviredzu/shampoore/internal/logging"
 	"github.com/Esteviredzu/shampoore/internal/net/utlsdial"
+	"github.com/Esteviredzu/shampoore/internal/retry"
 	"github.com/Esteviredzu/shampoore/internal/transport"
 )
 
@@ -130,6 +131,18 @@ type Client struct {
 	wake         chan struct{}
 	netWake      chan struct{}
 
+	fastAttempt atomic.Bool
+
+	retryGate *retry.Gate
+	retryKey  string
+
+	dlAttemptMu      sync.Mutex
+	dlAttemptRelease func(error)
+
+	downlinkUp     atomic.Bool
+	downlinkUpOnce sync.Once
+	downlinkUpCh   chan struct{}
+
 	ulMu     sync.Mutex
 	ulCtx    context.Context
 	ulCancel context.CancelFunc
@@ -211,7 +224,59 @@ func NewClient(profile MimicProfile, cfg ClientConfig) (*Client, error) {
 	c.epoch.Store(1)
 	c.downlinkNext.Store(1)
 	c.nextUplinkSeq = 1
+	c.downlinkUpCh = make(chan struct{})
+	c.retryKey = retryKeyForBaseURL(cfg.BaseURL)
 	return c, nil
+}
+
+func (c *Client) downlinkReady() <-chan struct{} { return c.downlinkUpCh }
+
+func (c *Client) markDownlinkUp() {
+	if c.downlinkUp.CompareAndSwap(false, true) {
+		c.downlinkUpOnce.Do(func() {
+			if c.downlinkUpCh != nil {
+				close(c.downlinkUpCh)
+			}
+		})
+	}
+}
+
+func retryKeyForBaseURL(base string) string {
+	host := strings.TrimSpace(base)
+	if u, err := url.Parse(base); err == nil && u.Host != "" {
+		host = u.Host
+	}
+	if host = strings.TrimSpace(host); host == "" {
+		host = "default"
+	}
+	return "httpstream/" + host
+}
+
+func (c *Client) SetRetryGate(gate *retry.Gate) {
+	if c == nil {
+		return
+	}
+	c.retryGate = gate
+}
+
+func (c *Client) acquireRetry(ctx context.Context) (func(error), time.Duration, error) {
+	return c.retryGate.Acquire(ctx, c.retryKey)
+}
+
+func (c *Client) setDownlinkAttemptRelease(release func(error)) {
+	c.dlAttemptMu.Lock()
+	c.dlAttemptRelease = release
+	c.dlAttemptMu.Unlock()
+}
+
+func (c *Client) releaseDownlinkAttempt(err error) {
+	c.dlAttemptMu.Lock()
+	release := c.dlAttemptRelease
+	c.dlAttemptRelease = nil
+	c.dlAttemptMu.Unlock()
+	if release != nil {
+		release(err)
+	}
 }
 
 func (c *Client) SessionInfo() SessionInfo { return c.info }
@@ -232,6 +297,12 @@ func (c *Client) Start(ctx context.Context) error {
 	c.stateMu.Unlock()
 
 	c.resetUplinkContext(runCtx)
+
+	c.fastAttempt.Store(true)
+	c.downlinkUp.Store(false)
+	c.downlinkUpOnce = sync.Once{}
+	c.downlinkUpCh = make(chan struct{})
+	c.httpClient.CloseIdleConnections()
 	select {
 	case <-c.netWake:
 	default:
@@ -290,6 +361,16 @@ func (c *Client) Stop(ctx context.Context) error {
 }
 
 func (c *Client) Close() error { return c.Stop(context.Background()) }
+
+func (c *Client) ResetPools() {
+	if c == nil {
+		return
+	}
+	c.fastAttempt.Store(true)
+	if c.httpClient != nil {
+		c.httpClient.CloseIdleConnections()
+	}
+}
 
 func (c *Client) transportContext() context.Context {
 	c.stateMu.Lock()
@@ -390,6 +471,7 @@ func (c *Client) NotifyNetworkChanged() {
 	}
 	c.lastNetChange.Store(now)
 
+	c.fastAttempt.Store(true)
 	if last := c.lastDataAt.Load(); last != 0 && now-last < int64(recentDataWindow) {
 		c.httpClient.CloseIdleConnections()
 		if c.logger != nil {
@@ -619,7 +701,12 @@ func (c *Client) sendLoop(ctx context.Context, _ context.Context) {
 				resolveOutbound(msg, err)
 			}
 			if err != nil {
-				c.signalReset(err)
+
+				if c.downlinkUp.Load() {
+					c.signalReset(err)
+				} else if c.logger != nil {
+					c.logger.Warn("httpstream: cold-start uplink failed: ", err)
+				}
 			}
 		}()
 	}
@@ -677,86 +764,133 @@ func (c *Client) sendUplinkFrame(ctx context.Context, seq uint64, frame []byte, 
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		baseCtx := c.uplinkContext()
-		if err := baseCtx.Err(); err != nil {
-			return err
-		}
-		reqCtx, cancel := context.WithTimeout(baseCtx, httpRequestLimit)
-		req, err := http.NewRequestWithContext(reqCtx, method, target, bytes.NewReader(body))
-		if err != nil {
-			cancel()
-			return fmt.Errorf("%w: httpstream: %v", transport.ErrTransportReset, err)
-		}
-		for key, value := range spec.Headers {
-			req.Header.Set(key, ExpandTemplate(value, PlaceholderValues{Seq: seq}))
-		}
-		if req.Header.Get("Accept") == "" {
-			req.Header.Set("Accept", "*/*")
-		}
-		if req.Header.Get("User-Agent") == "" {
-			req.Header.Set("User-Agent", c.fp.UA)
-		}
-		if contentType != "" && (spec.ContentType != "" || req.Header.Get("Content-Type") == "") {
-			req.Header.Set("Content-Type", contentType)
-		}
-		if err := c.profile.applySessionToken(req, token); err != nil {
-			cancel()
-			return fmt.Errorf("%w: httpstream: %v", transport.ErrTransportReset, err)
-		}
 
-		resp, err := c.httpClient.Do(req)
-		if err != nil {
-			cancel()
-			lastErr = err
-			if ctx.Err() != nil {
-				return ctx.Err()
+		release := func(error) {}
+		if attempt > 0 {
+			var waitErr error
+			release, _, waitErr = c.acquireRetry(ctx)
+			if waitErr != nil {
+				return waitErr
 			}
-			if utlsdial.HandshakeTimeout(err) {
-				if !c.waitHandshakeRetry(ctx, attempt+1) {
-					return ctx.Err()
-				}
-				continue
-			}
-			if !c.waitRetry(ctx, attempt) {
-				return ctx.Err()
-			}
-			continue
 		}
-		ack := strings.TrimSpace(resp.Header.Get(c.profile.AckHeader))
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-		_ = resp.Body.Close()
-		cancel()
-
-		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
-			if seq > 0 {
-				got, ackErr := strconv.ParseUint(ack, 10, 64)
-				if ackErr != nil || got != seq {
-					return fmt.Errorf("%w: httpstream: uplink ack mismatch (got %q, want %d)",
-						transport.ErrTransportReset, ack, seq)
-				}
-			}
-			c.ctr.NetworkSent.Add(int64(len(body)))
-			if useful > 0 {
-				c.ctr.UsefulSent.Add(int64(useful))
-				c.ctr.MessagesSent.Add(int64(messages))
-				c.ctr.FramesSent.Add(1)
-				c.bytesAcked.Add(int64(useful))
-			}
+		outcome, err := c.attemptUplink(ctx, spec, method, target, contentType, body, token, seq, useful, messages, attempt)
+		release(outcome)
+		if err == nil {
 			return nil
 		}
-		lastErr = fmt.Errorf("httpstream: uplink status %d", resp.StatusCode)
-		if resp.StatusCode >= 400 && resp.StatusCode < 500 {
-			return fmt.Errorf("%w: %v", transport.ErrTransportReset, lastErr)
+		var retryErr *uplinkRetry
+		if errors.As(err, &retryErr) {
+			lastErr = retryErr.err
+			continue
 		}
-		if !c.waitRetry(ctx, attempt) {
-			return ctx.Err()
-		}
+		return err
 	}
 	return fmt.Errorf("%w: httpstream: uplink failed: %v", transport.ErrTransportReset, lastErr)
 }
 
+type uplinkRetry struct{ err error }
+
+func (e *uplinkRetry) Error() string { return e.err.Error() }
+func (e *uplinkRetry) Unwrap() error { return e.err }
+
+func (c *Client) attemptUplink(
+	ctx context.Context,
+	spec RequestSpec,
+	method, target, contentType string,
+	body []byte,
+	token string,
+	seq uint64,
+	useful, messages, attempt int,
+) (outcome error, err error) {
+	baseCtx := c.uplinkContext()
+	if baseErr := baseCtx.Err(); baseErr != nil {
+		return baseErr, baseErr
+	}
+	budget := httpRequestLimit
+	if c.fastAttempt.Load() {
+
+		budget = transport.AttemptTimeout(attempt, httpRequestLimit)
+	}
+	reqCtx, cancel := context.WithTimeout(baseCtx, budget)
+	defer cancel()
+	req, reqErr := http.NewRequestWithContext(reqCtx, method, target, bytes.NewReader(body))
+	if reqErr != nil {
+		err = fmt.Errorf("%w: httpstream: %v", transport.ErrTransportReset, reqErr)
+		return err, err
+	}
+	for key, value := range spec.Headers {
+		req.Header.Set(key, ExpandTemplate(value, PlaceholderValues{Seq: seq}))
+	}
+	if req.Header.Get("Accept") == "" {
+		req.Header.Set("Accept", "*/*")
+	}
+	if req.Header.Get("User-Agent") == "" {
+		req.Header.Set("User-Agent", c.fp.UA)
+	}
+	if contentType != "" && (spec.ContentType != "" || req.Header.Get("Content-Type") == "") {
+		req.Header.Set("Content-Type", contentType)
+	}
+	if tokenErr := c.profile.applySessionToken(req, token); tokenErr != nil {
+		err = fmt.Errorf("%w: httpstream: %v", transport.ErrTransportReset, tokenErr)
+		return err, err
+	}
+
+	resp, doErr := c.httpClient.Do(req)
+	if doErr != nil {
+		if ctx.Err() != nil {
+			return ctx.Err(), ctx.Err()
+		}
+
+		if utlsdial.HandshakeTimeout(doErr) || !c.downlinkUp.Load() {
+			if !c.waitHandshakeRetry(ctx, attempt+1) {
+				return ctx.Err(), ctx.Err()
+			}
+			return doErr, &uplinkRetry{err: doErr}
+		}
+		if !c.waitRetry(ctx, attempt) {
+			return ctx.Err(), ctx.Err()
+		}
+		return doErr, &uplinkRetry{err: doErr}
+	}
+	ack := strings.TrimSpace(resp.Header.Get(c.profile.AckHeader))
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	_ = resp.Body.Close()
+
+	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		if seq > 0 {
+			got, ackErr := strconv.ParseUint(ack, 10, 64)
+			if ackErr != nil || got != seq {
+				err = fmt.Errorf("%w: httpstream: uplink ack mismatch (got %q, want %d)",
+					transport.ErrTransportReset, ack, seq)
+				return err, err
+			}
+		}
+		c.ctr.NetworkSent.Add(int64(len(body)))
+		if useful > 0 {
+			c.ctr.UsefulSent.Add(int64(useful))
+			c.ctr.MessagesSent.Add(int64(messages))
+			c.ctr.FramesSent.Add(1)
+			c.bytesAcked.Add(int64(useful))
+		}
+		return nil, nil
+	}
+	statusErr := fmt.Errorf("httpstream: uplink status %d", resp.StatusCode)
+	if resp.StatusCode >= 400 && resp.StatusCode < 500 {
+		err = fmt.Errorf("%w: %v", transport.ErrTransportReset, statusErr)
+		return err, err
+	}
+	if !c.waitRetry(ctx, attempt) {
+		return ctx.Err(), ctx.Err()
+	}
+	return statusErr, &uplinkRetry{err: statusErr}
+}
+
 func (c *Client) waitRetry(ctx context.Context, attempt int) bool {
 	delay := time.Duration(50*(attempt+1)) * time.Millisecond
+	if c.fastAttempt.Load() {
+
+		delay = transport.FastRetryDelay
+	}
 	if delay > time.Second {
 		delay = time.Second
 	}
@@ -773,6 +907,17 @@ func (c *Client) waitHandshakeRetry(ctx context.Context, streak int) bool {
 	case <-ctx.Done():
 		return false
 	case <-time.After(handshakeTimeoutDelay(streak)):
+		return true
+	}
+}
+
+func (c *Client) sleepNetWake(ctx context.Context, delay time.Duration) bool {
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
 		return true
 	}
 }
@@ -807,16 +952,32 @@ func (c *Client) runDownlink(ctx context.Context, _ context.Context) {
 	base := c.cfg.ReconnectDelay
 	delay := base
 	handshakeStreak := 0
+	recovering := false
 	for {
 		if ctx.Err() != nil {
 			return
 		}
+
+		release := func(error) {}
+		if recovering {
+			var waitErr error
+			release, _, waitErr = c.acquireRetry(ctx)
+			if waitErr != nil {
+				return
+			}
+		}
 		started := time.Now()
+		c.setDownlinkAttemptRelease(release)
 		err := c.downlinkOnce(ctx)
+
+		c.releaseDownlinkAttempt(err)
+		release(err)
 		if ctx.Err() != nil {
 			return
 		}
 		if err == nil {
+			c.markDownlinkUp()
+			recovering = false
 			handshakeStreak = 0
 			if time.Since(started) >= defaultStableSessionLifetime {
 				delay = base
@@ -828,6 +989,7 @@ func (c *Client) runDownlink(ctx context.Context, _ context.Context) {
 			}
 			continue
 		}
+		recovering = true
 
 		if errors.Is(err, context.Canceled) && ctx.Err() == nil {
 			if c.logger != nil {
@@ -843,6 +1005,19 @@ func (c *Client) runDownlink(ctx context.Context, _ context.Context) {
 		}
 
 		if !isFatalDownlink(err) {
+			if utlsdial.HandshakeTimeout(err) {
+
+				handshakeStreak++
+				wait := handshakeTimeoutDelay(handshakeStreak)
+				if c.logger != nil {
+					c.logger.Warn("httpstream: tls handshake timed out (", handshakeStreak, " in a row), backing off ", wait)
+				}
+				if !c.sleepNetWake(ctx, wait) {
+					return
+				}
+				delay = handshakeTimeoutBase
+				continue
+			}
 			if c.logger != nil {
 				c.logger.Warn("httpstream: downlink interrupted, resuming from cursor ",
 					c.downlinkCursor.Load(), ": ", err)
@@ -871,17 +1046,12 @@ func (c *Client) runDownlink(ctx context.Context, _ context.Context) {
 			continue
 		}
 
-		c.signalReset(err)
-		if c.logger != nil {
-			c.logger.Warn("httpstream: downlink lost, reconnecting in ", delay, ": ", err)
-		}
-		if utlsdial.HandshakeTimeout(err) {
+		if !c.downlinkUp.Load() {
 
-			handshakeStreak++
-			wait := handshakeTimeoutDelay(handshakeStreak)
 			if c.logger != nil {
-				c.logger.Warn("httpstream: tls handshake timed out (", handshakeStreak, " in a row), backing off ", wait)
+				c.logger.Warn("httpstream: cold-start downlink failed, retrying in ", delay, ": ", err)
 			}
+			wait := delay + time.Duration(mrand.Int64N(int64(delay/4)+1))
 			timer := time.NewTimer(wait)
 			select {
 			case <-ctx.Done():
@@ -898,8 +1068,16 @@ func (c *Client) runDownlink(ctx context.Context, _ context.Context) {
 				continue
 			case <-timer.C:
 			}
-			delay = handshakeTimeoutBase
+			delay *= 2
+			if delay > c.cfg.ReconnectMax {
+				delay = c.cfg.ReconnectMax
+			}
 			continue
+		}
+
+		c.signalReset(err)
+		if c.logger != nil {
+			c.logger.Warn("httpstream: downlink lost, reconnecting in ", delay, ": ", err)
 		}
 		handshakeStreak = 0
 		wait := delay + time.Duration(mrand.Int64N(int64(delay/4)+1))
@@ -991,6 +1169,8 @@ func (c *Client) downlinkStream(ctx context.Context) error {
 		}
 		return err
 	}
+
+	c.releaseDownlinkAttempt(nil)
 	defer resp.Body.Close()
 	if resp.StatusCode == http.StatusNoContent {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
@@ -1092,6 +1272,10 @@ func (c *Client) pollOnce(ctx context.Context) (bool, error) {
 	if pollTimeout < requestTimeout {
 		pollTimeout = requestTimeout
 	}
+
+	if c.fastAttempt.Load() {
+		pollTimeout = transport.AttemptTimeout(0, pollTimeout)
+	}
 	timeoutCtx, timeoutCancel := context.WithTimeout(ctx, pollTimeout)
 	defer timeoutCancel()
 	pollCtx, cancel := context.WithCancel(timeoutCtx)
@@ -1117,10 +1301,27 @@ func (c *Client) pollOnce(ctx context.Context) (bool, error) {
 		return false, err
 	}
 
+	headersCtx, cancelHeaders := context.WithCancel(pollCtx)
+	defer cancelHeaders()
+	var headersFired atomic.Bool
+	headerTimer := time.AfterFunc(downlinkHeadersTimeout, func() {
+		headersFired.Store(true)
+		cancelHeaders()
+	})
+	defer headerTimer.Stop()
+	req = req.WithContext(headersCtx)
+
 	resp, err := c.httpClient.Do(req)
+	headerTimer.Stop()
 	if err != nil {
+		if headersFired.Load() && pollCtx.Err() == nil {
+			return false, fmt.Errorf("httpstream: poll headers timeout after %s", downlinkHeadersTimeout)
+		}
 		return false, err
 	}
+
+	c.releaseDownlinkAttempt(nil)
+	c.fastAttempt.Store(false)
 	defer resp.Body.Close()
 	if resp.StatusCode == http.StatusNoContent {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
@@ -1453,6 +1654,15 @@ func (c *Client) runDecoy(ctx context.Context, spec DecoySpec) {
 			}
 			first = true
 			continue
+		}
+
+		if first {
+			select {
+			case <-ctx.Done():
+				return
+			case <-c.downlinkReady():
+			case <-time.After(minInterval):
+			}
 		}
 		if !first {
 			wait := minInterval

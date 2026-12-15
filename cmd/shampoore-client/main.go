@@ -1,145 +1,125 @@
 package main
 
 import (
-	"context"
-	"flag"
 	"fmt"
-	"log"
 	"os"
-	"os/signal"
 	"strings"
-	"syscall"
-	"time"
-
-	"github.com/Esteviredzu/shampoore/internal/app"
-	"github.com/Esteviredzu/shampoore/internal/geofilter"
-	"github.com/Esteviredzu/shampoore/internal/logging"
-	"github.com/Esteviredzu/shampoore/internal/netdial"
-	"github.com/Esteviredzu/shampoore/internal/runtime"
-	"github.com/Esteviredzu/shampoore/internal/socks5"
 
 	_ "github.com/Esteviredzu/shampoore/internal/transport/all/client"
 )
 
+const usageText = `shampoore-client — tunnelling client (SOCKS5 or system TUN)
+
+usage:
+  shampoore-client                          # same as "status"
+  shampoore-client run [flags]              # start the tunnel
+  shampoore-client status [--json] [--watch] [--interval 5s]
+  shampoore-client health [--json] [--watch]
+  shampoore-client doctor
+  shampoore-client transports [--json]
+  shampoore-client routes [--json]
+  shampoore-client bundle SUB#IDX [SUB#IDX...]
+
+  shampoore-client subscriptions ls [NAME] [--json]
+  shampoore-client subscriptions add <url|-|shampoore://...> [--name N]
+  shampoore-client subscriptions show NAME [--json]
+  shampoore-client subscriptions update [NAME] [--all]
+  shampoore-client subscriptions rm NAME [--yes]
+  shampoore-client subscriptions use NAME
+
+  shampoore-client rules compile --in RULES --out RULES.shrules [--catalog DIR]
+
+  shampoore-client version
+  shampoore-client help [command]
+
+State lives in the per-user config directory:
+  $SHAMPOORE_CONFIG_DIR > $XDG_CONFIG_HOME/shampoore > ~/.config/shampoore
+and falls back to the binary's directory for portable installs.
+Subscriptions are kept in subscriptions.json. Rules are plain files you pass to
+"run --rules" yourself; the client ships no built-in rule lists and never
+downloads anything. Compile a text profile first:
+
+  wget https://raw.githubusercontent.com/Loyalsoldier/v2ray-rules-dat/release/geosite.dat
+  wget https://raw.githubusercontent.com/Loyalsoldier/v2ray-rules-dat/release/geoip.dat
+  $EDITOR rules.txt
+  shampoore-client rules compile --in rules.txt --out rules.shrules --catalog .
+  shampoore-client run -n 1 --rules rules.shrules
+`
+
 func main() {
-	configPath := flag.String("c", "config.json", "config file or shampoore:// URL")
-	modeFlag := flag.String("m", "socks5",
-		"mode: socks5 (local SOCKS5 proxy only) | tun (full VPN)")
-	rulesDir := flag.String("rules-dir", "./rules",
-		"directory with geoip rule files (.txt or .json); matching IPs bypass VPN")
-	configIndex := flag.Int("index", 0, "config index when -c points at a /sub payload")
-	flag.Parse()
-
-	mode := app.Mode(*modeFlag)
-	switch mode {
-	case app.ModeSOCKS5, app.ModeTUN:
-	default:
-		log.Fatalf("mode: invalid %q (want socks5|tun)", *modeFlag)
-	}
-
-	s, err := app.ParseSource(*configPath)
-	if err != nil {
-		subscription, subErr := loadSubscription(*configPath)
-		if subErr != nil {
-			log.Fatalf("config: %v", err)
-		}
-		if *configIndex < 0 || *configIndex >= len(subscription) {
-			log.Fatalf("config: index %d is out of range (%d configs)", *configIndex, len(subscription))
-		}
-		s = subscription[*configIndex]
-	}
-
-	debug := app.LogLevel == "debug" || app.LogLevel == "trace"
-	lg := logging.New("client", debug)
-
-	netdial.InstallDefaultDialers()
-
-	filter := geofilter.NewFilter(geofilter.ActionBypass)
-	if err := filter.LoadDir(*rulesDir); err != nil {
-		lg.Warn("client: rules load: ", err)
-	}
-
-	for _, r := range filter.Rules() {
-		lg.Info("client: rule loaded: ", r.Name, " rules=", r.Count, " enabled=", r.Enabled)
-	}
-	if !filter.Active() {
-		lg.Info("client: no enabled rule profiles; all traffic follows the tunnel")
-	}
-
-	ctx, cancel := signal.NotifyContext(
-		context.Background(), os.Interrupt, syscall.SIGTERM,
-	)
-	defer cancel()
-
-	if mode == app.ModeTUN {
-
-		if netdial.EnableTUNMarker() {
-			defer netdial.SetMarker(0)
-		} else {
-			log.Printf("client: SO_MARK is not permitted; using legacy /32 bypass routes")
-		}
-	}
-
-	rt, mux, err := app.BuildClient(ctx, s, lg)
-	if err != nil {
-		log.Fatalf("build runtime: %v", err)
-	}
-
-	if err := mux.Start(ctx); err != nil {
-		log.Fatalf("mux start: %v", err)
-	}
-	if err := rt.Start(ctx); err != nil {
-		log.Fatalf("runtime start: %v", err)
-	}
-
-	eff := s.EffectiveAdvanced()
-
-	switch mode {
-	case app.ModeSOCKS5:
-		listen := socks5.NormalizeListen(eff.String("socks5_listen", "127.0.0.1:1080"))
-		srv := socks5.NewLocalServer(listen, mux, lg, app.IPv4Only)
-		srv.SetGeoFilter(filter, false)
-		go func() {
-			if err := srv.ListenAndServe(ctx); err != nil {
-				log.Printf("socks5 stopped: %v", err)
-			}
-		}()
-
-	case app.ModeTUN:
-		go func() {
-			if err := runtime.StartClientTUN(ctx, s, rt, mux, filter); err != nil {
-				log.Printf("tun stopped: %v", err)
-				cancel()
-			}
-		}()
-		println("tun enabled on", eff.String("tun_name", "shampoore0"))
-	}
-
-	println("client: ready")
-	<-ctx.Done()
-	println("client: stopping")
-
-	stopCtx, cancelStop := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancelStop()
-
-	_ = rt.Stop(stopCtx)
-	_ = mux.Stop(stopCtx)
-
-	println("client: stopped")
+	os.Exit(dispatch(os.Args[1:]))
 }
 
-func loadSubscription(source string) ([]*app.Settings, error) {
-	source = strings.TrimSpace(source)
-	if source == "" {
-		return nil, fmt.Errorf("config: empty source")
+func dispatch(args []string) int {
+	if len(args) == 0 {
+
+		return cmdStatus(nil)
 	}
-	if strings.HasPrefix(source, app.URLScheme+"://") ||
-		strings.HasPrefix(source, "[") || strings.HasPrefix(source, "{") {
-		return app.ParseSubscriptionSource(source)
+	cmd, rest := args[0], args[1:]
+	switch cmd {
+	case "run":
+		return runConnect(rest)
+	case "status":
+		return cmdStatus(rest)
+	case "health":
+		return cmdHealth(rest)
+	case "doctor":
+		return cmdDoctor(rest)
+	case "transports":
+		return cmdTransports(rest)
+	case "routes":
+		return cmdRoutes(rest)
+	case "bundle":
+		return cmdBundle(rest)
+	case "subscriptions", "sub", "subs":
+		return runSubscriptions(rest)
+	case "add", "ls", "list", "show", "update", "rm", "del", "delete", "use":
+
+		return runSubscriptions(append([]string{cmd}, rest...))
+	case "rules":
+		return runRules(rest)
+	case "version", "-v", "--version":
+		return cmdVersion()
+	case "help", "-h", "--help":
+		return cmdHelp(rest)
+	default:
+		fmt.Fprintf(os.Stderr, "unknown command %q\n\n%s", cmd, usageText)
+		return 2
 	}
-	data, err := os.ReadFile(source)
-	if err != nil {
-		return nil, err
+}
+
+func cmdHelp(args []string) int {
+	if len(args) > 0 {
+		switch args[0] {
+		case "run":
+			fmt.Print(runUsageText)
+			return 0
+		case "rules":
+			fmt.Print(rulesUsage)
+			return 0
+		}
 	}
-	return app.ParseSubscription(data)
+	fmt.Print(usageText)
+	return 0
+}
+
+func splitCommand(args []string, want ...string) ([]string, []string, bool) {
+	if len(args) < len(want) {
+		return nil, nil, false
+	}
+	for i, word := range want {
+		if args[i] != word {
+			return nil, nil, false
+		}
+	}
+	return args[:len(want)], args[len(want):], true
+}
+
+func hasFlag(args []string, name string) bool {
+	for _, arg := range args {
+		if arg == name || strings.HasPrefix(arg, name+"=") {
+			return true
+		}
+	}
+	return false
 }

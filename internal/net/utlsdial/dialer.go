@@ -229,12 +229,19 @@ func DialContextFP(ctx context.Context, network, addr, serverName string, alpn [
 	}
 
 	host := HostFromAddr(addr)
-	exclude, maxSeg, _ := failedHandshakes.retryPlan(addr)
+
+	exclude, coolFor := endpointBreakers.plan(host, addr)
+	if coolFor > 0 {
+		return nil, fmt.Errorf("utlsdial: dial %s: %w (wait %s)", addr, ErrEndpointCoolingDown, coolFor.Round(time.Second))
+	}
+	_, maxSeg, _ := failedHandshakes.retryPlan(addr)
 	tcpStart := time.Now()
 	raw, err := dialUTLSTransport(ctx, network, addr, fp, exclude, maxSeg)
 	if err != nil {
 		if errors.Is(err, netdial.ErrAllAddressesExcluded) {
-
+			if _, cool := endpointBreakers.plan(host, addr); cool > 0 {
+				return nil, fmt.Errorf("utlsdial: dial %s: %w", addr, ErrEndpointCoolingDown)
+			}
 			raw, err = dialUTLSTransport(ctx, network, addr, fp, nil, maxSeg)
 		}
 		if err != nil {
@@ -242,6 +249,18 @@ func DialContextFP(ctx context.Context, network, addr, serverName string, alpn [
 		}
 	}
 	tcpTook := time.Since(tcpStart)
+
+	releaseSlot := func() {}
+	endpoint := handshakeEndpointKey(raw)
+	if !endpointBreakers.healthy(endpoint) {
+		var slotErr error
+		releaseSlot, slotErr = handshakeSlots.acquire(ctx, endpoint)
+		if slotErr != nil {
+			_ = raw.Close()
+			return nil, fmt.Errorf("utlsdial: dial %s: %w", addr, slotErr)
+		}
+	}
+	defer releaseSlot()
 
 	cfg := &utls.Config{
 		ServerName:         serverName,
@@ -263,9 +282,16 @@ func DialContextFP(ctx context.Context, network, addr, serverName string, alpn [
 		logHandshakeFailure(raw, counting.written, tcpTook, err)
 		_ = raw.Close()
 		failedHandshakes.noteFailure(host, failedAddr)
+		if cool := endpointBreakers.noteFailure(host, failedAddr); cool > 0 {
+			handshakeLogf("utlsdial: endpoint %s is cooling down for %s after repeated tls handshake timeouts",
+				failedAddr, cool)
+		}
 		return nil, fmt.Errorf("utlsdial: tls handshake %s: %w", serverName, err)
 	}
 	failedHandshakes.forget(host)
+	if remote := raw.RemoteAddr(); remote != nil {
+		endpointBreakers.forget(remote.String())
+	}
 	return &tlsConn{UConn: uconn}, nil
 }
 

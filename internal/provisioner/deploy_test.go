@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"testing"
@@ -64,6 +65,63 @@ type fakeRemote struct {
 	failOnce    map[string]bool
 	corruptHash bool
 	corruptSize bool
+
+	containers  map[string]string
+	leftCreated map[string]bool
+}
+
+func (f *fakeRemote) seedContainers(states map[string]string) {
+	f.containers = make(map[string]string, len(states))
+	for name, state := range states {
+		f.containers[name] = state
+	}
+}
+
+func (f *fakeRemote) containerIDs() string {
+	if len(f.containers) == 0 {
+		return ""
+	}
+	names := keys(f.containers)
+	sort.Strings(names)
+	var b strings.Builder
+	for i, name := range names {
+		b.WriteString("id-" + name)
+		if i != len(names)-1 {
+			b.WriteString("\n")
+		}
+	}
+	b.WriteString("\n")
+	return b.String()
+}
+
+func (f *fakeRemote) inspectOutput(cmd string) string {
+	var b strings.Builder
+	for _, token := range strings.Fields(cmd) {
+		id := strings.Trim(token, "'")
+		if !strings.HasPrefix(id, "id-") {
+			continue
+		}
+		name := strings.TrimPrefix(id, "id-")
+		state, ok := f.containers[name]
+		if !ok {
+			continue
+		}
+		b.WriteString("/" + name + " " + state + "\n")
+	}
+	return b.String()
+}
+
+func (f *fakeRemote) startContainer(name string) {
+	if f.containers == nil {
+		return
+	}
+	if f.leftCreated[name] {
+		f.containers[name] = containerStateCreated
+		return
+	}
+	if _, ok := f.containers[name]; ok {
+		f.containers[name] = containerStateRunning
+	}
 }
 
 func (f *fakeRemote) Run(_ context.Context, cmd string) (string, error) {
@@ -83,6 +141,15 @@ func (f *fakeRemote) Run(_ context.Context, cmd string) (string, error) {
 		return "Docker version 27.0.0\n", nil
 	case strings.Contains(cmd, "compose version"):
 		return "Docker Compose version v2.29.0\n", nil
+	case strings.Contains(cmd, " ps -a -q") || strings.Contains(cmd, " ps -q"):
+		return f.containerIDs(), nil
+	case strings.Contains(cmd, "docker inspect --format"):
+		return f.inspectOutput(cmd), nil
+	case strings.Contains(cmd, "docker start "):
+		name := strings.TrimSpace(cmd[strings.Index(cmd, "docker start ")+len("docker start "):])
+		name = strings.Trim(name, "'")
+		f.startContainer(name)
+		return name + "\n", nil
 	default:
 		return "ok\n", nil
 	}

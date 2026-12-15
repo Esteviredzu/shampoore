@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/Esteviredzu/shampoore/internal/logging"
+	"github.com/Esteviredzu/shampoore/internal/retry"
 )
 
 func BuildRuntime(
@@ -39,12 +40,16 @@ func BuildRuntime(
 	if err != nil {
 		return nil, err
 	}
+
+	gate := retry.New()
+	ctx = retry.WithGate(ctx, gate)
 	res, err := builder(ctx, s, role, logger, eff)
 	if err != nil {
 		return nil, err
 	}
 
 	rt := NewRuntime(res.Transport, res.Provider, res.BypassHosts, res.Side)
+	rt.RetryGate = gate
 	rt.StreamMux = res.StreamMux
 	rt.NewMux = res.NewMux
 	rt.ConnectedIPs = res.ConnectedIPs

@@ -24,6 +24,7 @@ import (
 	"github.com/Esteviredzu/shampoore/internal/net/utlsdial"
 	"github.com/Esteviredzu/shampoore/internal/netdial"
 	"github.com/Esteviredzu/shampoore/internal/relay"
+	"github.com/Esteviredzu/shampoore/internal/retry"
 	"github.com/Esteviredzu/shampoore/internal/transport"
 	"github.com/Esteviredzu/shampoore/internal/wsshape"
 )
@@ -75,12 +76,13 @@ var (
 	defaultRotationMax    = durationMs(shapeDefaults.Lifecycle.RotationMaxMs)
 )
 
-const (
-	idlePingInterval  = 30 * time.Second
-	deepPingInterval  = 60 * time.Second
-	idleFlushInterval = 100 * time.Millisecond
-	deepFlushInterval = 250 * time.Millisecond
+var warmupStartDelay = 2000 * time.Millisecond
 
+const (
+	idlePingInterval   = 30 * time.Second
+	deepPingInterval   = 60 * time.Second
+	idleFlushInterval  = 100 * time.Millisecond
+	deepFlushInterval  = 250 * time.Millisecond
 	idleReadIdleFactor = 3
 
 	rotationDrainGrace = 100 * time.Millisecond
@@ -171,9 +173,14 @@ type wsTransport struct {
 	lastNetChange atomic.Int64
 	lastDataAt    atomic.Int64
 
+	startAttempt atomic.Int32
+
 	pendingSends atomic.Int32
 
 	networkWake chan struct{}
+
+	retryGate *retry.Gate
+	retryKey  string
 
 	dialMu     sync.Mutex
 	dialCancel context.CancelFunc
@@ -185,6 +192,8 @@ type wsTransport struct {
 	wg      sync.WaitGroup
 
 	warmupDone atomic.Bool
+
+	engaged atomic.Bool
 
 	bytesSent      atomic.Int64
 	bytesDelivered atomic.Int64
@@ -328,6 +337,7 @@ func newTransport(cfg Config, logger logging.ContextLogger) *wsTransport {
 		readIdleTimeout: durationMs(shape.Pulse.ReadIdleMs),
 		writeTimeout:    durationMs(shape.Pulse.WriteTimeoutMs),
 		networkWake:     make(chan struct{}, 1),
+		retryKey:        "raw_ws/" + cfg.Room,
 		ctx:             ctx,
 		cancel:          cancel,
 	}
@@ -397,15 +407,27 @@ func (t *wsTransport) runLoop() {
 		default:
 		}
 
+		release, waited, waitErr := t.acquireRetry(ctx)
+		if waitErr != nil {
+			return
+		}
+		if waited > time.Second {
+			t.logger.Debug("raw_ws: reconnect waited ", waited, " in the retry queue")
+		}
 		established, lifetime, err := t.connectAndServe(ctx, reconnect)
+		release(err)
 		if established {
 			reconnect = true
 			handshakeStreak = 0
+			t.startAttempt.Store(0)
 			if lifetime >= stableSessionLifetime {
 				delay = base
+				t.markStable(lifetime)
 			}
 		}
 		if err != nil && ctx.Err() == nil {
+			attempt := int(t.startAttempt.Load())
+			t.startAttempt.Store(int32(attempt + 1))
 			if utlsdial.HandshakeTimeout(err) {
 
 				handshakeStreak++
@@ -413,6 +435,16 @@ func (t *wsTransport) runLoop() {
 				t.logger.Warn("raw_ws: tls handshake timed out (", handshakeStreak, " in a row), retrying in ", wait, ": ", err)
 				if t.sleepReconnect(ctx, wait) {
 
+					delay = base
+					continue
+				}
+				delay = handshakeTimeoutBase
+				continue
+			}
+
+			if fast, ok := transport.FastRetry(attempt); ok && !reconnect {
+				t.logger.Warn("raw_ws: first attempt failed, retrying in ", fast, ": ", err)
+				if t.sleepReconnect(ctx, fast) {
 					delay = base
 					continue
 				}
@@ -448,6 +480,34 @@ func handshakeTimeoutDelay(streak int) time.Duration {
 		return handshakeTimeoutBase
 	}
 	return handshakeTimeoutBase + time.Duration(rand.Int64N(int64(jitter)))
+}
+
+func (t *wsTransport) SetRetryGate(gate *retry.Gate) {
+	if t == nil {
+		return
+	}
+	t.retryGate = gate
+}
+
+func (t *wsTransport) acquireRetry(ctx context.Context) (func(error), time.Duration, error) {
+	done, wait, err := t.retryGate.Acquire(ctx, t.retryKey)
+	if err != nil {
+		return nil, wait, err
+	}
+	return func(e error) {
+		done(e)
+		if e == nil {
+			t.retryGate.Engage()
+			t.engaged.Store(true)
+		}
+	}, wait, nil
+}
+
+func (t *wsTransport) markStable(lifetime time.Duration) {
+	if lifetime < stableSessionLifetime {
+		return
+	}
+	t.retryGate.Stable(t.retryKey)
 }
 
 func (t *wsTransport) sleepReconnect(ctx context.Context, delay time.Duration) bool {
@@ -592,7 +652,7 @@ func (t *wsTransport) dialSession(parent context.Context) (*wsSession, error) {
 		return nil, err
 	}
 
-	dialCtx, cancelDial := context.WithTimeout(parent, sessionDialTimeout)
+	dialCtx, cancelDial := context.WithTimeout(parent, transport.AttemptTimeout(int(t.startAttempt.Load()), sessionDialTimeout))
 	t.dialMu.Lock()
 	t.dialCancel = cancelDial
 	t.dialMu.Unlock()
@@ -603,9 +663,11 @@ func (t *wsTransport) dialSession(parent context.Context) (*wsSession, error) {
 		t.dialMu.Unlock()
 	}()
 
-	if t.warmupDone.CompareAndSwap(false, true) {
-		t.wg.Add(1)
-		go func() { defer t.wg.Done(); t.warmup(t.transportCtx(), wsURL) }()
+	startWarmup := func() {
+		if t.warmupDone.CompareAndSwap(false, true) {
+			t.wg.Add(1)
+			go func() { defer t.wg.Done(); t.warmupAfterConnect(t.transportCtx(), wsURL) }()
+		}
 	}
 
 	dialer := t.newDialer()
@@ -642,6 +704,8 @@ func (t *wsTransport) dialSession(parent context.Context) (*wsSession, error) {
 	if t.batchEnabled {
 		sess.queue = make(chan outboundMsg, t.queueCapacity())
 	}
+
+	startWarmup()
 	return sess, nil
 }
 
@@ -712,6 +776,19 @@ func (t *wsTransport) newDialer() *websocket.Dialer {
 
 func (t *wsTransport) handshakeHeader(wsURL string) http.Header {
 	return t.stealthSession.WSHeaders(wsURL, nil)
+}
+
+func (t *wsTransport) warmupAfterConnect(ctx context.Context, wsURL string) {
+	if delay := warmupStartDelay; delay > 0 {
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
+	}
+	t.warmup(ctx, wsURL)
 }
 
 func (t *wsTransport) warmup(ctx context.Context, wsURL string) {
@@ -1041,6 +1118,12 @@ func (t *wsTransport) NotifyNetworkChanged() {
 		return
 	}
 	t.lastNetChange.Store(now)
+
+	t.startAttempt.Store(0)
+	t.retryGate.Poke()
+	if t.warmupClient != nil {
+		t.warmupClient.CloseIdleConnections()
+	}
 
 	t.dialMu.Lock()
 	cancelDial := t.dialCancel
@@ -1399,6 +1482,15 @@ func (t *wsTransport) WalkLayers() []transport.Layer {
 }
 
 func (t *wsTransport) SelfHealing() bool { return true }
+
+func (t *wsTransport) ResetPools() {
+	if t == nil {
+		return
+	}
+	if t.warmupClient != nil {
+		t.warmupClient.CloseIdleConnections()
+	}
+}
 
 func (t *wsTransport) readLoop(ctx context.Context, sess *wsSession) {
 	conn := sess.conn

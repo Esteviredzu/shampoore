@@ -60,6 +60,21 @@ func (t *pipeTransport) WalkLayers() []transport.Layer {
 
 func (t *pipeTransport) SelfHealing() bool { return true }
 
+func (t *pipeTransport) NotifyNetworkChanged() {
+	if n, ok := t.pipe.(interface{ NotifyNetworkChanged() }); ok {
+		n.NotifyNetworkChanged()
+	}
+}
+
+func (t *pipeTransport) ResetPools() {
+	if t == nil || t.pipe == nil {
+		return
+	}
+	if r, ok := t.pipe.(transport.PoolResetter); ok {
+		r.ResetPools()
+	}
+}
+
 func (t *pipeTransport) Ready() <-chan struct{} {
 	if r, ok := t.pipe.(interface{ Ready() <-chan struct{} }); ok {
 		if ch := r.Ready(); ch != nil {
@@ -69,6 +84,16 @@ func (t *pipeTransport) Ready() <-chan struct{} {
 	ch := make(chan struct{})
 	close(ch)
 	return ch
+}
+
+func (t *pipeTransport) LastError() string {
+	if t == nil || t.pipe == nil {
+		return ""
+	}
+	if e, ok := t.pipe.(interface{ LastError() string }); ok {
+		return e.LastError()
+	}
+	return ""
 }
 
 var _ transport.Transport = (*pipeTransport)(nil)

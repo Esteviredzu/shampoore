@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"math/rand"
+	mrand "math/rand/v2"
 	"net/http"
 	"sort"
 	"strings"
@@ -22,6 +23,7 @@ import (
 	"github.com/Esteviredzu/shampoore/internal/logging"
 	"github.com/Esteviredzu/shampoore/internal/net/stealth"
 	"github.com/Esteviredzu/shampoore/internal/net/utlsdial"
+	"github.com/Esteviredzu/shampoore/internal/retry"
 	"github.com/Esteviredzu/shampoore/internal/transport"
 )
 
@@ -176,6 +178,9 @@ type Pipe struct {
 	lastDeliveredAt atomic.Int64
 	activityOrigin  time.Time
 
+	retryGate *retry.Gate
+	retryKey  string
+
 	healthMu     sync.Mutex
 	listFailures int
 	sendFailures int
@@ -267,6 +272,8 @@ const stopFlushTimeout = 2 * time.Second
 
 const bucketTimeout = 5 * time.Second
 
+const cursorInitTimeout = 5 * time.Second
+
 var s3RequestTimeout = 15 * time.Second
 
 var downloadSilenceLimit = 15 * time.Minute
@@ -307,8 +314,13 @@ func ensureBucket(ctx context.Context, store objectStore, bucket string) error {
 
 func newPipeWithStore(cfg *Config, role string, logger logging.ContextLogger, store objectStore) (*Pipe, error) {
 	writePrefix, readPrefix := buildPrefixes(cfg, role)
+	key := "silo/" + cfg.Endpoint + "/" + cfg.Bucket
+	if cfg.UserID != "" {
+		key += "/" + cfg.UserID
+	}
 	return &Pipe{
 		cfg:           cfg,
+		retryKey:      key,
 		logger:        logger,
 		store:         store,
 		role:          role,
@@ -492,6 +504,13 @@ func (p *Pipe) deleteEvery() time.Duration {
 	return pendingDeleteInterval
 }
 
+func (p *Pipe) SetRetryGate(gate *retry.Gate) {
+	if p == nil {
+		return
+	}
+	p.retryGate = gate
+}
+
 func (p *Pipe) Start(ctx context.Context) error {
 	p.mu.Lock()
 	if p.started {
@@ -500,10 +519,18 @@ func (p *Pipe) Start(ctx context.Context) error {
 	}
 	p.mu.Unlock()
 
+	p.closeIdleConnections()
+
+	release, _, waitErr := p.retryGate.Acquire(ctx, p.retryKey)
+	if waitErr != nil {
+		return waitErr
+	}
 	startCtx, cancelStart := context.WithTimeout(ctx, bucketTimeout)
-	defer cancelStart()
-	if err := ensureBucket(startCtx, p.store, p.cfg.Bucket); err != nil {
-		return fmt.Errorf("silo: ensure bucket %q: %w", p.cfg.Bucket, err)
+	bucketErr := ensureBucket(startCtx, p.store, p.cfg.Bucket)
+	cancelStart()
+	release(bucketErr)
+	if bucketErr != nil {
+		return fmt.Errorf("silo: ensure bucket %q: %w", p.cfg.Bucket, bucketErr)
 	}
 
 	p.mu.Lock()
@@ -540,7 +567,24 @@ func (p *Pipe) Start(ctx context.Context) error {
 	p.headMu.Unlock()
 	p.sawTraffic.Store(false)
 
-	_, _ = p.initializeReadCursor(startCtx)
+	cursorCtx, cancelCursor := context.WithTimeout(ctx, cursorInitTimeout)
+	cursorRelease, _, cursorWaitErr := p.retryGate.Acquire(ctx, p.retryKey)
+	if cursorWaitErr != nil {
+		cancelCursor()
+		p.mu.Lock()
+		if p.started {
+			p.started = false
+			p.wg.Done()
+		}
+		p.mu.Unlock()
+		return cursorWaitErr
+	}
+	_, cursorErr := p.initializeReadCursor(cursorCtx)
+	cancelCursor()
+	cursorRelease(cursorErr)
+	if cursorErr != nil && p.logger != nil {
+		p.logger.Warn("silo: read cursor init failed; will retry on the first poll: ", cursorErr)
+	}
 
 	p.mu.Lock()
 	if pipeCtx.Err() != nil || !p.started {
@@ -753,6 +797,22 @@ func (p *Pipe) NotifyNetworkChanged() {
 	select {
 	case p.wake <- struct{}{}:
 	default:
+	}
+}
+
+func (p *Pipe) ResetPools() {
+	if p == nil {
+		return
+	}
+	p.closeIdleConnections()
+}
+
+func (p *Pipe) closeIdleConnections() {
+	if p == nil || p.store == nil {
+		return
+	}
+	if closer, ok := p.store.(interface{ CloseIdleConnections() }); ok {
+		closer.CloseIdleConnections()
 	}
 }
 
@@ -1058,7 +1118,17 @@ func (p *Pipe) receiveLoop(ctx context.Context) {
 
 			return true
 		}
+
+		release := func(error) {}
+		if inError {
+			var waitErr error
+			release, _, waitErr = p.retryGate.Acquire(ctx, p.retryKey)
+			if waitErr != nil {
+				return false
+			}
+		}
 		delivered, err := p.pollOnce(ctx)
+		release(err)
 		if err != nil {
 			if ctx.Err() != nil {
 				return false
@@ -1070,8 +1140,12 @@ func (p *Pipe) receiveLoop(ctx context.Context) {
 			} else {
 				errorDelay = nextPollDelay(errorDelay, listErrorBackoffBase, listErrorBackoffMax)
 			}
-			delay = errorDelay
+
+			delay = errorDelay + time.Duration(mrand.Int64N(int64(errorDelay/2)+1))
 			return true
+		}
+		if !inError {
+			p.retryGate.Stable(p.retryKey)
 		}
 		p.noteSuccess(true)
 		inError = false

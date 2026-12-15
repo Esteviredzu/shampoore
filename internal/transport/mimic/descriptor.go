@@ -17,6 +17,7 @@ import (
 	"github.com/Esteviredzu/shampoore/internal/multiplexing/tunnel"
 	"github.com/Esteviredzu/shampoore/internal/net/utlsdial"
 	"github.com/Esteviredzu/shampoore/internal/netdial"
+	"github.com/Esteviredzu/shampoore/internal/retry"
 )
 
 func Register(spec Spec) error {
@@ -263,6 +264,8 @@ func (s Spec) buildClient(
 	if err != nil {
 		return nil, err
 	}
+
+	client.SetRetryGate(retry.FromContext(ctx))
 	secured, err := security.WrapClientTransport(client, settings.EncryptionPassword, cfg.UserID, logger)
 	if err != nil {
 		return nil, fmt.Errorf("%s: wrap encryption: %w", s.Kind, err)

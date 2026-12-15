@@ -19,7 +19,7 @@ func TestSubscriptionFollowsUserRouteOrder(t *testing.T) {
 	}
 	wantTypes := []string{"livekit_datachannel", "raw_ws", "silo"}
 
-	rec := perform(api.PublicHandler(), http.MethodGet, "/sub/"+topo.user.SubToken, "", nil)
+	rec := perform(api.PublicHandler(), http.MethodGet, "/sub/"+topo.user.SubToken+"?format=json", "", nil)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("subscription = %d: %s", rec.Code, rec.Body.String())
 	}
@@ -44,16 +44,16 @@ func TestSubscriptionFollowsUserRouteOrder(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &bundle); err != nil {
 		t.Fatal(err)
 	}
-	if len(bundle.Links) != len(wantTypes) {
-		t.Fatalf("bundle links = %d, want %d", len(bundle.Links), len(wantTypes))
+	bundleSettings, err := app.DecodeBundle(bundle.Link)
+	if err != nil {
+		t.Fatalf("decode bundle: %v", err)
 	}
-	for i, link := range bundle.Links {
-		parsed, err := app.ParseSource(link)
-		if err != nil {
-			t.Fatalf("bundle link %d: %v", i, err)
-		}
+	if len(bundleSettings) != len(wantTypes) {
+		t.Fatalf("bundle configurations = %d, want %d", len(bundleSettings), len(wantTypes))
+	}
+	for i, parsed := range bundleSettings {
 		if parsed.Type != wantTypes[i] {
-			t.Fatalf("bundle link[%d] type = %q, want %q", i, parsed.Type, wantTypes[i])
+			t.Fatalf("bundle config[%d] type = %q, want %q", i, parsed.Type, wantTypes[i])
 		}
 	}
 }

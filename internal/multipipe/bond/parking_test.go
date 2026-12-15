@@ -2,6 +2,8 @@ package bond
 
 import (
 	"context"
+	"fmt"
+	"io"
 	"strings"
 	"testing"
 	"time"
@@ -69,9 +71,13 @@ func TestBondParksTubeWithForeignFraming(t *testing.T) {
 
 	host, port := startBodySource(t)
 	socksAddr := startLocalSOCKS(t, ctx, mux)
-	body := fetchThroughSOCKS(t, socksAddr, host, port, 64<<10)
-	if len(body) != 64<<10 {
-		t.Fatalf("received %d bytes, want %d", len(body), 64<<10)
+	client := dialViaSOCKS5(t, socksAddr, host, port)
+	if _, err := fmt.Fprintf(client, "GET %d\n", 64<<10); err != nil {
+		t.Fatalf("write request: %v", err)
+	}
+	body := make([]byte, 64<<10)
+	if _, err := io.ReadFull(client, body); err != nil {
+		t.Fatalf("read body: %v\nLOG:\n%s", err, log.dump())
 	}
 	if _, ok := log.contains("parking the subflow"); !ok {
 		t.Fatalf("the foreign tube was not parked; log:\n%s", log.dump())

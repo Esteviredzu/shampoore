@@ -43,7 +43,7 @@ func (a *API) enqueueDeploy(nodeID int64, reason string) *deployJob {
 	a.deployMu.Lock()
 	a.pending[nodeID] = reason
 	if job, running := a.deploys[nodeID]; running {
-		job.cancel()
+
 		a.deployMu.Unlock()
 		return job
 	}

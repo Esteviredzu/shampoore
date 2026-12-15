@@ -342,6 +342,8 @@ type subflow struct {
 	reviveAt      atomic.Int64
 	reviveBackoff atomic.Int64
 
+	restartAt atomic.Int64
+
 	workerOn atomic.Bool
 
 	confirmed atomic.Bool

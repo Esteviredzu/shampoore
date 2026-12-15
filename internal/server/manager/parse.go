@@ -16,7 +16,8 @@ func ParseConfigContent(content string) (*app.Settings, error) {
 	}
 
 	if strings.HasPrefix(content, app.URLScheme+"://") {
-		s, err := app.ParseURL(content)
+
+		s, err := app.ParseSource(content)
 		if err != nil {
 			return nil, fmt.Errorf("shampoore url: %w", err)
 		}

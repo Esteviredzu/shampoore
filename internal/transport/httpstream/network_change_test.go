@@ -87,11 +87,12 @@ func TestNotifyNetworkChangedIsDebounced(t *testing.T) {
 	client.lastDataAt.Store(time.Now().Add(-time.Minute).UnixNano())
 	client.lastNetChange.Store(0)
 
+	before := tr.closeCalls.Load()
 	client.NotifyNetworkChanged()
 	client.NotifyNetworkChanged()
 	client.NotifyNetworkChanged()
 
-	if got := tr.closeCalls.Load(); got != 1 {
+	if got := tr.closeCalls.Load() - before; got != 1 {
 		t.Fatalf("idle pool closed %d times for one burst, want 1", got)
 	}
 }

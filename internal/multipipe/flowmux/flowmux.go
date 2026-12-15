@@ -17,6 +17,7 @@ import (
 	"github.com/Esteviredzu/shampoore/internal/multipipe/status"
 	"github.com/Esteviredzu/shampoore/internal/multiplexing"
 	"github.com/Esteviredzu/shampoore/internal/multiplexing/tunnel"
+	"github.com/Esteviredzu/shampoore/internal/retry"
 	"github.com/Esteviredzu/shampoore/internal/transport"
 )
 
@@ -181,6 +182,22 @@ type FlowMux struct {
 	started  bool
 	starting bool
 	wg       sync.WaitGroup
+
+	retryGate atomic.Pointer[retry.Gate]
+}
+
+func (m *FlowMux) SetRetryGate(gate *retry.Gate) {
+	if m == nil {
+		return
+	}
+	m.retryGate.Store(gate)
+}
+
+func (m *FlowMux) gate() *retry.Gate {
+	if m == nil {
+		return nil
+	}
+	return m.retryGate.Load()
 }
 
 var _ multiplexing.StreamMultiplexer = (*FlowMux)(nil)
@@ -260,6 +277,15 @@ func (m *FlowMux) NotifyNetworkChanged() {
 		if n, ok := sf.transport.(interface{ NotifyNetworkChanged() }); ok {
 			n.NotifyNetworkChanged()
 		}
+	}
+}
+
+func (m *FlowMux) ResetPools() {
+	if m == nil {
+		return
+	}
+	for _, sf := range m.subflowList() {
+		transport.ResetPools(sf.transport)
 	}
 }
 
@@ -344,6 +370,8 @@ func (m *FlowMux) Start(ctx context.Context) error {
 			record(res)
 			failed++
 			if failed == len(subs) {
+
+				m.gate().Engage()
 				m.stateMu.Lock()
 				m.starting = false
 				m.cancel()
@@ -359,6 +387,8 @@ func (m *FlowMux) Start(ctx context.Context) error {
 		}
 		record(res)
 		firstTube = res.sf
+
+		m.gate().Engage()
 		break
 	}
 	if startCtx.Err() != nil {
@@ -408,6 +438,9 @@ func (m *FlowMux) adoptLateStarts(ctx context.Context, results <-chan startedTub
 		record(res)
 		if res.err != nil || res.sf == nil {
 			continue
+		}
+		if g := m.gate(); g != nil {
+			g.Engage()
 		}
 		m.wg.Add(1)
 		go m.acceptLoop(res.sf)
@@ -566,6 +599,16 @@ func (m *FlowMux) recoverSubflow(sf *subflow) {
 	if ctx == nil || ctx.Err() != nil {
 		return
 	}
+	gate := m.gate()
+	key := flowmuxRetryKey(sf.name)
+	release, waited, waitErr := gate.Acquire(ctx, key)
+	if waitErr != nil {
+		return
+	}
+	if m.logger != nil && waited > time.Second {
+		m.logger.Debug("flowmux: recovery of ", sf.name, " waited ", waited, " in the retry queue")
+	}
+
 	sf.watchGen.Add(1)
 	sf.setState(status.StateConnecting)
 	if m.logger != nil {
@@ -577,9 +620,11 @@ func (m *FlowMux) recoverSubflow(sf *subflow) {
 	cancelStop()
 
 	if ctx.Err() != nil {
+		release(context.Canceled)
 		return
 	}
 	if err := sf.mux.Start(ctx); err != nil {
+		release(err)
 		sf.setLastError(err)
 		sf.setState(status.StateDead)
 		backoff := sf.backoff.Load()
@@ -592,12 +637,16 @@ func (m *FlowMux) recoverSubflow(sf *subflow) {
 			}
 		}
 		sf.backoff.Store(backoff)
-		sf.retryAt.Store(time.Now().Add(time.Duration(backoff)).UnixNano())
+
+		jitter := time.Duration(rand.Int64N(int64(backoff/2) + 1))
+		sf.retryAt.Store(time.Now().Add(time.Duration(backoff) + jitter).UnixNano())
 		if m.logger != nil {
 			m.logger.Debug("flowmux: subflow ", sf.name, " retry failed: ", err)
 		}
 		return
 	}
+	release(nil)
+	gate.Stable(key)
 	sf.setReady()
 	sf.clearLastError()
 	sf.failUntil.Store(0)
@@ -606,6 +655,10 @@ func (m *FlowMux) recoverSubflow(sf *subflow) {
 	if m.logger != nil {
 		m.logger.Info("flowmux: subflow ", sf.name, " is back in rotation")
 	}
+}
+
+func flowmuxRetryKey(name string) string {
+	return "flowmux/" + name
 }
 
 type IdleStats struct {

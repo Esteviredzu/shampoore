@@ -64,6 +64,10 @@ func (t NotifyTransport) WalkLayers() []transport.Layer {
 	return nil
 }
 
+func (t NotifyTransport) ResetPools() {
+	transport.ResetPools(t.Transport)
+}
+
 func RenameLayers(layers []transport.Layer, kind, engine string) []transport.Layer {
 	for i := range layers {
 		layers[i].Type = kind

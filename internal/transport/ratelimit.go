@@ -70,6 +70,25 @@ func (r *rateLimited) NotifyNetworkChanged() {
 	}
 }
 
+func (r *rateLimited) ResetPools() {
+	ResetPools(r.Transport)
+}
+
+func (r *rateLimited) LastError() string {
+	if r == nil || r.Transport == nil {
+		return ""
+	}
+	if e, ok := r.Transport.(interface{ LastError() string }); ok {
+		return e.LastError()
+	}
+	if e, ok := r.Transport.(interface{ LastError() error }); ok {
+		if err := e.LastError(); err != nil {
+			return err.Error()
+		}
+	}
+	return ""
+}
+
 func (r *rateLimited) OnPeerSilent() bool {
 	if n, ok := r.Transport.(interface{ OnPeerSilent() bool }); ok {
 		return n.OnPeerSilent()

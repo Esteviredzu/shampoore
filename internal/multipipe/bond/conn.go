@@ -17,6 +17,7 @@ import (
 	"github.com/Esteviredzu/shampoore/internal/idle"
 	"github.com/Esteviredzu/shampoore/internal/logging"
 	"github.com/Esteviredzu/shampoore/internal/net/stealth"
+	"github.com/Esteviredzu/shampoore/internal/retry"
 	"github.com/Esteviredzu/shampoore/internal/transport"
 )
 
@@ -214,6 +215,8 @@ type connOptions struct {
 	probeHold      time.Duration
 
 	retiredLocal []uint32
+
+	retryGate *retry.Gate
 }
 
 func defaultConnOptions() connOptions {
@@ -279,6 +282,8 @@ type BondConn struct {
 	probeHold      time.Duration
 
 	networkGraceUntil atomic.Int64
+
+	retryGate *retry.Gate
 
 	session   uint32
 	createdAt time.Time
@@ -441,10 +446,16 @@ func newBondConnWithRetired(
 	tubes []tubeLike,
 	logger logging.ContextLogger,
 	retired []uint32,
+	gate *retry.Gate,
 ) *BondConn {
 	opts := defaultConnOptions()
 	opts.retiredLocal = append([]uint32(nil), retired...)
+	opts.retryGate = gate
 	return newBondConn(ctx, names, tubes, logger, opts)
+}
+
+func bondRetryKey(name string) string {
+	return "bond/" + name
 }
 
 func newBondConn(
@@ -519,6 +530,7 @@ func newBondConn(
 		readCh:          make(chan []byte, 512),
 		retiredSessions: make(map[uint32]struct{}),
 		retiredLocal:    retiredLocal,
+		retryGate:       opts.retryGate,
 		unacked:         make(map[uint32]*sentEntry),
 		failed:          make(chan struct{}),
 		readErr:         make(chan error, 1),
@@ -886,9 +898,10 @@ func (bc *BondConn) addSubflow(name string, tube tubeLike, everReady bool) bool 
 	sf := bc.sched.addSubflow(name, tube)
 
 	if everReady {
+
 		sf.everReady.Store(true)
+		bc.markAlive(sf)
 	}
-	bc.markAlive(sf)
 	bc.refreshMaxPayload()
 	bc.startSubflowLoops(sf)
 	if !bc.spawnTracked(func() { bc.sendKeepalive(sf, false) }) {
@@ -897,6 +910,19 @@ func (bc *BondConn) addSubflow(name string, tube tubeLike, everReady bool) bool 
 	bc.signalSched()
 	bc.signalSendWindow()
 	return true
+}
+
+func (bc *BondConn) noteReadySubflow(name string) {
+	if bc == nil {
+		return
+	}
+	for _, sf := range bc.sched.list() {
+		if sf.name != name {
+			continue
+		}
+		sf.everReady.Store(true)
+		return
+	}
 }
 
 func (bc *BondConn) dropSubflow(name string) {
@@ -1037,6 +1063,16 @@ func (bc *BondConn) restartTube(sf *subflow) {
 		backoff = tubeRestartBaseBackoff
 	}
 
+	release, waited, waitErr := bc.retryGate.Acquire(bc.ctx, bondRetryKey(sf.name))
+	if waitErr != nil {
+		sf.restartPending.Store(true)
+		sf.restartAt.Store(time.Now().Add(backoff).UnixNano())
+		return
+	}
+	if bc.logger != nil && waited > time.Second {
+		bc.logger.Debug("bond: restart of ", sf.name, " waited ", waited, " in the retry queue")
+	}
+
 	sf.cancelRead()
 
 	if bc.logger != nil {
@@ -1045,6 +1081,8 @@ func (bc *BondConn) restartTube(sf *subflow) {
 	restartCtx, cancel := context.WithTimeout(bc.ctx, tubeRestartStopTimeout+tubeRestartMaxBackoff)
 	err := restartable.RestartTransport(restartCtx)
 	cancel()
+
+	release(err)
 	if bc.ctx.Err() != nil || bc.isClosed() || bc.terminalErr() != nil {
 		return
 	}
@@ -1062,12 +1100,14 @@ func (bc *BondConn) restartTube(sf *subflow) {
 		bc.markDead(sf, err)
 		sf.restartPending.Store(true)
 		sf.reviveAt.Store(time.Now().Add(backoff).UnixNano())
+		sf.restartAt.Store(time.Now().Add(backoff).UnixNano())
 		return
 	}
 
 	sf.restartBackoff.Store(0)
 	sf.reviveBackoff.Store(0)
 	sf.reviveAt.Store(0)
+	sf.restartAt.Store(0)
 
 	sf.confirmed.Store(false)
 	sf.deadUntil.Store(0)
@@ -1426,6 +1466,8 @@ func (bc *BondConn) readLoop(sf *subflow) {
 				if delay > 500*time.Millisecond {
 					delay = 500 * time.Millisecond
 				}
+
+				delay += time.Duration(mrand.Int64N(int64(50 * time.Millisecond)))
 				select {
 				case <-bc.ctx.Done():
 					return

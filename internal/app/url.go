@@ -24,6 +24,16 @@ func ParseSource(src string) (*Settings, error) {
 		return nil, fmt.Errorf("app: empty source")
 	}
 	if strings.HasPrefix(src, URLScheme+"://") {
+		if IsBundle(src) {
+			settings, err := ParseSubscriptionSource(src)
+			if err != nil {
+				return nil, err
+			}
+			if len(settings) == 0 {
+				return nil, fmt.Errorf("app: bundle contains no configurations")
+			}
+			return settings[0], nil
+		}
 		return ParseURL(src)
 	}
 	if strings.HasPrefix(src, "{") {

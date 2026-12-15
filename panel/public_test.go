@@ -96,7 +96,7 @@ func TestPublicHandlerIsolation(t *testing.T) {
 	if rec.Code != http.StatusUnauthorized {
 		t.Fatalf("public sync without secret = %d, want 401", rec.Code)
 	}
-	rec = perform(public, http.MethodGet, "/sub/"+topo.user.SubToken, "", nil)
+	rec = perform(public, http.MethodGet, "/sub/"+topo.user.SubToken+"?format=json", "", nil)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("public subscription = %d: %s", rec.Code, rec.Body.String())
 	}
@@ -107,7 +107,7 @@ func TestSubscriptionGeneration(t *testing.T) {
 	topo := seedTopology(t, store)
 	public := api.PublicHandler()
 
-	rec := perform(public, http.MethodGet, "/sub/"+topo.user.SubToken, "", nil)
+	rec := perform(public, http.MethodGet, "/sub/"+topo.user.SubToken+"?format=json", "", nil)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("subscription = %d: %s", rec.Code, rec.Body.String())
 	}
@@ -151,7 +151,7 @@ func TestSubscriptionGeneration(t *testing.T) {
 	if _, err := store.UpdateUser(context.Background(), topo.user); err != nil {
 		t.Fatal(err)
 	}
-	rec = perform(public, http.MethodGet, "/sub/"+topo.user.SubToken, "", nil)
+	rec = perform(public, http.MethodGet, "/sub/"+topo.user.SubToken+"?format=json", "", nil)
 	var limited []app.Settings
 	_ = json.Unmarshal(rec.Body.Bytes(), &limited)
 	if len(limited) != 1 || limited[0].Type != "raw_ws" {

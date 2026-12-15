@@ -4,11 +4,13 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/Esteviredzu/shampoore/internal/app"
 	"github.com/Esteviredzu/shampoore/internal/auth"
 	"github.com/Esteviredzu/shampoore/internal/panelstore"
 )
@@ -196,5 +198,36 @@ func (a *API) subscription(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Profile-Title", "base64:"+base64.StdEncoding.EncodeToString([]byte(user.Name)))
-	writeJSON(w, http.StatusOK, settingsList)
+
+	if wantsJSON(r) {
+		writeJSON(w, http.StatusOK, settingsList)
+		return
+	}
+	if len(settingsList) == 0 {
+		writeErr(w, http.StatusNotFound, fmt.Errorf("subscription contains no configurations"))
+		return
+	}
+	link, err := app.EncodeBundle(settingsList)
+	if err != nil {
+		a.writePublicServerError(w, err)
+		return
+	}
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+	_, _ = io.WriteString(w, link+"\n")
+}
+
+func wantsJSON(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
+	format := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("format")))
+	if format == "json" {
+		return true
+	}
+	if format != "" {
+		return false
+	}
+	accept := strings.ToLower(r.Header.Get("Accept"))
+	return strings.Contains(accept, "application/json")
 }

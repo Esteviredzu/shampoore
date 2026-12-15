@@ -25,7 +25,7 @@ func TestSubscriptionRejectsExpiredAndOverLimit(t *testing.T) {
 	if _, err := store.UpdateUser(context.Background(), topo.user); err != nil {
 		t.Fatal(err)
 	}
-	rec := perform(public, http.MethodGet, "/sub/"+topo.user.SubToken, "", nil)
+	rec := perform(public, http.MethodGet, "/sub/"+topo.user.SubToken+"?format=json", "", nil)
 	if rec.Code != http.StatusForbidden {
 		t.Fatalf("expired subscription = %d, want 403", rec.Code)
 	}
@@ -40,7 +40,7 @@ func TestSubscriptionRejectsExpiredAndOverLimit(t *testing.T) {
 	}}); err != nil {
 		t.Fatal(err)
 	}
-	rec = perform(public, http.MethodGet, "/sub/"+topo.user.SubToken, "", nil)
+	rec = perform(public, http.MethodGet, "/sub/"+topo.user.SubToken+"?format=json", "", nil)
 	if rec.Code != http.StatusForbidden {
 		t.Fatalf("over-limit subscription = %d, want 403", rec.Code)
 	}
@@ -59,7 +59,7 @@ func TestSubscriptionConcurrent(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			rec := perform(public, http.MethodGet, "/sub/"+topo.user.SubToken, "", nil)
+			rec := perform(public, http.MethodGet, "/sub/"+topo.user.SubToken+"?format=json", "", nil)
 			if rec.Code != http.StatusOK {
 				t.Errorf("concurrent subscription = %d", rec.Code)
 			}
@@ -92,7 +92,7 @@ func TestSubscriptionModularTransports(t *testing.T) {
 	}
 	_ = relay
 
-	rec := perform(api.PublicHandler(), http.MethodGet, "/sub/"+topo.user.SubToken, "", nil)
+	rec := perform(api.PublicHandler(), http.MethodGet, "/sub/"+topo.user.SubToken+"?format=json", "", nil)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("subscription = %d: %s", rec.Code, rec.Body.String())
 	}
@@ -175,7 +175,7 @@ func TestSubscriptionLiveKitMultiuserMode(t *testing.T) {
 	api, store, _, _ := newControlTestAPI(t)
 	topo := seedTopology(t, store)
 
-	rec := perform(api.PublicHandler(), http.MethodGet, "/sub/"+topo.user.SubToken, "", nil)
+	rec := perform(api.PublicHandler(), http.MethodGet, "/sub/"+topo.user.SubToken+"?format=json", "", nil)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("subscription = %d: %s", rec.Code, rec.Body.String())
 	}
@@ -231,7 +231,7 @@ func TestSubscriptionToggleAndProfileTitle(t *testing.T) {
 	public := api.PublicHandler()
 	h := api.Handler()
 
-	rec := perform(public, http.MethodGet, "/sub/"+topo.user.SubToken, "", nil)
+	rec := perform(public, http.MethodGet, "/sub/"+topo.user.SubToken+"?format=json", "", nil)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("subscription = %d: %s", rec.Code, rec.Body.String())
 	}
@@ -254,7 +254,7 @@ func TestSubscriptionToggleAndProfileTitle(t *testing.T) {
 	if settings.PublicDomain != "sub.example.com" {
 		t.Fatalf("public domain = %q, want it preserved", settings.PublicDomain)
 	}
-	rec = perform(public, http.MethodGet, "/sub/"+topo.user.SubToken, "", nil)
+	rec = perform(public, http.MethodGet, "/sub/"+topo.user.SubToken+"?format=json", "", nil)
 	if rec.Code != http.StatusNotFound {
 		t.Fatalf("disabled subscription = %d, want 404", rec.Code)
 	}
@@ -264,7 +264,7 @@ func TestSubscriptionToggleAndProfileTitle(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("enable subscriptions = %d: %s", rec.Code, rec.Body.String())
 	}
-	rec = perform(public, http.MethodGet, "/sub/"+topo.user.SubToken, "", nil)
+	rec = perform(public, http.MethodGet, "/sub/"+topo.user.SubToken+"?format=json", "", nil)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("re-enabled subscription = %d: %s", rec.Code, rec.Body.String())
 	}
@@ -280,7 +280,7 @@ func TestSubscriptionToggleAndProfileTitle(t *testing.T) {
 	if settings.PublicDomain != "" || settings.SubscriptionsEnabled {
 		t.Fatalf("settings after domain delete = %+v", settings)
 	}
-	rec = perform(public, http.MethodGet, "/sub/"+topo.user.SubToken, "", nil)
+	rec = perform(public, http.MethodGet, "/sub/"+topo.user.SubToken+"?format=json", "", nil)
 	if rec.Code != http.StatusNotFound {
 		t.Fatalf("subscription without domain = %d, want 404", rec.Code)
 	}
@@ -302,19 +302,16 @@ func TestUserOfflineBundle(t *testing.T) {
 	if bundle.Name != topo.user.Name {
 		t.Fatalf("bundle name = %q, want %q", bundle.Name, topo.user.Name)
 	}
-	if len(bundle.Links) != len(topo.routes) {
-		t.Fatalf("bundle links = %d, want %d: %+v", len(bundle.Links), len(topo.routes), bundle)
+	bundleSettings, err := app.DecodeBundle(bundle.Link)
+	if err != nil {
+		t.Fatalf("decode offline bundle: %v", err)
 	}
-	for _, link := range bundle.Links {
-		if !strings.HasPrefix(link, "shampoore://") {
-			t.Fatalf("bundle link %q is not a shampoore:// URL", link)
-		}
-		parsed, err := app.ParseURL(link)
-		if err != nil {
-			t.Fatalf("parse bundle link %q: %v", link, err)
-		}
+	if len(bundleSettings) != len(topo.routes) {
+		t.Fatalf("bundle configurations = %d, want %d: %+v", len(bundleSettings), len(topo.routes), bundle)
+	}
+	for i, parsed := range bundleSettings {
 		if parsed.UserID != topo.user.ID || parsed.ExitNodeID != itoa(topo.exit.ID) {
-			t.Fatalf("bundle link identity = %q/%q", parsed.UserID, parsed.ExitNodeID)
+			t.Fatalf("bundle config[%d] identity = %q/%q", i, parsed.UserID, parsed.ExitNodeID)
 		}
 	}
 
@@ -327,8 +324,12 @@ func TestUserOfflineBundle(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &limited); err != nil {
 		t.Fatal(err)
 	}
-	if len(limited.Links) != 1 {
-		t.Fatalf("restricted bundle links = %d, want 1", len(limited.Links))
+	limitedSettings, err := app.DecodeBundle(limited.Link)
+	if err != nil {
+		t.Fatalf("decode restricted bundle: %v", err)
+	}
+	if len(limitedSettings) != 1 {
+		t.Fatalf("restricted bundle configurations = %d, want 1", len(limitedSettings))
 	}
 }
 
@@ -363,7 +364,7 @@ func TestSubscriptionMultiRoutes(t *testing.T) {
 	}
 	_ = relay
 
-	rec := perform(api.PublicHandler(), http.MethodGet, "/sub/"+topo.user.SubToken, "", nil)
+	rec := perform(api.PublicHandler(), http.MethodGet, "/sub/"+topo.user.SubToken+"?format=json", "", nil)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("subscription = %d: %s", rec.Code, rec.Body.String())
 	}
@@ -457,18 +458,15 @@ func TestSubscriptionMultiRoutes(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &bundle); err != nil {
 		t.Fatal(err)
 	}
-	if len(bundle.Links) != 5 {
-		t.Fatalf("bundle links = %d, want 3 standalone + 2 multi links: %+v", len(bundle.Links), bundle)
+	bundleSettings, err := app.DecodeBundle(bundle.Link)
+	if err != nil {
+		t.Fatalf("decode bundle: %v", err)
+	}
+	if len(bundleSettings) != 5 {
+		t.Fatalf("bundle configurations = %d, want 3 standalone + 2 multi: %+v", len(bundleSettings), bundle)
 	}
 	multiLinks := 0
-	for _, link := range bundle.Links {
-		if !strings.HasPrefix(link, "shampoore://") {
-			t.Fatalf("bundle link %q is not a shampoore:// URL", link)
-		}
-		parsed, err := app.ParseURL(link)
-		if err != nil {
-			t.Fatalf("parse bundle link %q: %v", link, err)
-		}
+	for _, parsed := range bundleSettings {
 		if parsed.Type != TransportMulti {
 			continue
 		}
@@ -541,7 +539,7 @@ func TestSubscriptionSiloPrefixesAreIsolated(t *testing.T) {
 		t.Fatalf("create bond route: %v", err)
 	}
 
-	rec := perform(api.PublicHandler(), http.MethodGet, "/sub/"+topo.user.SubToken, "", nil)
+	rec := perform(api.PublicHandler(), http.MethodGet, "/sub/"+topo.user.SubToken+"?format=json", "", nil)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("subscription = %d: %s", rec.Code, rec.Body.String())
 	}
@@ -600,11 +598,11 @@ func TestSubscriptionSiloPrefixesAreIsolated(t *testing.T) {
 	}
 	foundChild := false
 	foundStandalone := false
-	for _, link := range bundle.Links {
-		parsed, err := app.ParseURL(link)
-		if err != nil {
-			t.Fatalf("parse bundle link %q: %v", link, err)
-		}
+	bundleSettings, err := app.DecodeBundle(bundle.Link)
+	if err != nil {
+		t.Fatalf("decode bundle: %v", err)
+	}
+	for _, parsed := range bundleSettings {
 		if parsed.Type == TransportSilo {
 			foundStandalone = true
 		}
@@ -629,5 +627,84 @@ func TestSubscriptionSiloPrefixesAreIsolated(t *testing.T) {
 	}
 	if !foundStandalone {
 		t.Fatal("bundle is missing the standalone silo child link")
+	}
+}
+
+func TestSubscriptionKeepsReadableRouteNames(t *testing.T) {
+	api, store, _, _ := newControlTestAPI(t)
+	topo := seedTopology(t, store)
+	enableMobileSubscriptions(t, store)
+
+	rec := perform(api.PublicHandler(), http.MethodGet,
+		"/sub/"+topo.user.SubToken+"?format=json", "", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("subscription = %d: %s", rec.Code, rec.Body.String())
+	}
+
+	settings, err := app.ParseSubscription(rec.Body.Bytes())
+	if err != nil {
+		t.Fatalf("parse subscription: %v", err)
+	}
+	if len(settings) == 0 {
+		t.Fatal("subscription is empty")
+	}
+	for i, s := range settings {
+		if strings.TrimSpace(s.Name) == "" {
+			t.Fatalf("config %d (%s) has no name", i, s.Type)
+		}
+	}
+
+	rec = perform(api.Handler(), http.MethodGet,
+		"/api/users/"+topo.user.ID+"/bundle", "", authRequest())
+	if rec.Code != http.StatusOK {
+		t.Fatalf("bundle = %d: %s", rec.Code, rec.Body.String())
+	}
+	var bundle OfflineBundle
+	if err := json.Unmarshal(rec.Body.Bytes(), &bundle); err != nil {
+		t.Fatal(err)
+	}
+	decoded, err := app.DecodeBundle(bundle.Link)
+	if err != nil {
+		t.Fatalf("decode bundle: %v", err)
+	}
+	named := 0
+	for _, s := range decoded {
+		if strings.TrimSpace(s.Name) != "" {
+			named++
+		}
+	}
+	if named != len(decoded) {
+		t.Fatalf("only %d of %d bundle configs carry a name", named, len(decoded))
+	}
+}
+
+func TestSubscriptionURLCarriesTheSubToken(t *testing.T) {
+	api, store, _, _ := newControlTestAPI(t)
+	topo := seedTopology(t, store)
+	enableMobileSubscriptions(t, store)
+
+	rec := perform(api.Handler(), http.MethodGet,
+		"/api/users/"+topo.user.ID, "", authRequest())
+	if rec.Code != http.StatusOK {
+		t.Fatalf("user view = %d: %s", rec.Code, rec.Body.String())
+	}
+	var view map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &view); err != nil {
+		t.Fatal(err)
+	}
+	url, _ := view["subscription_url"].(string)
+	if url == "" {
+		t.Fatal("subscription_url is missing from the user view")
+	}
+	if !strings.Contains(url, "/sub/"+topo.user.SubToken) {
+		t.Fatalf("subscription_url = %q, want /sub/<token>", url)
+	}
+	if strings.HasPrefix(url, "shampoore://") {
+		t.Fatalf("subscription_url = %q, want an HTTPS URL", url)
+	}
+
+	rec = perform(api.PublicHandler(), http.MethodGet, "/sub/"+topo.user.SubToken, "", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET %s = %d", url, rec.Code)
 	}
 }

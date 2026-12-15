@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -14,6 +15,7 @@ import (
 	"github.com/Esteviredzu/shampoore/internal/multipipe/status"
 	"github.com/Esteviredzu/shampoore/internal/multiplexing"
 	"github.com/Esteviredzu/shampoore/internal/multiplexing/tunnel"
+	"github.com/Esteviredzu/shampoore/internal/retry"
 	"github.com/Esteviredzu/shampoore/internal/transport"
 )
 
@@ -56,6 +58,21 @@ func (tt *transportTube) Degraded() bool {
 		return d.Degraded()
 	}
 	return false
+}
+
+func (tt *transportTube) LastError() string {
+	if tt == nil || tt.t == nil {
+		return ""
+	}
+	if e, ok := tt.t.(interface{ LastError() string }); ok {
+		return e.LastError()
+	}
+	if e, ok := tt.t.(interface{ LastError() error }); ok {
+		if err := e.LastError(); err != nil {
+			return err.Error()
+		}
+	}
+	return ""
 }
 
 func (tt *transportTube) SelfHealing() bool {
@@ -115,9 +132,32 @@ const readyCollectWindow = 800 * time.Millisecond
 var startReadyBudget = 4 * time.Second
 
 type startResult struct {
-	idx   int
-	err   error
-	ready bool
+	idx     int
+	err     error
+	ready   bool
+	lastErr string
+}
+
+func tubeLastError(tr any) string {
+	if tr == nil {
+		return ""
+	}
+	if e, ok := tr.(interface{ LastError() error }); ok {
+		if err := e.LastError(); err != nil {
+			return err.Error()
+		}
+	}
+	if e, ok := tr.(interface{ LastError() string }); ok {
+		if msg := strings.TrimSpace(e.LastError()); msg != "" {
+			return msg
+		}
+	}
+	if e, ok := tr.(interface{ ReadyError() error }); ok {
+		if err := e.ReadyError(); err != nil {
+			return err.Error()
+		}
+	}
+	return ""
 }
 
 type tubeStartState struct {
@@ -178,7 +218,11 @@ type connManager struct {
 
 	resetPending bool
 
+	provenReady map[string]bool
+
 	networkGraceUntil atomic.Int64
+
+	retryGate *retry.Gate
 }
 
 func newConnManager(
@@ -230,12 +274,38 @@ func (cm *connManager) addTube(name string, tube tubeLike, ready bool) {
 		cm.tubes = append(cm.tubes, tube)
 	}
 	cm.payload = aggregateMaxPayload(cm.tubes)
+	if ready {
+		if cm.provenReady == nil {
+			cm.provenReady = make(map[string]bool, len(cm.names))
+		}
+		cm.provenReady[name] = true
+	}
 	if cm.conn != nil {
 		cm.conn.addSubflow(name, tube, ready)
 	}
 	if cm.logger != nil && found {
 
 		cm.logger.Debug("bond: tube ", name, " replaced; awaiting the fresh peer session")
+	}
+}
+
+func (cm *connManager) markConfirmed(names []string) {
+	if len(names) == 0 {
+		return
+	}
+	cm.mu.Lock()
+	if cm.provenReady == nil {
+		cm.provenReady = make(map[string]bool, len(names))
+	}
+	for _, name := range names {
+		cm.provenReady[name] = true
+	}
+	conn := cm.conn
+	cm.mu.Unlock()
+	if conn != nil {
+		for _, name := range names {
+			conn.noteReadySubflow(name)
+		}
 	}
 }
 
@@ -293,7 +363,7 @@ func (cm *connManager) acquire() *BondConn {
 	if len(cm.tubes) > 0 {
 		cm.payload = aggregateMaxPayload(cm.tubes)
 	}
-	cm.conn = newBondConnWithRetired(cm.ctx, cm.names, cm.tubes, cm.logger, cm.retired)
+	cm.conn = newBondConnWithRetired(cm.ctx, cm.names, cm.tubes, cm.logger, cm.retired, cm.retryGate)
 	if until := cm.networkGraceUntil.Load(); until > 0 {
 		cm.conn.networkGraceUntil.Store(until)
 	}
@@ -301,6 +371,13 @@ func (cm *connManager) acquire() *BondConn {
 
 		if cur := cm.conn.MaxPayload(); cur <= 0 || cm.payload < cur {
 			cm.conn.maxPayload.Store(int64(cm.payload))
+		}
+	}
+	if len(cm.provenReady) > 0 {
+		for _, name := range cm.names {
+			if cm.provenReady[name] {
+				cm.conn.noteReadySubflow(name)
+			}
 		}
 	}
 	cm.created = time.Now()
@@ -453,6 +530,17 @@ type Mux struct {
 	statusRx map[string]int64
 
 	everReadyNames map[string]bool
+
+	retryGate *retry.Gate
+}
+
+func (m *Mux) SetRetryGate(gate *retry.Gate) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	m.retryGate = gate
+	m.mu.Unlock()
 }
 
 func (m *Mux) SetIdentity(userID, exitNodeID string) {
@@ -495,6 +583,15 @@ func (m *Mux) NotifyNetworkChanged() {
 	}
 }
 
+func (m *Mux) ResetPools() {
+	if m == nil {
+		return
+	}
+	for _, t := range m.transports {
+		transport.ResetPools(t)
+	}
+}
+
 func (m *Mux) Start(ctx context.Context) error {
 	if ctx == nil {
 		ctx = context.Background()
@@ -521,6 +618,7 @@ func (m *Mux) Start(ctx context.Context) error {
 	logger := m.logger
 	userID := m.userID
 	exitNodeID := m.exitNodeID
+	gate := m.retryGate
 	transports := append([]transport.Transport(nil), m.transports...)
 	names := append([]string(nil), m.names...)
 	m.mu.Unlock()
@@ -579,28 +677,44 @@ func (m *Mux) Start(ctx context.Context) error {
 				logger.Debug("bond: subflow ", names[idx], " started in ", time.Since(begin))
 			}
 			ready := false
+			var notReadyErr error
 			if err == nil {
 				readyCtx, cancelReady := context.WithTimeout(runCtx, startReadyBudget)
 				if waitErr := transport.WaitReady(readyCtx, secured[idx]); waitErr == nil {
 					ready = true
-				} else if logger != nil {
-					logger.Debug("bond: subflow ", names[idx], " not ready yet: ", waitErr)
+				} else {
+					notReadyErr = waitErr
+					if logger != nil {
+						logger.Debug("bond: subflow ", names[idx], " not ready yet: ", waitErr)
+					}
 				}
 				cancelReady()
 			}
-			if err != nil {
+			lastErr := tubeLastError(secured[idx])
+			switch {
+			case err != nil:
 				startStates.setError(idx, err)
 				startStates.set(idx, status.StateDead)
-			} else {
+			case !ready:
+
+				msg := lastErr
+				if msg == "" {
+					msg = fmt.Sprintf("bond: subflow %s is not ready yet: %v", names[idx], notReadyErr)
+				}
+				startStates.setError(idx, errors.New(msg))
+				startStates.set(idx, status.StateConnecting)
+			default:
 				startStates.set(idx, status.StateReady)
 			}
-			results <- startResult{idx: idx, err: err, ready: ready}
+			results <- startResult{idx: idx, err: err, ready: ready, lastErr: lastErr}
 		}()
 	}
 
 	readyNames := make([]string, 0, len(secured))
 	readyTubes := make([]tubeLike, 0, len(secured))
 	readyTransports := make([]transport.Transport, 0, len(secured))
+
+	confirmedNames := make([]string, 0, len(secured))
 	started := make([]int, 0, len(secured))
 	received := 0
 	remaining := len(secured)
@@ -658,6 +772,8 @@ wait:
 			armGrace()
 		case <-graceC:
 			graceC = nil
+
+			gate.Engage()
 			break wait
 		case <-collectC:
 			collectC = nil
@@ -683,6 +799,9 @@ wait:
 			readyNames = append(readyNames, names[res.idx])
 			readyTubes = append(readyTubes, &transportTube{t: secured[res.idx]})
 			readyTransports = append(readyTransports, secured[res.idx])
+			confirmedNames = append(confirmedNames, names[res.idx])
+
+			gate.Engage()
 			armCollect()
 		}
 	}
@@ -711,6 +830,8 @@ wait:
 	}
 
 	session := newConnManager(runCtx, readyNames, readyTubes, logger)
+	session.retryGate = gate
+	session.markConfirmed(confirmedNames)
 	ct := &connTransport{
 		session:    session,
 		maxPayload: session.MaxPayload(),
@@ -798,7 +919,13 @@ func (m *Mux) adoptLateStarts(runID uint64, runCtx context.Context, results <-ch
 		if states != nil {
 			if res.ready {
 				states.set(res.idx, status.StateReady)
+				if g := m.gate(); g != nil {
+					g.Engage()
+				}
 			} else {
+				if res.lastErr != "" {
+					states.setError(res.idx, errors.New(res.lastErr))
+				}
 				states.set(res.idx, status.StateConnecting)
 			}
 		}
@@ -811,6 +938,12 @@ func (m *Mux) adoptLateStarts(runID uint64, runCtx context.Context, results <-ch
 			m.logger.Info("bond: late subflow ", names[res.idx], " joined the active pool")
 		}
 	}
+}
+
+func (m *Mux) gate() *retry.Gate {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.retryGate
 }
 
 func (m *Mux) watchInner(runID uint64, runCtx context.Context, inner *tunnel.TunnelMultiplexer) {
@@ -1045,9 +1178,6 @@ func (m *Mux) MultipipeStatus() status.Snapshot {
 			m.everReadyNames[name] = true
 		}
 	}
-	for _, name := range active {
-		m.everReadyNames[name] = true
-	}
 
 	out := status.New(status.ModeBond)
 	ordered := unionNames(names, active)
@@ -1078,6 +1208,9 @@ func (m *Mux) MultipipeStatus() status.Snapshot {
 			entry.TxBytes = snap.SentBytes
 			entry.RxBytes = snap.RecvBytes
 			entry.LastError = snap.LastError
+			if entry.LastError == "" && ok && startErrs != nil && idx < len(startErrs) {
+				entry.LastError = startErrs[idx]
+			}
 			entry.IdleMs = status.IdleMsSince(snap.LastRecv, now)
 			if elapsed > 0 {
 				if d := snap.SentBytes - m.statusTx[name]; d > 0 {

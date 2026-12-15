@@ -65,6 +65,8 @@ const (
 	defaultPingInterval = 5 * time.Second
 	helloRetryInterval  = 500 * time.Millisecond
 
+	helloReadyBudget = 5 * time.Second
+
 	defaultPingTimeout = 45 * time.Second
 	maxOpenRetries     = 2
 
@@ -311,7 +313,7 @@ func (m *TunnelMultiplexer) helloWhenReady(ctx context.Context) {
 		case <-r.Ready():
 		case <-ctx.Done():
 			return
-		case <-time.After(30 * time.Second):
+		case <-time.After(helloReadyBudget):
 
 		}
 	}

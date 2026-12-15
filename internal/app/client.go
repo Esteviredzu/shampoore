@@ -77,6 +77,8 @@ func BuildClient(
 		}
 	}
 	rt.attachIdleTelemetry()
+
+	transport.ResetPools(rt.Transport)
 	return rt, rt.StreamMux, nil
 }
 

@@ -96,7 +96,7 @@ func TestSubscriptionExportsEveryEnabledRoute(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	rec := perform(api.PublicHandler(), http.MethodGet, "/sub/"+user.SubToken, "", nil)
+	rec := perform(api.PublicHandler(), http.MethodGet, "/sub/"+user.SubToken+"?format=json", "", nil)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("subscription = %d: %s", rec.Code, rec.Body.String())
 	}

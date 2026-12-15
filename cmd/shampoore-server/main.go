@@ -89,7 +89,7 @@ func main() {
 		if err != nil {
 			log.Fatalf("load: %v", err)
 		}
-		link, err := app.EncodeURL(s)
+		link, err := app.EncodeBundle([]app.Settings{*s})
 		if err != nil {
 			log.Fatalf("encode: %v", err)
 		}

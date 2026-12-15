@@ -19,7 +19,7 @@ func RegisterClientBuilders() {
 		if err != nil {
 			return nil, err
 		}
-		return buildClient(s, cfg, password, logger, bypass)
+		return buildClient(ctx, s, cfg, password, logger, bypass)
 	})
 }
 
@@ -35,6 +35,6 @@ func RegisterServerBuilders() {
 		if err != nil {
 			return nil, err
 		}
-		return buildServer(s, cfg, password, logger, eff, bypass)
+		return buildServer(ctx, s, cfg, password, logger, eff, bypass)
 	})
 }

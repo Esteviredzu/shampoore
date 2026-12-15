@@ -165,15 +165,86 @@ sudo /opt/shampoore/uninstall.sh --purge
 
 ### CLI-клиент
 
-Клиент принимает JSON-файл или URL формата `shampoore://`.
+Клиент для Linux: режимы `socks` и `tun`, хранение подписок, явные файлы правил.
+Подписки лежат в `~/.config/shampoore/subscriptions.json`
+(переопределяется через `$SHAMPOORE_CONFIG_DIR`).
+
+#### Подписки и запуск
 
 ```bash
-# SOCKS5-прокси, по умолчанию на 127.0.0.1:1080
-shampoore-client -c config.json -m socks5
+# Добавить подписку по ссылке с панели, сжатым бандлом или из stdin
+shampoore-client subscriptions add https://panel.example.com/sub/<token>
+shampoore-client subscriptions add 'shampoore://eJx...' --name home
+curl -s https://panel.example.com/sub/<token> | shampoore-client subscriptions add - --name work
 
-# VPN (TUN)
-sudo shampoore-client -c shampoore://... -m tun
+# Посмотреть доступные маршруты и их номера
+shampoore-client routes
+
+# SOCKS5-прокси на 127.0.0.1:1080 (по умолчанию, без root)
+shampoore-client run -n 1
+
+# Системный VPN (TUN)
+sudo shampoore-client run -n 1 --mode tun
 ```
+
+Если в подписке только один маршрут, `-n` можно опустить. Если подписок
+несколько — выберите нужную через `-s <имя>` или задайте основную командой
+`shampoore-client subscriptions use <имя>`. Без подписки вообще:
+`shampoore-client run -c config.json` или `-c 'shampoore://eJx...'`.
+
+#### Правила: один текстовый файл, одна команда компиляции
+
+В CLI нет встроенных списков правил и нет автоматической загрузки баз: вы
+сами скачиваете `geosite.dat`/`geoip.dat`, пишете текстовый файл и компилируете
+его в `.shrules`.
+
+```bash
+# 1. Скачать базы (нужны только для селекторов geosite:/geoip:)
+wget https://raw.githubusercontent.com/Loyalsoldier/v2ray-rules-dat/release/geosite.dat
+wget https://raw.githubusercontent.com/Loyalsoldier/v2ray-rules-dat/release/geoip.dat
+
+# 2. Написать свои правила
+cat > rules.txt <<'RULES'
+block geosite:category-ads-all
+bypass geoip:ru
+proxy domain:example.com
+bypass 192.168.0.0/16
+RULES
+
+# 3. Скомпилировать: текст + каталоги -> .shrules
+shampoore-client rules compile --in rules.txt --out rules.shrules --catalog .
+
+# 4. Запустить с правилами
+shampoore-client run -n 1 --rules rules.shrules
+```
+
+`--rules` принимает и готовый `.shrules`, и обычный текстовый файл с доменами
+и IP — текст разбирается на месте, без каталогов. Флаг можно повторять:
+
+```bash
+shampoore-client run -n 1 --rules rules.shrules --rules extra-domains.txt
+```
+
+Без `--rules` клиент работает без фильтрации: весь трафик идёт в туннель.
+Синтаксис строк тот же, что в Android-клиенте: `block`/`bypass`/`proxy` плюс
+`geosite:`, `geoip:`, `domain:`, `full:`, `keyword:`, `regexp:` или CIDR.
+
+Проверить, что базы на месте и окружение готово: `shampoore-client doctor`.
+
+#### Основные флаги `run` и диагностика
+
+| Флаг / команда | Назначение |
+| :--- | :--- |
+| `--mode socks\|tun` | Режим работы (`socks` по умолчанию, `tun` для системного VPN) |
+| `--socks-listen <addr:port>` | Адрес локального SOCKS5-прокси (по умолчанию `127.0.0.1:1080`) |
+| `--rules <путь>` | Файл правил `.shrules` или текст (повторяемый, по умолчанию без фильтрации) |
+| `--block-quic` | Блокировать UDP 443 (QUIC), чтобы браузеры шли через TCP |
+| `--no-dns` | Отключить встроенный перехват и резолвинг DNS |
+| `shampoore-client doctor` | Проверить окружение: права, `/dev/net/tun`, базы, подписки |
+| `shampoore-client status` | Показать подписки и маршруты |
+
+Полный список флагов TUN, DoH и логирования: `shampoore-client run -h`.
+
 
 ### Android-клиент
 

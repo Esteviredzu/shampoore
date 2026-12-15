@@ -222,7 +222,7 @@ func TestWarmUpStopsWhenTheRoomIsGone(t *testing.T) {
 
 func TestWarmUpAfterStopIsHarmless(t *testing.T) {
 	p := joinPipe(t)
-	stubPublish(t, func([]byte, int) error { return nil })
+	rec := stubPublish(t, func([]byte, int) error { return nil })
 	if err := p.Start(context.Background()); err != nil {
 		t.Fatalf("start: %v", err)
 	}
@@ -233,9 +233,19 @@ func TestWarmUpAfterStopIsHarmless(t *testing.T) {
 	if err := p.Start(context.Background()); err != nil {
 		t.Fatalf("restart: %v", err)
 	}
+	t.Cleanup(func() { _ = p.Stop(context.Background()) })
 	p.AttachLocal(&lksdk.LocalParticipant{})
-	if got := len(p.outbound); got != 1 {
-		t.Fatalf("queued items after restart = %d, want one fresh probe", got)
+
+	rec.waitFor(t, 1)
+	if !p.Warm() {
+
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) && !p.Warm() {
+			time.Sleep(5 * time.Millisecond)
+		}
+	}
+	if !p.Warm() {
+		t.Fatal("the restarted pipe never reported a warmed-up publisher")
 	}
 }
 

@@ -16,6 +16,7 @@ import (
 	"github.com/Esteviredzu/shampoore/internal/logging"
 	"github.com/Esteviredzu/shampoore/internal/net/utlsdial"
 	"github.com/Esteviredzu/shampoore/internal/netdial"
+	"github.com/Esteviredzu/shampoore/internal/retry"
 	"github.com/Esteviredzu/shampoore/internal/wsshape"
 )
 
@@ -384,9 +385,9 @@ func build(
 		return nil, err
 	}
 	if role == app.RoleServer {
-		return buildServer(s, cfg, logger, eff, bypass)
+		return buildServer(ctx, s, cfg, logger, eff, bypass)
 	}
-	return buildClient(s, cfg, wsURL, logger, bypass)
+	return buildClient(ctx, s, cfg, wsURL, logger, bypass)
 }
 
 func resolveBuild(ctx context.Context, s *app.Settings) (Config, string, []string, error) {
@@ -435,6 +436,7 @@ func resolveBuild(ctx context.Context, s *app.Settings) (Config, string, []strin
 }
 
 func buildClient(
+	ctx context.Context,
 	s *app.Settings,
 	cfg Config,
 	wsURL string,
@@ -442,6 +444,7 @@ func buildClient(
 	bypass []string,
 ) (*app.BuildResult, error) {
 	t := newTransport(cfg, logger)
+	t.SetRetryGate(retry.FromContext(ctx))
 	secured, err := security.WrapClientTransport(t, s.EncryptionPassword, cfg.UserID, logger)
 	if err != nil {
 		return nil, fmt.Errorf("raw_ws: wrap encryption: %w", err)
@@ -459,6 +462,7 @@ func buildClient(
 }
 
 func buildServer(
+	ctx context.Context,
 	s *app.Settings,
 	cfg Config,
 	logger logging.ContextLogger,
@@ -490,6 +494,7 @@ func buildServer(
 	}
 
 	t := newTransport(cfg, logger)
+	t.SetRetryGate(retry.FromContext(ctx))
 	resolver := auth.NewRegistryPasswordResolver(registry, s.EncryptionPassword)
 	secured, err := security.WrapServerTransport(t, security.ServerWrapOptions{
 		Password:         s.EncryptionPassword,

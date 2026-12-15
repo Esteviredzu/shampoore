@@ -480,6 +480,10 @@ func (p *Provisioner) DeployNode(ctx context.Context, node panelstore.Node) (*De
 		return fail(Step{Name: "compose up", Command: upCmd}, err)
 	}
 
+	if err := p.ensureContainersRunning(ctx, remote, sudo, compose, addStep); err != nil {
+		return fail(Step{Name: "verify containers"}, err)
+	}
+
 	for _, step := range rendered.Steps {
 		command := sudo + step.Command
 		out, err = remote.Run(ctx, command)
@@ -571,6 +575,13 @@ func (p *Provisioner) SetNodeRunning(ctx context.Context, node panelstore.Node, 
 	addStep(Step{Name: "compose " + action, Command: cmd, Output: out, Error: errString(err)})
 	if err != nil {
 		return fail(Step{Name: "compose " + action, Command: cmd}, err)
+	}
+
+	if running {
+
+		if err := p.ensureContainersRunning(ctx, remote, sudo, compose, addStep); err != nil {
+			return fail(Step{Name: "verify containers"}, err)
+		}
 	}
 
 	psCmd := compose + " -f /opt/shampoore/docker-compose.yml ps"

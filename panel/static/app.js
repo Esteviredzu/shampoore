@@ -2451,17 +2451,16 @@ async function fleetCopySubscription(id) {
 
 async function fetchUserBundle(user) {
   const res = await api(`/api/users/${encodeURIComponent(user.id)}/bundle`);
-  return JSON.stringify(res, null, 2);
+  return { name: res.name || user.name || user.id, link: res.link || '' };
 }
 
 async function copyOfflineLink(id) {
   const user = fleet.users.find(u => u.id === id);
   if (!user) return;
   try {
-    const bundle = await api(`/api/users/${encodeURIComponent(user.id)}/bundle`);
-    const link = Array.isArray(bundle.links) ? bundle.links[0] : '';
-    if (!link) return toast(t('users.bundleEmpty'), 'error');
-    await copyToClipboard(link);
+    const bundle = await fetchUserBundle(user);
+    if (!bundle.link) return toast(t('users.bundleEmpty'), 'error');
+    await copyToClipboard(bundle.link);
     toast(t('toast.copied'), 'success');
   } catch (e) { toast(e.message, 'error'); }
 }
@@ -2470,25 +2469,16 @@ function bundleFileName(user) {
   const base = String(user.name || user.id || 'shampoore')
     .replace(/[^a-zA-Z0-9._-]+/g, '-')
     .replace(/^-+|-+$/g, '');
-  return `shampoore-${base || 'user'}.json`;
-}
-
-async function copyUserBundle(id) {
-  const user = fleet.users.find(u => u.id === id);
-  if (!user) return;
-  try {
-    const json = await fetchUserBundle(user);
-    await copyToClipboard(json);
-    toast(t('users.bundleCopied'), 'success');
-  } catch (e) { toast(e.message, 'error'); }
+  return `shampoore-${base || 'user'}.txt`;
 }
 
 async function downloadUserBundle(id) {
   const user = fleet.users.find(u => u.id === id);
   if (!user) return;
   try {
-    const json = await fetchUserBundle(user);
-    const blob = new Blob([json], { type: 'application/json' });
+    const bundle = await fetchUserBundle(user);
+    if (!bundle.link) return toast(t('users.bundleEmpty'), 'error');
+    const blob = new Blob([bundle.link + '\n'], { type: 'text/plain;charset=utf-8' });
     const objectURL = URL.createObjectURL(blob);
     const link = document.createElement('a');
     link.href = objectURL;
@@ -2553,9 +2543,6 @@ function openSubscriptionDialog(id) {
       <p class="hint hidden" id="user-bundle-empty">${esc(t('users.bundleEmpty'))}</p>
       <div class="sub-section__actions">
         <button class="btn btn--tonal btn--compact" type="button" onclick="copyOfflineLink('${escAttr(user.id)}')">
-          <span class="material-symbols-rounded">link</span>${esc(t('users.copyLink'))}
-        </button>
-        <button class="btn btn--tonal btn--compact" type="button" onclick="copyUserBundle('${escAttr(user.id)}')">
           <span class="material-symbols-rounded">content_copy</span>${esc(t('users.copyJson'))}
         </button>
         <button class="btn btn--filled btn--compact" type="button" onclick="downloadUserBundle('${escAttr(user.id)}')">
@@ -2564,18 +2551,17 @@ function openSubscriptionDialog(id) {
       </div>
     </section>`;
   dialog.setBody(`${networkBlock}${offlineBlock}`);
+  // The network block is self-contained: its QR always carries the HTTPS
+  // subscription URL, never the offline bundle. Scanning it subscribes the
+  // device to the live feed, so later route changes reach it automatically.
   if (showNetwork) renderQR(document.getElementById('user-qr'), url);
   const bundleEl = document.getElementById('user-bundle');
-  if (!bundleEl) return dialog;
-  fetchUserBundle(user).then(json => {
-    bundleEl.value = json;
+  fetchUserBundle(user).then(bundle => {
+    if (bundleEl) bundleEl.value = bundle.link;
     const emptyEl = document.getElementById('user-bundle-empty');
-    try {
-      const parsed = JSON.parse(json);
-      if (emptyEl && (!parsed.links || !parsed.links.length)) emptyEl.classList.remove('hidden');
-    } catch { /* keep the raw text */ }
+    if (emptyEl && !bundle.link) emptyEl.classList.remove('hidden');
   }).catch(e => {
-    bundleEl.value = e.message;
+    if (bundleEl) bundleEl.value = e.message;
     toast(e.message, 'error');
   });
   return dialog;

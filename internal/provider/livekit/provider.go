@@ -19,6 +19,7 @@ import (
 	"github.com/Esteviredzu/shampoore/internal/logging"
 	"github.com/Esteviredzu/shampoore/internal/names"
 	"github.com/Esteviredzu/shampoore/internal/netdial"
+	"github.com/Esteviredzu/shampoore/internal/retry"
 	"github.com/Esteviredzu/shampoore/internal/transport"
 )
 
@@ -28,7 +29,8 @@ const (
 	joinTimeout = connectTimeout + 10*time.Second
 
 	reconnectBaseDelay = 500 * time.Millisecond
-	reconnectMaxDelay  = 2 * time.Second
+
+	reconnectMaxDelay = 15 * time.Second
 
 	resolveAllTimeout = 5 * time.Second
 )
@@ -56,8 +58,15 @@ type roomConnectOptions struct {
 }
 
 func defaultRoomConnectOptions() roomConnectOptions {
+	return chooseRoomConnectOptions(connectTimeout)
+}
+
+func chooseRoomConnectOptions(timeout time.Duration) roomConnectOptions {
+	if timeout <= 0 {
+		timeout = connectTimeout
+	}
 	return roomConnectOptions{
-		Timeout:            connectTimeout,
+		Timeout:            timeout,
 		ICETransportPolicy: iceTransportPolicy,
 		ProxyDialer:        iceProxyDialer(),
 	}
@@ -103,6 +112,13 @@ type Provider struct {
 	connectedOnce atomic.Bool
 
 	relayOnly atomic.Bool
+
+	startAttempt atomic.Int32
+	joinMu       sync.Mutex
+	joinCancel   context.CancelFunc
+
+	retryGate *retry.Gate
+	retryKey  string
 }
 
 func NewProvider(
@@ -131,6 +147,8 @@ func NewProvider(
 	}
 
 	p.relayOnly.Store(true)
+	p.retryGate = retry.FromContext(ctx)
+	p.retryKey = "livekit/" + sanitizeRoomKey(cfg.Room)
 	p.ctx, p.cancel = context.WithCancel(ctx)
 
 	if err := p.start(ctx); err != nil {
@@ -162,27 +180,63 @@ func (p *Provider) connectLoop() {
 		if p.stopped.Load() || p.ctx.Err() != nil {
 			return
 		}
-		if err := p.connect(); err != nil {
+		attempt := int(p.startAttempt.Load())
+		release, waited, waitErr := p.retryGate.Acquire(p.ctx, p.retryKey)
+		if waitErr != nil {
+			return
+		}
+		if p.logger != nil && waited > time.Second {
+			p.logger.Debug("livekit: join waited ", waited, " in the retry queue")
+		}
+		err := p.connect()
+		release(err)
+		if err != nil {
 			if p.logger != nil {
 				p.logger.Warn("livekit: connect: ", err)
 			}
-			timer := time.NewTimer(delay)
+			if pipe := p.Pipe(); pipe != nil {
+				pipe.SetLastError(err)
+			}
+			p.startAttempt.Store(int32(attempt + 1))
+
+			wait := delay
+			if fast, ok := transport.FastRetry(attempt); ok && !p.connectedOnce.Load() {
+				wait = fast
+			}
+			timer := time.NewTimer(wait)
 			select {
 			case <-timer.C:
+			case <-p.disconnected:
+
+				timer.Stop()
 			case <-p.ctx.Done():
 				timer.Stop()
 				return
 			}
-			if delay *= 2; delay > reconnectMaxDelay {
-				delay = reconnectMaxDelay
+			if wait == delay {
+				if delay *= 2; delay > reconnectMaxDelay {
+					delay = reconnectMaxDelay
+				}
 			}
 			continue
 		}
+		p.startAttempt.Store(0)
 		p.connectedOnce.Store(true)
+
+		p.retryGate.Engage()
+		p.retryGate.Stable(p.retryKey)
 		p.wg.Add(1)
 		go p.supervise()
 		return
 	}
+}
+
+func sanitizeRoomKey(room string) string {
+	part := sanitizeRoomPart(room)
+	if part == "" {
+		return "default"
+	}
+	return part
 }
 
 func (p *Provider) Ready() <-chan struct{} {
@@ -201,7 +255,7 @@ func (p *Provider) connect() error {
 		return err
 	}
 
-	opts := defaultRoomConnectOptions()
+	opts := chooseRoomConnectOptions(transport.AttemptTimeout(int(p.startAttempt.Load()), connectTimeout))
 
 	if p.relayOnly.Load() {
 		opts.ICETransportPolicy = webrtc.ICETransportPolicyRelay
@@ -292,9 +346,19 @@ func (p *Provider) connect() error {
 
 	room := lksdk.NewRoom(cb)
 
-	ctx, cancel := context.WithTimeout(p.ctx, joinTimeout)
+	joinBudget := joinTimeout
+	if opts.Timeout+10*time.Second < joinBudget {
+		joinBudget = opts.Timeout + 10*time.Second
+	}
+	ctx, cancel := context.WithTimeout(p.ctx, joinBudget)
+	p.joinMu.Lock()
+	p.joinCancel = cancel
+	p.joinMu.Unlock()
 	err = room.JoinWithContextAndToken(ctx, signalURL, token, opts.options()...)
 	cancel()
+	p.joinMu.Lock()
+	p.joinCancel = nil
+	p.joinMu.Unlock()
 	if err != nil {
 		return fmt.Errorf("livekit: connect: %w", err)
 	}
@@ -486,14 +550,27 @@ func (p *Provider) supervise() {
 				return
 			}
 
-			if err := p.connect(); err != nil {
-				p.logger.Warn("livekit: reconnect failed: ", err)
+			release, waited, waitErr := p.retryGate.Acquire(p.ctx, p.retryKey)
+			if waitErr != nil {
+				return
+			}
+			if p.logger != nil && waited > time.Second {
+				p.logger.Debug("livekit: reconnect waited ", waited, " in the retry queue")
+			}
+			connectErr := p.connect()
+			release(connectErr)
+			if connectErr != nil {
+				p.logger.Warn("livekit: reconnect failed: ", connectErr)
+				if pipe := p.Pipe(); pipe != nil {
+					pipe.SetLastError(connectErr)
+				}
 				delay *= 2
 				if delay > reconnectMaxDelay {
 					delay = reconnectMaxDelay
 				}
 				continue
 			}
+			p.retryGate.Stable(p.retryKey)
 			p.logger.Info("livekit: reconnected")
 			break
 		}
@@ -525,15 +602,31 @@ func (p *Provider) NotifyNetworkChanged() {
 	if p.stopped.Load() {
 		return
 	}
+
+	p.startAttempt.Store(0)
+
+	p.retryGate.Poke()
+	p.joinMu.Lock()
+	cancel := p.joinCancel
+	p.joinMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
 	p.roomMu.Lock()
 	busy := p.closing || p.room == nil
 	p.roomMu.Unlock()
 	if busy {
 
+		select {
+		case p.disconnected <- struct{}{}:
+		default:
+		}
 		return
 	}
 	p.signalDisconnected()
 }
+
+func (p *Provider) ResetPools() {}
 
 func (p *Provider) Start(ctx context.Context) error { return p.start(ctx) }
 

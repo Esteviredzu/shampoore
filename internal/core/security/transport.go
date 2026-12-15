@@ -41,6 +41,10 @@ func (p *transportPipe) NotifyNetworkChanged() {
 	}
 }
 
+func (p *transportPipe) ResetPools() {
+	transport.ResetPools(p.t)
+}
+
 func (p *transportPipe) OnPeerSilent() bool {
 	if n, ok := p.t.(interface{ OnPeerSilent() bool }); ok {
 		return n.OnPeerSilent()
@@ -52,6 +56,21 @@ func (p *transportPipe) SetIdleController(c *idle.Controller) {
 	if n, ok := p.t.(interface{ SetIdleController(*idle.Controller) }); ok {
 		n.SetIdleController(c)
 	}
+}
+
+func (p *transportPipe) LastError() string {
+	if p == nil || p.t == nil {
+		return ""
+	}
+	if e, ok := p.t.(interface{ LastError() string }); ok {
+		return e.LastError()
+	}
+	if e, ok := p.t.(interface{ LastError() error }); ok {
+		if err := e.LastError(); err != nil {
+			return err.Error()
+		}
+	}
+	return ""
 }
 
 type secureTransport struct {
@@ -104,6 +123,10 @@ func (t *secureTransport) NotifyNetworkChanged() {
 	}
 }
 
+func (t *secureTransport) ResetPools() {
+	transport.ResetPools(t.inner)
+}
+
 func (t *secureTransport) Ready() <-chan struct{} {
 	if r, ok := t.inner.(interface{ Ready() <-chan struct{} }); ok {
 		if ch := r.Ready(); ch != nil {
@@ -111,6 +134,21 @@ func (t *secureTransport) Ready() <-chan struct{} {
 		}
 	}
 	return readyOf(t.pipe)
+}
+
+func (t *secureTransport) LastError() string {
+	if t == nil {
+		return ""
+	}
+	if e, ok := t.inner.(interface{ LastError() string }); ok {
+		if msg := e.LastError(); msg != "" {
+			return msg
+		}
+	}
+	if e, ok := t.pipe.(interface{ LastError() string }); ok {
+		return e.LastError()
+	}
+	return ""
 }
 
 func (t *secureTransport) OnPeerSilent() bool {

@@ -41,7 +41,10 @@ var (
 	recvOverflowWait = 5 * time.Second
 	recvOverflowTick = 10 * time.Millisecond
 
-	publishRetryBackoff = 250 * time.Millisecond
+	publishRetryBackoff    = 250 * time.Millisecond
+	publishRetryMaxBackoff = 5 * time.Second
+
+	publishRetryJitterFrac = 0.5
 
 	warmRetryWindow = publishTimeout
 )
@@ -129,6 +132,9 @@ type Pipe struct {
 	resetMu   sync.Mutex
 	lastReset time.Time
 
+	errMu   sync.Mutex
+	lastErr string
+
 	ready     chan struct{}
 	readyOnce sync.Once
 
@@ -189,6 +195,28 @@ func (p *Pipe) Ready() <-chan struct{} {
 		return nil
 	}
 	return p.ready
+}
+
+func (p *Pipe) SetLastError(err error) {
+	if p == nil {
+		return
+	}
+	msg := ""
+	if err != nil {
+		msg = err.Error()
+	}
+	p.errMu.Lock()
+	p.lastErr = msg
+	p.errMu.Unlock()
+}
+
+func (p *Pipe) LastError() string {
+	if p == nil {
+		return ""
+	}
+	p.errMu.Lock()
+	defer p.errMu.Unlock()
+	return p.lastErr
 }
 
 func (p *Pipe) SetDeadHandler(fn func()) {
@@ -804,6 +832,7 @@ func (p *Pipe) publishItem(ctx context.Context, item outboundItem) {
 	}
 
 	deadline := time.Now().Add(budget)
+	delay := publishRetryBackoff
 	for {
 		err := p.publishOnce(ctx, local, payload, opts)
 		if err == nil {
@@ -825,13 +854,35 @@ func (p *Pipe) publishItem(ctx context.Context, item outboundItem) {
 			return
 		}
 		select {
-		case <-time.After(publishRetryBackoff):
+		case <-time.After(publishRetryDelay(delay)):
 		case <-ctx.Done():
 			return
 		case <-p.closed:
 			return
 		}
+		delay = nextPublishRetryDelay(delay)
 	}
+}
+
+func nextPublishRetryDelay(current time.Duration) time.Duration {
+	if current <= 0 {
+		current = publishRetryBackoff
+	}
+	next := current * 2
+	if next < current || (publishRetryMaxBackoff > 0 && next > publishRetryMaxBackoff) {
+		next = publishRetryMaxBackoff
+	}
+	return next
+}
+
+func publishRetryDelay(delay time.Duration) time.Duration {
+	if delay <= 0 {
+		return 0
+	}
+	if publishRetryJitterFrac > 0 {
+		delay += time.Duration(float64(delay) * publishRetryJitterFrac * mrand.Float64())
+	}
+	return delay
 }
 
 func (p *Pipe) ctxErr() error {
@@ -882,6 +933,7 @@ func (p *Pipe) warmPublisher(ctx context.Context) error {
 	}
 
 	deadline := time.Now().Add(warmRetryWindow)
+	delay := publishRetryBackoff
 	for {
 		err := p.publishOnce(ctx, local, p.nextHeartbeatPayload(), opts)
 		if err == nil {
@@ -894,12 +946,13 @@ func (p *Pipe) warmPublisher(ctx context.Context) error {
 			return err
 		}
 		select {
-		case <-time.After(publishRetryBackoff):
+		case <-time.After(publishRetryDelay(delay)):
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-p.closed:
 			return io.EOF
 		}
+		delay = nextPublishRetryDelay(delay)
 	}
 }
 

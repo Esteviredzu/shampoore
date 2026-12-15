@@ -8,6 +8,8 @@ import (
 	"github.com/Esteviredzu/shampoore/internal/auth"
 	"github.com/Esteviredzu/shampoore/internal/idle"
 	"github.com/Esteviredzu/shampoore/internal/multiplexing"
+	"github.com/Esteviredzu/shampoore/internal/net/utlsdial"
+	"github.com/Esteviredzu/shampoore/internal/retry"
 	"github.com/Esteviredzu/shampoore/internal/transport"
 )
 
@@ -33,6 +35,8 @@ type Runtime struct {
 	SessionServer SessionServer
 
 	Idle *idle.Controller
+
+	RetryGate *retry.Gate
 
 	mu      sync.Mutex
 	started bool
@@ -127,6 +131,9 @@ func (r *Runtime) Stop(ctx context.Context) error {
 	started := r.started
 	r.started = false
 	r.StopIdleSampling()
+	if r.RetryGate != nil {
+		r.RetryGate.Disengage()
+	}
 
 	idle.Uninstall(r.Idle)
 
@@ -151,6 +158,12 @@ func (r *Runtime) NotifyNetworkChanged() {
 	if r == nil {
 		return
 	}
+
+	transport.ResetPools(r.Transport)
+
+	utlsdial.ResetEndpointBreaker()
+
+	r.RetryGate.Poke()
 	if n, ok := r.Provider.(interface{ NotifyNetworkChanged() }); ok {
 		n.NotifyNetworkChanged()
 	}

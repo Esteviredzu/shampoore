@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"net/netip"
 	"os"
@@ -228,6 +229,93 @@ func textPreference(ext string) int {
 		return 2
 	}
 	return 3
+}
+
+func (f *Filter) LoadFiles(paths []string) error {
+	f.loadMu.Lock()
+	defer f.loadMu.Unlock()
+
+	rules := make([]RuleSet, 0, len(paths))
+	sources := make(map[string]profileSources, len(paths))
+	enabled := make(map[string]bool, len(paths))
+	used := make(map[string]bool, len(paths))
+
+	for _, raw := range paths {
+		path := strings.TrimSpace(raw)
+		if path == "" {
+			continue
+		}
+		name := uniqueRuleName(path, used)
+		used[name] = true
+
+		var (
+			set RuleSet
+			src profileSources
+			err error
+		)
+		if looksLikeArtifact(path) {
+			set, src, err = loadProfile(name, "", path, f.action)
+		} else {
+			set, src, err = loadProfile(name, path, "", f.action)
+		}
+		if err != nil {
+			return fmt.Errorf("%s: %w", path, err)
+		}
+		set.Enabled = true
+		rules = append(rules, set)
+		sources[name] = src
+		enabled[name] = true
+	}
+
+	compiled, err := compileProfiles(rules, sources, f.action)
+	if err != nil {
+		return err
+	}
+
+	snap := &ruleSnapshot{
+		rules:    rules,
+		enabled:  enabled,
+		compiled: compiled,
+	}
+	for _, cp := range compiled {
+		if !enabled[cp.name] || cp.profile == nil {
+			continue
+		}
+		snap.active = snap.active || cp.profile.Active()
+		snap.hasDomain = snap.hasDomain || cp.profile.HasDomainRules()
+	}
+
+	f.mu.Lock()
+	f.version++
+	snap.version = f.version
+	f.snap.Store(snap)
+	f.mu.Unlock()
+	return nil
+}
+
+func uniqueRuleName(path string, used map[string]bool) string {
+	base := strings.TrimSuffix(filepath.Base(path), filepath.Ext(path))
+	if base == "" || base == "." {
+		base = "rules"
+	}
+	name := base
+	for i := 2; used[name]; i++ {
+		name = fmt.Sprintf("%s#%d", base, i)
+	}
+	return name
+}
+
+func looksLikeArtifact(path string) bool {
+	file, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	defer file.Close()
+	var magic [4]byte
+	if _, err := io.ReadFull(file, magic[:]); err != nil {
+		return false
+	}
+	return string(magic[:]) == "SHRL"
 }
 
 type profileSources struct {

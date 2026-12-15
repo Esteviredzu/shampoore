@@ -47,7 +47,7 @@ func TestUserKeyIsExposedAndRotated(t *testing.T) {
 	if _, err := store.UpdateSettings(ctx, pubSettings); err != nil {
 		t.Fatalf("enable subscriptions: %v", err)
 	}
-	rec := perform(api.PublicHandler(), http.MethodGet, "/sub/"+user.SubToken, "", nil)
+	rec := perform(api.PublicHandler(), http.MethodGet, "/sub/"+user.SubToken+"?format=json", "", nil)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("subscription = %d: %s", rec.Code, rec.Body.String())
 	}

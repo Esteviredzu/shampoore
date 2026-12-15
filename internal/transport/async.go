@@ -111,6 +111,29 @@ func (a *AsyncStart) ReadyError() error {
 	return a.err
 }
 
+func (a *AsyncStart) LastError() string {
+	if a == nil {
+		return ""
+	}
+	a.mu.Lock()
+	err := a.err
+	a.mu.Unlock()
+	if err != nil {
+		return err.Error()
+	}
+	if a.inner != nil {
+		if e, ok := a.inner.(interface{ LastError() string }); ok {
+			return e.LastError()
+		}
+		if e, ok := a.inner.(interface{ LastError() error }); ok {
+			if err := e.LastError(); err != nil {
+				return err.Error()
+			}
+		}
+	}
+	return ""
+}
+
 func (a *AsyncStart) wait(ctx context.Context) error {
 	if a == nil {
 		return nil
@@ -180,6 +203,13 @@ func (a *AsyncStart) NotifyNetworkChanged() {
 	if v, ok := a.inner.(interface{ NotifyNetworkChanged() }); ok {
 		v.NotifyNetworkChanged()
 	}
+}
+
+func (a *AsyncStart) ResetPools() {
+	if a == nil {
+		return
+	}
+	ResetPools(a.inner)
 }
 
 func (a *AsyncStart) OnPeerSilent() bool {

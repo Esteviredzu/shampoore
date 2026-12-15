@@ -369,7 +369,31 @@ func (p *SecurePipe) NotifyNetworkChanged() {
 	}
 }
 
+func (p *SecurePipe) ResetPools() {
+	if p == nil {
+		return
+	}
+	if r, ok := p.inner.(transport.PoolResetter); ok {
+		r.ResetPools()
+	}
+}
+
 func (p *SecurePipe) Ready() <-chan struct{} { return readyOf(p.inner) }
+
+func (p *SecurePipe) LastError() string {
+	if p == nil || p.inner == nil {
+		return ""
+	}
+	if e, ok := p.inner.(interface{ LastError() string }); ok {
+		return e.LastError()
+	}
+	if e, ok := p.inner.(interface{ LastError() error }); ok {
+		if err := e.LastError(); err != nil {
+			return err.Error()
+		}
+	}
+	return ""
+}
 
 func (p *SecurePipe) SetIdleController(c *idle.Controller) {
 	if n, ok := p.inner.(interface{ SetIdleController(*idle.Controller) }); ok {

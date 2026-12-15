@@ -17,6 +17,7 @@ import (
 	"github.com/Esteviredzu/shampoore/internal/logging"
 	"github.com/Esteviredzu/shampoore/internal/net/utlsdial"
 	"github.com/Esteviredzu/shampoore/internal/netdial"
+	"github.com/Esteviredzu/shampoore/internal/retry"
 	"github.com/Esteviredzu/shampoore/internal/transport"
 )
 
@@ -164,6 +165,7 @@ func resolveBuild(ctx context.Context, s *app.Settings, logger logging.ContextLo
 }
 
 func buildClient(
+	ctx context.Context,
 	s *app.Settings,
 	cfg Config,
 	password string,
@@ -174,6 +176,7 @@ func buildClient(
 	if err != nil {
 		return nil, err
 	}
+	pipe.SetRetryGate(retry.FromContext(ctx))
 	secured, err := wrapEncryptionForUser(pipe, password, app.RoleClient, cfg.UserID, logger)
 	if err != nil {
 		return nil, fmt.Errorf("silo: wrap encryption: %w", err)
@@ -191,6 +194,7 @@ func buildClient(
 }
 
 func buildServer(
+	ctx context.Context,
 	s *app.Settings,
 	cfg Config,
 	password string,
@@ -225,6 +229,7 @@ func buildServer(
 	if err != nil {
 		return nil, err
 	}
+	pipe.SetRetryGate(retry.FromContext(ctx))
 	secured, err := wrapEncryptionForUser(pipe, password, app.RoleServer, cfg.UserID, logger)
 	if err != nil {
 		return nil, fmt.Errorf("silo: wrap encryption: %w", err)

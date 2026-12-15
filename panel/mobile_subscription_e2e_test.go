@@ -42,7 +42,7 @@ func freeLocalPort(t *testing.T) int {
 
 func subscriptionBody(t *testing.T, api *API, user panelstore.User) []byte {
 	t.Helper()
-	rec := perform(api.PublicHandler(), http.MethodGet, "/sub/"+user.SubToken, "", nil)
+	rec := perform(api.PublicHandler(), http.MethodGet, "/sub/"+user.SubToken+"?format=json", "", nil)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("subscription = %d: %s", rec.Code, rec.Body.String())
 	}
@@ -60,7 +60,7 @@ func mobileLinkFor(t *testing.T, api *API, user panelstore.User, kind, name stri
 		if link == "" {
 			continue
 		}
-		parsed, err := app.ParseURL(link)
+		parsed, err := app.ParseSource(link)
 		if err != nil {
 			t.Fatalf("parse generated link: %v", err)
 		}
@@ -92,7 +92,7 @@ func mobileEcho(t *testing.T, link, label string) {
 	t.Helper()
 	waitMobileIdle(t)
 	proxyPort := freeLocalPort(t)
-	parsed, err := app.ParseURL(link)
+	parsed, err := app.ParseSource(link)
 	if err != nil {
 		t.Fatalf("%s: parse link: %v", label, err)
 	}
@@ -100,7 +100,7 @@ func mobileEcho(t *testing.T, link, label string) {
 		parsed.Advanced = app.NewValues()
 	}
 	parsed.Advanced["socks5_listen"] = fmt.Sprintf("127.0.0.1:%d", proxyPort)
-	startLink, err := app.EncodeURL(parsed)
+	startLink, err := app.EncodeBundleLink(parsed)
 	if err != nil {
 		t.Fatalf("%s: encode start link: %v", label, err)
 	}
