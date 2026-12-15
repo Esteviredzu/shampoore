@@ -11,10 +11,12 @@ import (
 const DefaultStatsCacheTTL = 750 * time.Millisecond
 
 type Snapshot struct {
-	NetworkSent  int64     `json:"network_sent"`
-	NetworkRecv  int64     `json:"network_recv"`
-	UsefulSent   int64     `json:"useful_sent"`
-	UsefulRecv   int64     `json:"useful_recv"`
+	NetworkSent int64 `json:"network_sent"`
+	NetworkRecv int64 `json:"network_recv"`
+	UsefulSent  int64 `json:"useful_sent"`
+	UsefulRecv  int64 `json:"useful_recv"`
+
+	UsefulAcked  int64     `json:"useful_acked,omitempty"`
 	FramesSent   int64     `json:"frames_sent"`
 	FramesRecv   int64     `json:"frames_recv"`
 	MessagesSent int64     `json:"messages_sent"`
@@ -24,6 +26,9 @@ type Snapshot struct {
 
 func (s Snapshot) Efficiency() float64 {
 	tu := s.UsefulSent + s.UsefulRecv
+	if s.UsefulAcked > 0 && s.UsefulAcked <= s.UsefulSent {
+		tu = s.UsefulAcked + s.UsefulRecv
+	}
 	tw := s.NetworkSent + s.NetworkRecv
 	if tw <= 0 {
 		return 0
@@ -48,6 +53,7 @@ type Counters struct {
 	NetworkRecv  atomic.Int64
 	UsefulSent   atomic.Int64
 	UsefulRecv   atomic.Int64
+	UsefulAcked  atomic.Int64
 	FramesSent   atomic.Int64
 	FramesRecv   atomic.Int64
 	MessagesSent atomic.Int64
@@ -60,6 +66,7 @@ func (c *Counters) Snapshot() Snapshot {
 		NetworkRecv:  c.NetworkRecv.Load(),
 		UsefulSent:   c.UsefulSent.Load(),
 		UsefulRecv:   c.UsefulRecv.Load(),
+		UsefulAcked:  c.UsefulAcked.Load(),
 		FramesSent:   c.FramesSent.Load(),
 		FramesRecv:   c.FramesRecv.Load(),
 		MessagesSent: c.MessagesSent.Load(),
@@ -102,12 +109,19 @@ func (m *RateMeter) Update(s Snapshot) Rates {
 	}
 
 	totalUseful := s.UsefulSent + s.UsefulRecv
+	if s.UsefulAcked > 0 && s.UsefulAcked <= s.UsefulSent {
+		totalUseful = s.UsefulAcked + s.UsefulRecv
+	}
 	totalWire := s.NetworkSent + s.NetworkRecv
 	if totalWire > 0 {
 		r.Efficiency = float64(totalUseful) / float64(totalWire)
 	}
 	if s.NetworkSent > 0 {
-		r.TxEfficiency = float64(s.UsefulSent) / float64(s.NetworkSent)
+		acked := s.UsefulSent
+		if s.UsefulAcked > 0 && s.UsefulAcked <= s.UsefulSent {
+			acked = s.UsefulAcked
+		}
+		r.TxEfficiency = float64(acked) / float64(s.NetworkSent)
 	}
 	if s.NetworkRecv > 0 {
 		r.RxEfficiency = float64(s.UsefulRecv) / float64(s.NetworkRecv)
@@ -281,13 +295,14 @@ func (a *StatsAggregator) snapshot(layers []Layer, wantJSON bool) (AggregatedSta
 }
 
 func (a *StatsAggregator) aggregate(layers []Layer, now time.Time) AggregatedStats {
-	var appSent, appRecv, wireSent, wireRecv int64
+	var appSent, appRecv, appAcked, wireSent, wireRecv int64
 
 	for _, l := range layers {
 		switch l.Kind {
 		case "mux":
 			appSent = l.Snapshot.UsefulSent
 			appRecv = l.Snapshot.UsefulRecv
+			appAcked = l.Snapshot.UsefulAcked
 		case "pipe":
 			wireSent += l.Snapshot.NetworkSent
 			wireRecv += l.Snapshot.NetworkRecv
@@ -299,6 +314,7 @@ func (a *StatsAggregator) aggregate(layers []Layer, now time.Time) AggregatedSta
 		NetworkRecv: wireRecv,
 		UsefulSent:  appSent,
 		UsefulRecv:  appRecv,
+		UsefulAcked: appAcked,
 		Timestamp:   now,
 	}
 

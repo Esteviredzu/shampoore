@@ -276,7 +276,7 @@ func (m *tubeMetrics) bandwidth(now time.Time) (float64, int) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.bwSamples == 0 {
-		return defaultBandwidthBps, 0
+		return 0, 0
 	}
 	window := 2 * time.Second
 	if m.rttSamples > 0 {
@@ -291,13 +291,14 @@ func (m *tubeMetrics) bandwidth(now time.Time) (float64, int) {
 			maxRate = s.rate
 		}
 	}
-	if maxRate > 0 {
-		m.btlBw = maxRate
+	if maxRate <= 0 {
+		return 0, 0
 	}
-	if m.btlBw < minBandwidthBps {
-		return minBandwidthBps, m.bwSamples
+	m.btlBw = maxRate
+	if maxRate < minBandwidthBps {
+		maxRate = minBandwidthBps
 	}
-	return m.btlBw, m.bwSamples
+	return maxRate, m.bwSamples
 }
 
 type subflow struct {
@@ -408,6 +409,19 @@ func (s *scheduler) hasSubflows() bool {
 func (s *scheduler) anyConfirmed() bool {
 	for _, sf := range s.list() {
 		if sf.confirmed.Load() && !s.isDead(sf) {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *scheduler) hasConfirmedOther(except *subflow) bool {
+	now := time.Now().UnixNano()
+	for _, sf := range s.list() {
+		if sf == except || sf.deadUntil.Load() > now {
+			continue
+		}
+		if sf.confirmed.Load() {
 			return true
 		}
 	}
@@ -1015,8 +1029,9 @@ func (s *scheduler) totalBandwidthAndActiveMaxRTT() (totalBW float64, activeMaxR
 		if sf.deadUntil.Load() > nowNs {
 			continue
 		}
+
 		bw, bwSamples := sf.metrics.bandwidth(now)
-		if bwSamples <= 0 {
+		if bwSamples <= 0 || bw <= 0 {
 			continue
 		}
 		measured = true
@@ -1092,23 +1107,32 @@ func starvedSkew(chunkSize int) time.Duration {
 	return interactiveArrivalSkew
 }
 
+func idleSkew(chunkSize int, aggregate bool) time.Duration {
+	if aggregate {
+		return starvedSkew(chunkSize)
+	}
+	return interactiveArrivalSkew
+}
+
 func (s *scheduler) pickDelayAwarePass(subs []*subflow, now time.Time, nowNs int64, chunkSize, maxReorder int, filter scanFilter, excludeUnmeasured bool) *subflow {
 	if chunkSize <= 0 {
 		chunkSize = 1024
 	}
 	type candInfo struct {
-		sf       *subflow
-		arrival  float64
-		bw       float64
-		srtt     time.Duration
-		capped   bool
-		demoted  bool
-		measured bool
+		sf         *subflow
+		arrival    float64
+		bw         float64
+		srtt       time.Duration
+		capped     bool
+		demoted    bool
+		measured   bool
+		unmeasured bool
 	}
 
 	cands := make([]candInfo, 0, len(subs))
 	var totalBW float64
 	minArrival := math.MaxFloat64
+	aggregate := false
 
 	var fastSRTT time.Duration
 	for _, sf := range subs {
@@ -1146,11 +1170,19 @@ func (s *scheduler) pickDelayAwarePass(subs []*subflow, now time.Time, nowNs int
 			continue
 		}
 		bw, bwSamples := sf.metrics.bandwidth(now)
+
+		unmeasured := bwSamples == 0 || bw <= 0
+		if unmeasured {
+			bw = defaultBandwidthBps
+		}
 		totalBW += bw
 
 		queued := sf.queuedBytes.Load()
 		inflight := sf.inflightBytes.Load()
 		totalOutstanding := queued + inflight
+		if totalOutstanding > 0 {
+			aggregate = true
+		}
 
 		capped := false
 		minCap := float64(minInflightChunks * chunkSize)
@@ -1207,13 +1239,14 @@ func (s *scheduler) pickDelayAwarePass(subs []*subflow, now time.Time, nowNs int
 		}
 
 		cands = append(cands, candInfo{
-			sf:       sf,
-			arrival:  arrival,
-			bw:       bw,
-			srtt:     srtt,
-			capped:   capped,
-			demoted:  demoted,
-			measured: rttSamples > 0,
+			sf:         sf,
+			arrival:    arrival,
+			bw:         bw,
+			srtt:       srtt,
+			capped:     capped,
+			demoted:    demoted,
+			measured:   rttSamples > 0,
+			unmeasured: unmeasured,
 		})
 	}
 
@@ -1247,6 +1280,27 @@ func (s *scheduler) pickDelayAwarePass(subs []*subflow, now time.Time, nowNs int
 	}
 
 	cursorStart := int(s.cursor.Add(1)-1) % len(cands)
+
+	if !aggregate {
+		measured := false
+		for _, c := range cands {
+			if !c.capped && !c.demoted && !c.unmeasured {
+				measured = true
+				break
+			}
+		}
+		if measured {
+			filtered := cands[:0]
+			for _, c := range cands {
+				if c.unmeasured && !c.capped && !c.demoted {
+					continue
+				}
+				filtered = append(filtered, c)
+			}
+			cands = filtered
+		}
+	}
+
 	if fastestOpen {
 		var starved *candInfo
 		for offset := 0; offset < len(cands); offset++ {
@@ -1257,7 +1311,7 @@ func (s *scheduler) pickDelayAwarePass(subs []*subflow, now time.Time, nowNs int
 			if c.arrival <= minArrival+1e-6 {
 				continue
 			}
-			if c.arrival-minArrival > starvedSkew(chunkSize).Seconds() {
+			if c.arrival-minArrival > idleSkew(chunkSize, aggregate).Seconds() {
 				continue
 			}
 			if c.sf.queuedBytes.Load() > 0 || c.sf.inflightBytes.Load() > 0 {
@@ -1286,7 +1340,7 @@ func (s *scheduler) pickDelayAwarePass(subs []*subflow, now time.Time, nowNs int
 		skew := slowArrivalSkew.Seconds()
 		idleTube := c.sf.queuedBytes.Load() == 0 && c.sf.inflightBytes.Load() < int64(minInflightChunks*chunkSize)
 		if idleTube {
-			skew = starvedSkew(chunkSize).Seconds()
+			skew = idleSkew(chunkSize, aggregate).Seconds()
 		}
 		if fastestOpen && deltaT > skew {
 			continue
@@ -1402,6 +1456,10 @@ func (s *scheduler) pickFastestFittingLive(chunkSize int) *subflow {
 			bw, bwSamples := sf.metrics.bandwidth(now)
 			if pass == 0 && samples == 0 && bwSamples == 0 {
 				continue
+			}
+
+			if bwSamples == 0 || bw <= 0 {
+				bw = defaultBandwidthBps
 			}
 
 			arrival := s.arrivalEstimate(sf, srtt, bw, chunkSize)

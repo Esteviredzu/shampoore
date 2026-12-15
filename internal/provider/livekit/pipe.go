@@ -70,6 +70,10 @@ var (
 	pipeHeartbeatInterval = 3 * time.Second
 	pipeHeartbeatTimeout  = 20 * time.Second
 
+	heartbeatPublishTimeout = 5 * time.Second
+
+	noPeerPublishBudget = 5 * time.Second
+
 	idleHeartbeatInterval     = 30 * time.Second
 	deepIdleHeartbeatInterval = 60 * time.Second
 )
@@ -271,6 +275,10 @@ func (p *Pipe) PeerLeft() {
 }
 
 func (p *Pipe) DrainOutbound() int {
+	return p.drainOutbound(true)
+}
+
+func (p *Pipe) drainOutbound(keepProbes bool) int {
 	if p == nil {
 		return 0
 	}
@@ -281,7 +289,7 @@ func (p *Pipe) DrainOutbound() int {
 		case item := <-p.outbound:
 			p.outboundBytes.Add(-int64(len(item.data)))
 			switch {
-			case item.warm:
+			case item.warm && keepProbes:
 				probes = append(probes, item)
 			case !item.heartbeat:
 				dropped++
@@ -345,6 +353,17 @@ func (p *Pipe) UpdateLocal(l *lksdk.LocalParticipant) {
 	if l != nil {
 		p.readyOnce.Do(func() { close(p.ready) })
 	}
+}
+
+func (p *Pipe) DetachLocal() {
+	if p == nil {
+		return
+	}
+	p.localMu.Lock()
+	p.local = nil
+	p.localMu.Unlock()
+	p.warmOK.Store(false)
+	p.warmGen.Add(1)
 }
 
 func (p *Pipe) AttachLocal(l *lksdk.LocalParticipant) {
@@ -732,11 +751,12 @@ func (p *Pipe) publishWorker(ctx context.Context) {
 }
 
 func (p *Pipe) publishItem(ctx context.Context, item outboundItem) {
-	if item.heartbeat {
+	if p.isClosed() || p.ctxErr() != nil {
 
-		if !p.heartbeatReady() {
-			return
+		if !item.heartbeat && !item.warm {
+			p.dropped.Add(1)
 		}
+		return
 	}
 
 	if item.warm {
@@ -752,49 +772,56 @@ func (p *Pipe) publishItem(ctx context.Context, item outboundItem) {
 		return
 	}
 
-	payload := item.data
 	if item.heartbeat {
-		payload = p.nextHeartbeatPayload()
+		if !p.heartbeatReady() {
+			return
+		}
+		p.publishStream(ctx, item)
+		return
 	}
 
 	p.localMu.RLock()
 	local := p.local
 	p.localMu.RUnlock()
 	if local == nil {
-
-		if !item.heartbeat {
-			p.dropped.Add(1)
-		}
+		p.dropped.Add(1)
 		return
 	}
-
+	payload := item.data
 	opts := []lksdk.DataPublishOption{
 		lksdk.WithDataPublishReliable(true),
 		lksdk.WithDataPublishTopic(p.topic),
 	}
-	if rid := p.GetRemoteID(); rid != "" {
+
+	remotePresent := p.peerPresent.Load()
+	if rid := p.GetRemoteID(); rid != "" && remotePresent {
 		opts = append(opts, lksdk.WithDataPublishDestination([]string{rid}))
 	}
 
-	deadline := time.Now().Add(publishRetryWindow)
+	budget := publishRetryWindow
+	if !remotePresent || p.GetRemoteID() == "" {
+		budget = noPeerPublishBudget
+	}
+
+	deadline := time.Now().Add(budget)
 	for {
 		err := p.publishOnce(ctx, local, payload, opts)
 		if err == nil {
 
-			if !item.heartbeat {
-				p.notePublished(len(item.data))
-			}
+			p.notePublished(len(payload))
 			return
 		}
 		if errors.Is(err, context.Canceled) || errors.Is(err, io.EOF) {
 			return
 		}
+		if p.isClosed() || p.ctxErr() != nil {
+			p.dropped.Add(1)
+			return
+		}
 		if !retryablePublishError(err) || !p.roomIsConnected() || time.Now().After(deadline) {
 			p.reportPublishError(err)
 
-			if !item.heartbeat {
-				p.SignalReset(fmt.Errorf("%w: livekit: publish failed: %v", transport.ErrTransportReset, err))
-			}
+			p.SignalReset(fmt.Errorf("%w: livekit: publish failed: %v", transport.ErrTransportReset, err))
 			return
 		}
 		select {
@@ -805,6 +832,33 @@ func (p *Pipe) publishItem(ctx context.Context, item outboundItem) {
 			return
 		}
 	}
+}
+
+func (p *Pipe) ctxErr() error {
+	p.ctxMu.Lock()
+	ctx := p.ctx
+	p.ctxMu.Unlock()
+	if ctx == nil {
+		return nil
+	}
+	return ctx.Err()
+}
+
+func (p *Pipe) publishStream(ctx context.Context, item outboundItem) {
+	p.localMu.RLock()
+	local := p.local
+	p.localMu.RUnlock()
+	if local == nil {
+		return
+	}
+
+	opts := []lksdk.DataPublishOption{
+		lksdk.WithDataPublishReliable(true),
+		lksdk.WithDataPublishTopic(p.topic),
+	}
+	payload := p.nextHeartbeatPayload()
+
+	_ = p.publishOnceTimeout(ctx, local, payload, opts, heartbeatPublishTimeout)
 }
 
 func (p *Pipe) nextHeartbeatPayload() []byte {
@@ -850,21 +904,28 @@ func (p *Pipe) warmPublisher(ctx context.Context) error {
 }
 
 func (p *Pipe) publishOnce(ctx context.Context, local *lksdk.LocalParticipant, data []byte, opts []lksdk.DataPublishOption) error {
+	return p.publishOnceTimeout(ctx, local, data, opts, publishTimeout)
+}
+
+func (p *Pipe) publishOnceTimeout(ctx context.Context, local *lksdk.LocalParticipant, data []byte, opts []lksdk.DataPublishOption, timeout time.Duration) error {
 	if ctx == nil {
 		ctx = context.Background()
+	}
+	if timeout <= 0 {
+		timeout = publishTimeout
 	}
 	errCh := make(chan error, 1)
 	fn := currentPublishFunc()
 	go func() {
 		errCh <- fn(local, data, opts...)
 	}()
-	timer := time.NewTimer(publishTimeout)
+	timer := time.NewTimer(timeout)
 	defer timer.Stop()
 	select {
 	case err := <-errCh:
 		return err
 	case <-timer.C:
-		return fmt.Errorf("livekit: publish timed out after %s", publishTimeout)
+		return fmt.Errorf("livekit: publish timed out after %s", timeout)
 	case <-ctx.Done():
 		return ctx.Err()
 	case <-p.closed:
@@ -928,6 +989,8 @@ func (p *Pipe) Stop(_ context.Context) error {
 	if wasStarted {
 		p.wg.Wait()
 	}
+
+	p.drainOutbound(false)
 	return nil
 }
 

@@ -4,6 +4,8 @@ import (
 	"context"
 	"testing"
 	"time"
+
+	"github.com/livekit/server-sdk-go/v2"
 )
 
 type nopLogger struct{}
@@ -100,5 +102,111 @@ func TestProviderStartAfterStopFails(t *testing.T) {
 	}
 	if err := p.Start(context.Background()); err == nil {
 		t.Fatal("expected start on a stopped provider to fail")
+	}
+}
+
+func TestRoomReconnectKeepsTheSecureSession(t *testing.T) {
+	pipe := newPipe(nil, "topic", "")
+
+	pipe.dataSent.Store(1)
+	pipe.dataRecv.Store(1)
+	pipe.peerPresent.Store(true)
+	pipe.ResetLiveness()
+
+	old := time.Now().Add(-time.Minute).UnixNano()
+	pipe.lastRecv.Store(old)
+
+	p := &Provider{logger: nopLogger{}, pipe: pipe}
+	p.afterReconnect(pipe, true)
+
+	select {
+	case err := <-pipe.resetCh:
+		t.Fatalf("a room reconnect reset the session: %v", err)
+	default:
+	}
+	if got := pipe.lastRecv.Load(); got <= old {
+		t.Fatal("the liveness baseline was not re-latched after the reconnect")
+	}
+
+	pipe.lastRecv.Store(old)
+	p.afterReconnect(pipe, false)
+	if got := pipe.lastRecv.Load(); got != old {
+		t.Fatal("a first connect must not touch the liveness baseline")
+	}
+}
+
+func TestPipeStopDrainsQueueAndBlocksPublish(t *testing.T) {
+	p := newPipe(nil, "topic", "")
+	ctx := context.Background()
+	if err := p.Start(ctx); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	select {
+	case p.outbound <- outboundItem{data: []byte("stale")}:
+		p.outboundBytes.Add(5)
+	default:
+		t.Fatal("queue was not empty")
+	}
+
+	p.DetachLocal()
+	if err := p.Stop(ctx); err != nil {
+		t.Fatalf("stop: %v", err)
+	}
+	if got := len(p.outbound); got != 0 {
+		t.Fatalf("queue still holds %d items after Stop", got)
+	}
+	if got := p.outboundBytes.Load(); got != 0 {
+		t.Fatalf("outbound byte gauge = %d after Stop, want 0", got)
+	}
+	if p.Warm() {
+		t.Fatal("warm state survived Stop")
+	}
+}
+
+func hasDestination(opts []lksdk.DataPublishOption) bool {
+
+	return len(opts) > 2
+}
+
+func setPublishFuncForTest(t *testing.T, fn func(*lksdk.LocalParticipant, []byte, ...lksdk.DataPublishOption) error) {
+	t.Helper()
+	prev := publishFunc.Load()
+	publishFunc.Store(&fn)
+	t.Cleanup(func() {
+		if prev != nil {
+			publishFunc.Store(prev)
+			return
+		}
+		inert := func(*lksdk.LocalParticipant, []byte, ...lksdk.DataPublishOption) error { return nil }
+		publishFunc.Store(&inert)
+	})
+}
+
+func TestPublishWithoutPeerIsBroadcast(t *testing.T) {
+	p := newPipe(nil, "topic", "")
+	p.local = &lksdk.LocalParticipant{}
+
+	p.SetRemoteID("server-d15a56be")
+	p.peerPresent.Store(false)
+
+	var gotOpts []lksdk.DataPublishOption
+	setPublishFuncForTest(t, func(_ *lksdk.LocalParticipant, _ []byte, opts ...lksdk.DataPublishOption) error {
+		gotOpts = append([]lksdk.DataPublishOption(nil), opts...)
+		return nil
+	})
+
+	p.publishItem(context.Background(), outboundItem{data: []byte("x")})
+	if len(gotOpts) == 0 {
+		t.Fatal("the frame was not published at all")
+	}
+	if hasDestination(gotOpts) {
+		t.Fatal("a frame with no present peer was addressed to the stale remote id")
+	}
+
+	gotOpts = nil
+	p.peerPresent.Store(true)
+	p.publishItem(context.Background(), outboundItem{data: []byte("y")})
+	if !hasDestination(gotOpts) {
+		t.Fatal("a frame to a present peer lost its destination")
 	}
 }

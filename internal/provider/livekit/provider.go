@@ -335,17 +335,13 @@ func (p *Provider) connect() error {
 	pipe.SetRoomConnectedFunc(p.isRoomConnected)
 	pipe.SetWarmHandler(p.logWarmResult)
 
-	if !reused {
-		pipe.PeerLeft()
-		pipe.SetAdoptFirstPacket(true)
-	}
+	pipe.PeerLeft()
+	pipe.SetAdoptFirstPacket(true)
 	if rps := room.GetRemoteParticipants(); len(rps) > 0 {
 		pipe.SetRemoteID(rps[0].Identity())
 	}
 	p.rememberICEServers(room)
-	if reused {
-		pipe.SignalReset(fmt.Errorf("%w: livekit: room reconnected", transport.ErrTransportReset))
-	}
+	p.afterReconnect(pipe, reused)
 
 	pipe.AttachLocal(room.LocalParticipant)
 
@@ -361,6 +357,16 @@ func (p *Provider) connect() error {
 	}
 
 	return nil
+}
+
+func (p *Provider) afterReconnect(pipe *Pipe, reused bool) {
+	if pipe == nil || !reused {
+		return
+	}
+	pipe.ResetLiveness()
+	if p.logger != nil {
+		p.logger.Info("livekit: room reconnected; keeping the secure session")
+	}
 }
 
 const publishReconnectGrace = 3 * time.Second
@@ -541,10 +547,9 @@ func (p *Provider) Stop(ctx context.Context) error {
 		p.pipeMu.Lock()
 		pipe := p.pipe
 		p.pipeMu.Unlock()
+
 		if pipe != nil {
-			if err := pipe.Stop(ctx); err != nil && p.logger != nil {
-				p.logger.Warn("livekit: stop pipe: ", err)
-			}
+			pipe.DetachLocal()
 		}
 
 		p.roomMu.Lock()
@@ -555,6 +560,13 @@ func (p *Provider) Stop(ctx context.Context) error {
 		if room != nil {
 			room.Disconnect()
 		}
+
+		if pipe != nil {
+			if err := pipe.Stop(ctx); err != nil && p.logger != nil {
+				p.logger.Warn("livekit: stop pipe: ", err)
+			}
+		}
+
 		p.wg.Wait()
 	})
 	return nil

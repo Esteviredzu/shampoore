@@ -7,6 +7,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/Esteviredzu/shampoore/internal/transport"
 )
 
 type latencyLink struct {
@@ -372,15 +374,190 @@ func TestBulkChunksStillReachTheSlowTube(t *testing.T) {
 	fast.metrics.recordDelivery(now, 12000, now.Add(-40*time.Millisecond), 0, time.Time{}, false)
 	slow.metrics.recordDelivery(now, 12000, now.Add(-300*time.Millisecond), 0, time.Time{}, false)
 
+	const chunk = 16000
 	picks := map[*subflow]int{}
 	for i := 0; i < 20; i++ {
-		if sf := s.pickDelayAware(16000, maxReorderChunks, false); sf != nil {
-			picks[sf]++
-			sf.inflightBytes.Store(16000)
-			sf.inflightBytes.Store(0)
+		sf := s.pickDelayAware(chunk, maxReorderChunks, false)
+		if sf == nil {
+			t.Fatal("pick returned nil on a healthy pool")
 		}
+		picks[sf]++
+		sf.queuedBytes.Add(chunk)
 	}
 	if picks[slow] == 0 {
-		t.Fatalf("16KB bulk chunks never reached the slow tube (picks: fast=%d)", picks[fast])
+		t.Fatalf("16KB bulk chunks never reached the slow tube while the pool was busy (picks: fast=%d)", picks[fast])
+	}
+}
+
+func TestBandwidthSampleExpires(t *testing.T) {
+	m := &tubeMetrics{}
+	now := time.Now()
+	m.recordDelivery(now, 64*1024, now.Add(-20*time.Millisecond), 0, time.Time{}, false)
+
+	bw, samples := m.bandwidth(now)
+	if samples == 0 || bw <= 0 {
+		t.Fatalf("fresh sample gave bw=%.0f samples=%d", bw, samples)
+	}
+
+	later := now.Add(time.Minute)
+	bw, samples = m.bandwidth(later)
+	if bw != 0 || samples != 0 {
+		t.Fatalf("stale sample still reports bw=%.0f samples=%d, want 0/0", bw, samples)
+	}
+}
+
+func TestUnmeasuredTubeIsNotChosenWhileThePoolIsIdle(t *testing.T) {
+	s := newScheduler([]string{"raw_ws", "silo"}, []tubeLike{newFakeTube(), newFakeTube()})
+	now := time.Now()
+	fast, cold := s.list()[0], s.list()[1]
+	fast.confirmed.Store(true)
+	cold.confirmed.Store(true)
+	for n := 0; n < 8; n++ {
+		fast.metrics.recordRTT(now, 40*time.Millisecond)
+		cold.metrics.recordRTT(now, 300*time.Millisecond)
+	}
+
+	fast.metrics.recordDelivery(now, 12000, now.Add(-40*time.Millisecond), 0, time.Time{}, false)
+
+	for i := 0; i < 20; i++ {
+		if sf := s.pickDelayAware(1200, maxReorderChunks, true); sf != fast {
+			t.Fatalf("pick %d landed on %s: an unmetered tube won an idle exchange", i, sf.name)
+		}
+	}
+
+	fast.inflightBytes.Store(16000)
+	got := false
+	for i := 0; i < 20; i++ {
+		if sf := s.pickDelayAware(16000, maxReorderChunks, true); sf == cold {
+			got = true
+			break
+		}
+	}
+	if !got {
+		t.Fatal("a busy pool never considered the unmetered tube for a bulk chunk")
+	}
+}
+
+func TestDeadTubeReleasesItsInFlightFrames(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	dead := newFakeTube()
+	live := newFakeTube()
+	bc := newBondConn(ctx, []string{"0-livekit", "1-raw_ws"}, []tubeLike{dead, live},
+		testLogger{}, defaultConnOptions())
+	defer func() { _ = bc.Close() }()
+
+	deadSF, liveSF := bc.sched.list()[0], bc.sched.list()[1]
+	deadSF.confirmed.Store(true)
+	liveSF.confirmed.Store(true)
+
+	chunk, err := bc.reserveChunk([]byte("payload-1"))
+	if err != nil {
+		t.Fatalf("reserve: %v", err)
+	}
+	bc.attachChunkInflight(chunk.seq, deadSF, len(chunk.data), time.Now(), 0, time.Time{})
+	chunk2, err := bc.reserveChunk([]byte("payload-2"))
+	if err != nil {
+		t.Fatalf("reserve: %v", err)
+	}
+	bc.attachChunkInflight(chunk2.seq, deadSF, len(chunk2.data), time.Now(), 0, time.Time{})
+
+	if got := deadSF.inflightBytes.Load(); got == 0 {
+		t.Fatal("test setup: no in-flight bytes on the tube")
+	}
+
+	bc.markDead(deadSF, transport.ErrTransportReset)
+
+	if got := deadSF.inflightBytes.Load(); got != 0 {
+		t.Fatalf("dead tube still reports %d in-flight bytes", got)
+	}
+	bc.sentMu.Lock()
+	for _, seq := range []uint32{chunk.seq, chunk2.seq} {
+		entry := bc.unacked[seq]
+		if entry == nil {
+			bc.sentMu.Unlock()
+			t.Fatalf("seq=%d disappeared from the send window", seq)
+		}
+		if entry.sf != nil {
+			bc.sentMu.Unlock()
+			t.Fatalf("seq=%d is still bound to the dead tube", seq)
+		}
+		if entry.sacked {
+			bc.sentMu.Unlock()
+			t.Fatalf("seq=%d was marked delivered without an ack", seq)
+		}
+	}
+	bc.sentMu.Unlock()
+}
+
+func TestReleasedFrameIsResentThroughALiveTube(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	dead := newFakeTube()
+	live := newFakeTube()
+	bc := newBondConn(ctx, []string{"0-livekit", "1-raw_ws"}, []tubeLike{dead, live},
+		testLogger{}, defaultConnOptions())
+	defer func() { _ = bc.Close() }()
+
+	deadSF := bc.sched.list()[0]
+	deadSF.confirmed.Store(true)
+	bc.sched.list()[1].confirmed.Store(true)
+
+	chunk, err := bc.reserveChunk([]byte("needs-resend"))
+	if err != nil {
+		t.Fatalf("reserve: %v", err)
+	}
+	bc.attachChunkInflight(chunk.seq, deadSF, len(chunk.data), time.Now(), 0, time.Time{})
+	bc.markDead(deadSF, transport.ErrTransportReset)
+
+	bc.handleNack([]uint32{chunk.seq})
+	waitFor(t, 2*time.Second, "the released frame to be resent on the live tube", func() bool {
+		return countSeq(live.sentFrames(), chunk.seq) >= 1
+	})
+}
+
+func TestAckedBytesDriveEfficiency(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	tube := newFakeTube()
+	bc := newBondConn(ctx, []string{"0-raw_ws"}, []tubeLike{tube}, testLogger{}, defaultConnOptions())
+	defer func() { _ = bc.Close() }()
+	tubeSF := bc.sched.list()[0]
+	tubeSF.confirmed.Store(true)
+
+	chunk, err := bc.reserveChunk([]byte("delivered"))
+	if err != nil {
+		t.Fatalf("reserve: %v", err)
+	}
+	bc.attachChunkInflight(chunk.seq, tubeSF, len(chunk.data), time.Now(), 0, time.Time{})
+
+	if got := bc.AckedBytes(); got != 0 {
+		t.Fatalf("acked bytes before any ack = %d, want 0", got)
+	}
+
+	bc.sentMu.Lock()
+	entry := bc.unacked[chunk.seq]
+	bc.finishEntryLocked(entry, time.Now(), true)
+	delete(bc.unacked, chunk.seq)
+	bc.sentMu.Unlock()
+
+	if got := bc.AckedBytes(); got != int64(len(chunk.data)) {
+		t.Fatalf("acked bytes after the ack = %d, want %d", got, len(chunk.data))
+	}
+}
+
+func TestSnapshotEfficiencyPrefersAcked(t *testing.T) {
+
+	s := transport.Snapshot{UsefulSent: 100, NetworkSent: 200, UsefulAcked: 50}
+	if got := s.Efficiency(); got > 0.26 {
+		t.Fatalf("efficiency = %.2f, want ~0.25 (acked 50 of 200 wire)", got)
+	}
+
+	plain := transport.Snapshot{UsefulSent: 100, NetworkSent: 200}
+	if got := plain.Efficiency(); got < 0.49 || got > 0.51 {
+		t.Fatalf("efficiency without acked = %.2f, want 0.5", got)
 	}
 }

@@ -158,6 +158,8 @@ type sentEntry struct {
 	deliveredTime0 time.Time
 	sacked         bool
 	retransmitted  bool
+
+	lastResend     time.Time
 	inflightActive bool
 }
 
@@ -323,7 +325,9 @@ type BondConn struct {
 	sentAck          uint32
 	highestSackedSeq uint32
 
-	totalPrimaryBytes    atomic.Int64
+	totalPrimaryBytes atomic.Int64
+
+	ackedBytes           atomic.Int64
 	totalRetransmitBytes atomic.Int64
 	totalHedgeBytes      atomic.Int64
 	hedgeCount           atomic.Int64
@@ -375,8 +379,33 @@ func (bc *BondConn) markDead(sf *subflow, err error) {
 		return
 	}
 	bc.sched.MarkDead(sf, err)
+	bc.releaseSentOn(sf)
 	bc.signalSched()
 	bc.signalSendWindow()
+}
+
+func (bc *BondConn) releaseSentOn(sf *subflow) int {
+	if bc == nil || sf == nil {
+		return 0
+	}
+	bc.sentMu.Lock()
+	defer bc.sentMu.Unlock()
+	released := 0
+	for _, entry := range bc.unacked {
+		if entry == nil || entry.sacked || entry.sf != sf {
+			continue
+		}
+		if entry.inflightActive {
+			sf.inflightBytes.Add(-int64(entry.size))
+			entry.inflightActive = false
+		}
+		entry.sf = nil
+		entry.sentAt = time.Time{}
+		entry.delivered0 = 0
+		entry.deliveredTime0 = time.Time{}
+		released++
+	}
+	return released
 }
 
 func (bc *BondConn) markAlive(sf *subflow) {
@@ -1141,6 +1170,22 @@ func (bc *BondConn) attachChunkInflight(seq uint32, path *subflow, size int, sen
 	return true
 }
 
+func (bc *BondConn) entryOrphaned(seq uint32) bool {
+	bc.sentMu.Lock()
+	defer bc.sentMu.Unlock()
+	entry, ok := bc.unacked[seq]
+	return ok && entry != nil && !entry.sacked && entry.sf == nil
+}
+
+func (bc *BondConn) reattachSent(seq uint32, path *subflow, at time.Time) {
+	bc.sentMu.Lock()
+	if entry, ok := bc.unacked[seq]; ok && entry != nil && !entry.sacked {
+		entry.sf = path
+		entry.sentAt = at
+	}
+	bc.sentMu.Unlock()
+}
+
 func (bc *BondConn) detachChunkInflight(seq uint32, path *subflow) {
 	bc.sentMu.Lock()
 	defer bc.sentMu.Unlock()
@@ -1228,6 +1273,9 @@ func (bc *BondConn) sendChunk(sf *subflow, chunk queuedChunk) {
 			if chunk.kind == chunkPrimary {
 				del0, delT0 := path.metrics.deliverySnapshot()
 				bc.attachChunkInflight(chunk.seq, path, len(chunk.data), time.Now(), del0, delT0)
+			} else if chunk.kind == chunkRetransmit && bc.entryOrphaned(chunk.seq) {
+
+				bc.reattachSent(chunk.seq, path, time.Now())
 			}
 
 			err := tube.Send(sendCtx, buf)
@@ -1897,6 +1945,9 @@ func (bc *BondConn) finishEntryLocked(entry *sentEntry, now time.Time, freeData 
 		if entry.sf != nil && !entry.sentAt.IsZero() {
 			bc.sched.RecordDelivery(entry.sf, entry.size, entry.sentAt, entry.delivered0, entry.deliveredTime0, entry.retransmitted)
 		}
+		if entry.size > 0 {
+			bc.ackedBytes.Add(int64(entry.size))
+		}
 		entry.sacked = true
 		bc.sentBytes -= entry.size
 		if bc.sentBytes < 0 {
@@ -2325,8 +2376,13 @@ func (bc *BondConn) checkSpeculativeTLP() {
 	var hedges []hedge
 	for seq := start; seq < limit; seq++ {
 		entry, ok := bc.unacked[seq]
-		if !ok || entry == nil || entry.sacked || entry.retransmitted ||
-			entry.sf == nil || entry.sentAt.IsZero() || len(entry.data) == 0 {
+		if !ok || entry == nil || entry.sacked || len(entry.data) == 0 {
+			continue
+		}
+		if entry.sf == nil {
+			continue
+		}
+		if entry.retransmitted || entry.sentAt.IsZero() {
 			continue
 		}
 		origSF := entry.sf
@@ -2376,6 +2432,7 @@ func (bc *BondConn) checkSpeculativeTLP() {
 		})
 		entry.retransmitted = true
 		entry.sentAt = now
+		entry.lastResend = now
 		bc.sched.RecordLoss(origSF)
 		if len(hedges) >= maxTLPHedges {
 			break
@@ -2405,6 +2462,13 @@ func (bc *BondConn) checkSpeculativeTLP() {
 	}
 	bc.signalSched()
 	bc.signalSendWindow()
+}
+
+func (bc *BondConn) AckedBytes() int64 {
+	if bc == nil {
+		return 0
+	}
+	return bc.ackedBytes.Load()
 }
 
 func (bc *BondConn) HedgeBytes() int64 {
@@ -2472,7 +2536,11 @@ func (bc *BondConn) handleNack(seqs []uint32) {
 			origSF := entry.sf
 			sentAt := entry.sentAt
 
-			if origSF != nil && !sentAt.IsZero() && !bc.sched.isDead(origSF) {
+			if origSF != nil && bc.sched.isDead(origSF) {
+
+				origSF = nil
+			}
+			if origSF != nil && !sentAt.IsZero() {
 				if expDelay, measured := bc.sched.expectedNackDelay(origSF); measured && now.Sub(sentAt) < expDelay {
 					bc.sentMu.Unlock()
 					continue
@@ -2486,17 +2554,25 @@ func (bc *BondConn) handleNack(seqs []uint32) {
 				}
 			}
 
-			if entry.retransmitted && !sentAt.IsZero() {
-				gap := bc.sched.rtoFor(origSF) / 2
-				if gap < minRetransmitGap {
-					gap = minRetransmitGap
+			if entry.retransmitted {
+
+				last := sentAt
+				if last.IsZero() {
+					last = entry.lastResend
 				}
-				if now.Sub(sentAt) < gap {
-					bc.sentMu.Unlock()
-					continue
+				if !last.IsZero() {
+					gap := bc.sched.rtoFor(origSF) / 2
+					if gap < minRetransmitGap {
+						gap = minRetransmitGap
+					}
+					if now.Sub(last) < gap {
+						bc.sentMu.Unlock()
+						continue
+					}
 				}
 			}
 			entry.retransmitted = true
+			entry.lastResend = now
 			entry.sentAt = now
 			if origSF != nil {
 				bc.sched.RecordLoss(origSF)

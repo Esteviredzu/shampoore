@@ -983,6 +983,16 @@ func (m *Mux) Metrics() Metrics {
 	return conn.Metrics()
 }
 
+func (m *Mux) acquireConn() *BondConn {
+	m.mu.Lock()
+	session := m.session
+	m.mu.Unlock()
+	if session == nil {
+		return nil
+	}
+	return session.acquire()
+}
+
 func (m *Mux) MultipipeStatus() status.Snapshot {
 	m.mu.Lock()
 	session := m.session
@@ -1177,6 +1187,10 @@ func (m *Mux) WalkLayers() []transport.Layer {
 				break
 			}
 		}
+	}
+	if conn := m.acquireConn(); conn != nil {
+
+		muxLayer.Snapshot.UsefulAcked = conn.AckedBytes()
 	}
 
 	out := []transport.Layer{muxLayer}
