@@ -1185,6 +1185,7 @@ func (c *Client) downlinkStream(ctx context.Context) error {
 		}
 		return err
 	}
+	c.markDownlinkUp()
 
 	var rotating atomic.Bool
 	duration := time.AfterFunc(c.profile.MaxStreamDuration, func() {

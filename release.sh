@@ -2,17 +2,13 @@
 set -euo pipefail
 
 print_banner() {
-    local cyan='' reset='' animate=0
+    local cyan='' reset=''
     if [ -t 1 ] && [ "${TERM:-dumb}" != "dumb" ]; then
         cyan=$'\033[1;36m'
         reset=$'\033[0m'
-        if sleep 0.001 2>/dev/null; then animate=1; fi
     fi
     printf '%s' "$cyan"
-    while IFS= read -r line; do
-        printf '%s\n' "$line"
-        if [ "$animate" -eq 1 ]; then sleep 0.03; fi
-    done <<'BANNER'
+    cat <<'BANNER'
   __ _                                                
  / _\ |__   __ _ _ __ ___  _ __   ___   ___  _ __ ___ 
  \ \| '_ \ / _` | '_ ` _ \| '_ \ / _ \ / _ \| '__/ _ \
@@ -20,74 +16,50 @@ print_banner() {
  \__/_| |_|\__,_|_| |_| |_| .__/ \___/ \___/|_|  \___|
                           |_|
 BANNER
-    printf '%s' "$reset"
-    echo
+    printf '%s\n' "$reset"
 }
 
 usage() {
     cat <<EOF
 Usage:
-  $0 [VERSION] [build options]
+  $0 [VERSION] [build & changelog options]
   $0 --list
   $0 --delete TAG [-d TAG ...]
-  $0 --delete-all [--yes]
+  $0 --delete-betas [--yes]
   $0 -h | --help
 
 Build:
-  VERSION           Exact version to build (e.g. 0.33, 0.33.0,
-                    0.33.0-beta.1, v0.33). Short versions are normalized
-                    to full SemVer (0.33 -> 0.33.0).
-                    If omitted, derived from the current git state.
-  -b, --beta        Force a beta (prerelease) build
-  -s, --stable      Force a stable release build
-  --no-publish      Build only; do not create a GitHub release
+  VERSION             Exact version (e.g. 1.3.1, 0.33.0-beta.1, v1.3.1).
+                      Short versions normalize to SemVer (1.3 -> 1.3.0).
+                      If omitted, derived from the current git state.
+  -b, --beta          Force a beta (prerelease) build
+  -s, --stable        Force a stable release build
+  --no-publish        Build locally only; do not create a GitHub release
+
+Changelog:
+  -m, --notes TEXT    Release notes string
+  -F, --notes-file F  Read release notes from file F
+  -e, --edit          Open editor with auto-generated commit list before publish
+                      (If none given, auto-generates notes from git commits)
 
 Release management (requires gh CLI):
-  -l, --list        List releases, newest first
-  -d, --delete TAG  Delete release with this tag AND the remote git tag
-                    (repeat: -d v0.33.0-beta.1 -d v0.33.0-beta.2)
-  --delete-all      Delete ALL releases and their remote tags
-  -y, --yes         Skip confirmation prompt (only for --delete-all)
-
-  -h, --help        Show this help
-
-Beta numbering (--beta):
-  When --beta is used with a clean version (0.33 or 0.33.0) or without a
-  version, the next -beta.N number is picked automatically from existing
-  GitHub releases and git tags. No commit hash is appended.
-    ./release.sh --beta 0.33        # -> v0.33.0-beta.1, then .2, .3, ...
-    ./release.sh --beta             # base version from the latest git tag
-    ./release.sh --beta 0.33-beta.5 # explicit suffix, used as-is
-  The release is published on GitHub with --prerelease.
-
-Stable releases (--stable):
-  The -beta.N suffix is stripped and the final release is published without
-  --prerelease.
-    ./release.sh --stable 0.33        # -> v0.33.0
-    ./release.sh --stable             # -> v0.33.0 after v0.33.0-beta.N
-    ./release.sh 0.33                 # same as --stable 0.33
-
-Version resolution (when VERSION is not given and no --beta/--stable):
-  - exact tag vX.Y.Z            -> stable X.Y.Z
-  - N commits after a tag      -> beta <tag>-dev.<sha>
-  - no tags                    -> beta 0.0.0-dev.<sha>
+  -l, --list          List releases, newest first
+  -d, --delete TAG    Delete release AND its git tag (repeatable)
+  --delete-betas      Delete ALL beta/prerelease releases and their tags
+  -y, --yes           Skip confirmation prompt for --delete-betas
+  -h, --help          Show this help
 
 Examples:
-  $0                              # build from current git state
-  $0 0.33                         # stable v0.33.0
-  $0 --beta 0.33                  # beta v0.33.0-beta.<next>
-  $0 --stable 0.33                # final v0.33.0
-  $0 0.33.0-beta.4                # explicit beta
-  $0 --list
-  $0 --delete v0.33.0-beta.1
-  $0 --delete-all --yes
+  $0 1.3.1 -m "Фикс одиночных транспортов jellyfin и livekit"
+  $0 1.3.1 -e
+  $0 --beta 1.4.0 -F changelog.md
+  $0 --delete-betas
 EOF
 }
 
 die() { echo "error: $*" >&2; exit 1; }
 log() { echo "==> $*"; }
 
-# normalize_core prints MAJOR.MINOR.PATCH (e.g. 0.33 -> 0.33.0) or fails.
 normalize_core() {
     local raw="${1#[vV]}" core part
     core="${raw%%-*}"
@@ -107,15 +79,11 @@ normalize_core() {
     printf '%s.%s.%s' "${out[0]}" "${out[1]}" "${out[2]}"
 }
 
-# normalize_version prints a full SemVer without the leading "v", keeping an
-# explicit prerelease suffix (0.33 -> 0.33.0, 0.33-beta.2 -> 0.33.0-beta.2).
 normalize_version() {
     local core pre="" rest="$1"
     rest="${rest#[vV]}"
     rest="${rest//[[:space:]]/}"
-    if [ -z "$rest" ]; then
-        return 1
-    fi
+    [ -n "$rest" ] || return 1
     if [[ "$rest" == *-* ]]; then
         pre="${rest#*-}"
         rest="${rest%%-*}"
@@ -130,7 +98,6 @@ normalize_version() {
     fi
 }
 
-# latest_base_version returns the X.Y.Z core of the current/latest git tag.
 latest_base_version() {
     local tag
     tag="$(git describe --tags --exact-match 2>/dev/null || git describe --tags --abbrev=0 2>/dev/null || true)"
@@ -141,10 +108,8 @@ latest_base_version() {
     normalize_core "$tag" 2>/dev/null || echo "0.0.0"
 }
 
-# next_beta_number looks at GitHub releases, local tags and remote tags and
-# returns the next free N for v<base>-beta.N.
 next_beta_number() {
-    local base="$1" max=0 n t line src=""
+    local base="$1" max=0 n t src=""
     count_tags() {
         local tag
         while IFS= read -r tag; do
@@ -171,7 +136,6 @@ next_beta_number() {
         src="${src:+$src, }git tag"
         count_tags "$t"
     fi
-    # git ls-remote is authoritative: a pushed tag is a real collision.
     if t="$(git ls-remote --tags origin "refs/tags/v${base}-beta.*" 2>/dev/null)" && [ -n "$t" ]; then
         src="${src:+$src, }git ls-remote"
         count_tags "$t"
@@ -182,24 +146,78 @@ next_beta_number() {
     echo $((max + 1))
 }
 
+generate_auto_notes() {
+    local current_tag="$1" prev_tag commits
+    prev_tag="$(git tag --sort=-creatordate | grep -vxF "$current_tag" | head -n 1 || true)"
+    if [ -n "$prev_tag" ]; then
+        commits="$(git log "${prev_tag}..HEAD" --no-merges --pretty=format:"- %s" 2>/dev/null || true)"
+    else
+        commits="$(git log -n 20 --no-merges --pretty=format:"- %s" 2>/dev/null || true)"
+    fi
+    if [ -n "$commits" ]; then
+        printf '### Изменения\n\n%s\n' "$commits"
+    else
+        printf 'Release %s\n' "$current_tag"
+    fi
+}
+
+edit_notes_interactively() {
+    local current_tag="$1" initial_text="$2" tmp editor
+    [ -t 0 ] && [ -t 1 ] || die "--edit requires an interactive terminal"
+    editor="${EDITOR:-}"
+    if [ -z "$editor" ]; then
+        if command -v nano >/dev/null 2>&1; then
+            editor="nano"
+        elif command -v vi >/dev/null 2>&1; then
+            editor="vi"
+        else
+            die "no editor found (set \$EDITOR or install nano/vi)"
+        fi
+    fi
+    tmp="$(mktemp /tmp/shampoore-notes.XXXXXX.md)"
+    {
+        printf '%s\n\n' "$initial_text"
+        echo "# Введите описание релиза $current_tag выше."
+        echo "# Строки, начинающиеся с #, будут удалены."
+    } > "$tmp"
+    "$editor" "$tmp"
+    grep -v '^[[:space:]]*#' "$tmp" | sed -e :a -e '/^\n*$/{$d;N;ba' -e '}'
+    rm -f "$tmp"
+}
+
 MODE=""
 VERSION_ARG=""
 DO_LIST=0
-DO_DELETE_ALL=0
+DO_DELETE_BETAS=0
 ASSUME_YES=0
 SHOW_HELP=0
 NO_PUBLISH=0
+EDIT_NOTES=0
+NOTES_TEXT=""
+NOTES_FILE=""
 DELETE_TAGS=()
 
 while [ $# -gt 0 ]; do
     case "$1" in
-        -b|--beta)     MODE="beta";     shift ;;
-        -s|--stable)   MODE="stable";   shift ;;
-        -l|--list)     DO_LIST=1;       shift ;;
-        --delete-all)  DO_DELETE_ALL=1; shift ;;
-        -y|--yes)      ASSUME_YES=1;    shift ;;
-        --no-publish)  NO_PUBLISH=1;    shift ;;
-        -h|--help)     SHOW_HELP=1;     shift ;;
+        -b|--beta)       MODE="beta";        shift ;;
+        -s|--stable)     MODE="stable";      shift ;;
+        -l|--list)       DO_LIST=1;          shift ;;
+        --delete-betas)  DO_DELETE_BETAS=1;  shift ;;
+        -y|--yes)        ASSUME_YES=1;       shift ;;
+        --no-publish)    NO_PUBLISH=1;       shift ;;
+        -e|--edit)       EDIT_NOTES=1;       shift ;;
+        -h|--help)       SHOW_HELP=1;        shift ;;
+        -m|--notes)
+            shift
+            [ $# -gt 0 ] || die "--notes requires a text argument"
+            NOTES_TEXT="$1"; shift
+            ;;
+        -F|--notes-file)
+            shift
+            [ $# -gt 0 ] || die "--notes-file requires a file path"
+            [ -f "$1" ] || die "notes file not found: $1"
+            NOTES_FILE="$1"; shift
+            ;;
         -d|--delete)
             shift
             [ $# -gt 0 ] || die "--delete requires a tag argument"
@@ -223,14 +241,17 @@ fi
 cd "$(dirname "$0")"
 
 active_ops=0
-[ "$DO_LIST" -eq 1 ]       && active_ops=$((active_ops + 1))
-[ "$DO_DELETE_ALL" -eq 1 ] && active_ops=$((active_ops + 1))
+[ "$DO_LIST" -eq 1 ]         && active_ops=$((active_ops + 1))
+[ "$DO_DELETE_BETAS" -eq 1 ] && active_ops=$((active_ops + 1))
 [ ${#DELETE_TAGS[@]} -gt 0 ] && active_ops=$((active_ops + 1))
 if [ "$active_ops" -gt 1 ]; then
-    die "conflicting operations: pick one of --list / --delete / --delete-all"
+    die "conflicting operations: pick one of --list / --delete / --delete-betas"
 fi
 if [ ${#DELETE_TAGS[@]} -gt 0 ] && [ -n "$VERSION_ARG" ]; then
-    die "can't combine --delete with a version argument; use -d TAG for each"
+    die "can't combine --delete with a version argument"
+fi
+if [ -n "$NOTES_TEXT" ] && [ -n "$NOTES_FILE" ]; then
+    die "can't combine --notes and --notes-file"
 fi
 
 if [ "$DO_LIST" -eq 1 ]; then
@@ -240,28 +261,30 @@ if [ "$DO_LIST" -eq 1 ]; then
     exit 0
 fi
 
-if [ "$DO_DELETE_ALL" -eq 1 ]; then
-    command -v gh >/dev/null || die "gh CLI is required for --delete-all"
-    tag_list="$(gh release list --limit 1000 --json tagName -q '.[].tagName')" \
+if [ "$DO_DELETE_BETAS" -eq 1 ]; then
+    command -v gh >/dev/null || die "gh CLI is required for --delete-betas"
+    tag_list="$(gh release list --limit 1000 --json tagName,isPrerelease \
+        -q '.[] | select(.isPrerelease or (.tagName | contains("-beta.")) or (.tagName | contains("-dev.")) or (.tagName | contains("-rc.")) or (.tagName | contains("-alpha."))) | .tagName')" \
         || die "failed to list releases (try 'gh auth status')"
-    all_tags=()
+    beta_tags=()
     while IFS= read -r t; do
-        [ -n "$t" ] && all_tags+=("$t")
+        [ -n "$t" ] && beta_tags+=("$t")
     done <<< "$tag_list"
-    if [ ${#all_tags[@]} -eq 0 ]; then
-        log "no releases to delete"; exit 0
+    if [ ${#beta_tags[@]} -eq 0 ]; then
+        log "no beta/prerelease releases found"; exit 0
     fi
-    echo "About to delete ${#all_tags[@]} release(s):"
-    printf '  %s\n' "${all_tags[@]}"
+    echo "About to delete ${#beta_tags[@]} beta/prerelease release(s):"
+    printf '  %s\n' "${beta_tags[@]}"
     if [ "$ASSUME_YES" -ne 1 ]; then
-        [ -t 0 ] || die "refusing to delete all without --yes (stdin is not a tty)"
+        [ -t 0 ] || die "refusing to delete betas without --yes (stdin is not a tty)"
         read -r -p "Type 'yes' to confirm: " answer
         [ "$answer" = "yes" ] || die "aborted"
     fi
     failed=0
-    for t in "${all_tags[@]}"; do
+    for t in "${beta_tags[@]}"; do
         if gh release delete "$t" --yes --cleanup-tag; then
-            log "deleted $t"
+            git tag -d "$t" >/dev/null 2>&1 || true
+            log "deleted beta $t"
         else
             log "failed to delete $t"; failed=$((failed + 1))
         fi
@@ -275,6 +298,7 @@ if [ ${#DELETE_TAGS[@]} -gt 0 ]; then
     failed=0
     for t in "${DELETE_TAGS[@]}"; do
         if gh release delete "$t" --yes --cleanup-tag; then
+            git tag -d "$t" >/dev/null 2>&1 || true
             log "deleted $t"
         else
             log "failed to delete $t"; failed=$((failed + 1))
@@ -290,19 +314,17 @@ print_banner
 command -v go  >/dev/null || die "go is required"
 command -v tar >/dev/null || die "tar is required"
 [ -f go.mod ] || die "run from repo root (go.mod not found)"
-[ -f deploy/systemd/install.sh ]         || die "deploy/systemd/install.sh is missing"
-[ -f deploy/systemd/uninstall.sh ]       || die "deploy/systemd/uninstall.sh is missing"
-[ -f deploy/systemd/shampoore.service ]  || die "deploy/systemd/shampoore.service is missing"
+[ -f deploy/systemd/install.sh ]        || die "deploy/systemd/install.sh is missing"
+[ -f deploy/systemd/uninstall.sh ]      || die "deploy/systemd/uninstall.sh is missing"
+[ -f deploy/systemd/shampoore.service ] || die "deploy/systemd/shampoore.service is missing"
 
 SHORT_SHA="$(git rev-parse --short HEAD 2>/dev/null || echo nogit)"
 
 if [ -n "$VERSION_ARG" ]; then
     if ! RAW="$(normalize_version "$VERSION_ARG")"; then
-        die "invalid version '$VERSION_ARG' (expected e.g. 0.33, 0.33.0, 0.33.0-beta.2)"
+        die "invalid version '$VERSION_ARG' (expected e.g. 1.3.1, 0.33.0-beta.2)"
     fi
 elif [ "$MODE" = "beta" ] || [ "$MODE" = "stable" ]; then
-    # --beta / --stable without a version: take the base from the latest tag
-    # and drop any -beta.N / -dev.<sha> suffix.
     RAW="$(latest_base_version)"
 else
     if TAG="$(git describe --tags --exact-match 2>/dev/null)"; then
@@ -330,7 +352,6 @@ if [ "$MODE" = "stable" ]; then
     VERSION="$CORE"
 else
     if [[ "$RAW" == *-* ]]; then
-        # Explicit -beta.N (or a -dev.<sha> snapshot) is used as-is.
         VERSION="$RAW"
     else
         NEXT_N="$(next_beta_number "$RAW")"
@@ -340,6 +361,19 @@ else
 fi
 
 VERSION_TAG="v${VERSION}"
+
+if [ -n "$NOTES_FILE" ]; then
+    FINAL_NOTES="$(cat "$NOTES_FILE")"
+elif [ -n "$NOTES_TEXT" ]; then
+    FINAL_NOTES="$NOTES_TEXT"
+else
+    FINAL_NOTES="$(generate_auto_notes "$VERSION_TAG")"
+fi
+
+if [ "$EDIT_NOTES" -eq 1 ]; then
+    FINAL_NOTES="$(edit_notes_interactively "$VERSION_TAG" "$FINAL_NOTES")"
+    [ -n "$FINAL_NOTES" ] || die "release notes cannot be empty"
+fi
 
 ARCHES=(amd64 arm64)
 DIST="dist"
@@ -353,7 +387,7 @@ log "arches:  ${ARCHES[*]}"
 rm -rf "$DIST"
 mkdir -p "$DIST" "$STAGE_ROOT"
 
-LDFLAGS="-s -w -X github.com/Esteviredzu/shampoore/internal/version.Version=$VERSION_TAG"
+LDFLAGS="-s -w -X github.com"
 
 for ARCH in "${ARCHES[@]}"; do
     STAGE="$STAGE_ROOT/shampoore-linux-$ARCH"
@@ -362,13 +396,13 @@ for ARCH in "${ARCHES[@]}"; do
     log "building linux/$ARCH"
     CGO_ENABLED=0 GOOS=linux GOARCH="$ARCH" \
         go build -trimpath -ldflags="$LDFLAGS" \
-        -o "$STAGE/shampoore-panel"  ./cmd/shampoore-panel
+        -o "$STAGE/shampoore-panel"      ./cmd/shampoore-panel
     CGO_ENABLED=0 GOOS=linux GOARCH="$ARCH" \
         go build -trimpath -ldflags="$LDFLAGS" \
-        -o "$STAGE/shampoore-server" ./cmd/shampoore-server
+        -o "$STAGE/shampoore-server"     ./cmd/shampoore-server
     CGO_ENABLED=0 GOOS=linux GOARCH="$ARCH" \
         go build -trimpath -ldflags="$LDFLAGS" \
-        -o "$STAGE/shampoore-relay"  ./cmd/shampoore-relay
+        -o "$STAGE/shampoore-relay"      ./cmd/shampoore-relay
     CGO_ENABLED=0 GOOS=linux GOARCH="$ARCH" \
         go build -trimpath -ldflags="$LDFLAGS" \
         -o "$STAGE/shampoore-node-agent" ./cmd/shampoore-node-agent
@@ -450,12 +484,7 @@ if [ "$MODE" = "beta" ]; then PRERELEASE_FLAG="--prerelease"; fi
 
 print_publish_instructions() {
     echo "publish:  gh release create $VERSION_TAG dist/* \\"
-    echo "            --title \"$VERSION_TAG\" --notes \"Release $VERSION_TAG\" ${PRERELEASE_FLAG}"
-    echo "          (or: git tag -a $VERSION_TAG -m \"$VERSION_TAG\" && git push origin $VERSION_TAG,"
-    echo "           then upload ./dist/* to the GitHub release for that tag)"
-    if [ "$MODE" = "beta" ]; then
-        echo "          (mark the release as 'Pre-release' on GitHub)"
-    fi
+    echo "            --title \"$VERSION_TAG\" --notes-file <notes> ${PRERELEASE_FLAG}"
 }
 
 if [ "$NO_PUBLISH" -eq 1 ]; then
@@ -464,18 +493,21 @@ elif [[ "$VERSION" == *-dev.* ]]; then
     log "development snapshot $VERSION_TAG is built locally; publish it manually if needed"
     print_publish_instructions
 elif command -v gh >/dev/null 2>&1 && gh auth status >/dev/null 2>&1; then
+    NOTES_TMP="$(mktemp /tmp/shampoore-release-notes.XXXXXX.md)"
+    printf '%s\n' "$FINAL_NOTES" > "$NOTES_TMP"
     log "publishing $VERSION_TAG to GitHub"
     if gh release create "$VERSION_TAG" dist/* \
         --title "$VERSION_TAG" \
-        --notes "Release $VERSION_TAG" \
+        --notes-file "$NOTES_TMP" \
         --target "$(git rev-parse HEAD)" \
         ${PRERELEASE_FLAG:+"$PRERELEASE_FLAG"}; then
+        rm -f "$NOTES_TMP"
         log "published $VERSION_TAG"
     else
+        rm -f "$NOTES_TMP"
         die "failed to publish $VERSION_TAG"
     fi
 else
     log "warning: gh CLI is unavailable or not authenticated; printing manual publish commands"
     print_publish_instructions
 fi
-echo

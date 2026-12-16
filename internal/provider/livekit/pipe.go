@@ -809,23 +809,15 @@ func (p *Pipe) publishItem(ctx context.Context, item outboundItem) {
 	}
 
 	p.localMu.RLock()
-	local := p.local
+	initialLocal := p.local
 	p.localMu.RUnlock()
-	if local == nil {
+	if initialLocal == nil {
 		p.dropped.Add(1)
 		return
 	}
 	payload := item.data
-	opts := []lksdk.DataPublishOption{
-		lksdk.WithDataPublishReliable(true),
-		lksdk.WithDataPublishTopic(p.topic),
-	}
 
 	remotePresent := p.peerPresent.Load()
-	if rid := p.GetRemoteID(); rid != "" && remotePresent {
-		opts = append(opts, lksdk.WithDataPublishDestination([]string{rid}))
-	}
-
 	budget := publishRetryWindow
 	if !remotePresent || p.GetRemoteID() == "" {
 		budget = noPeerPublishBudget
@@ -834,6 +826,20 @@ func (p *Pipe) publishItem(ctx context.Context, item outboundItem) {
 	deadline := time.Now().Add(budget)
 	delay := publishRetryBackoff
 	for {
+		p.localMu.RLock()
+		local := p.local
+		p.localMu.RUnlock()
+		if local == nil {
+			p.dropped.Add(1)
+			return
+		}
+		opts := []lksdk.DataPublishOption{
+			lksdk.WithDataPublishReliable(true),
+			lksdk.WithDataPublishTopic(p.topic),
+		}
+		if rid := p.GetRemoteID(); rid != "" && p.peerPresent.Load() {
+			opts = append(opts, lksdk.WithDataPublishDestination([]string{rid}))
+		}
 		err := p.publishOnce(ctx, local, payload, opts)
 		if err == nil {
 
@@ -921,9 +927,9 @@ func (p *Pipe) nextHeartbeatPayload() []byte {
 
 func (p *Pipe) warmPublisher(ctx context.Context) error {
 	p.localMu.RLock()
-	local := p.local
+	initialLocal := p.local
 	p.localMu.RUnlock()
-	if local == nil {
+	if initialLocal == nil {
 		return errors.New("livekit: warm-up without a local participant")
 	}
 
@@ -935,6 +941,12 @@ func (p *Pipe) warmPublisher(ctx context.Context) error {
 	deadline := time.Now().Add(warmRetryWindow)
 	delay := publishRetryBackoff
 	for {
+		p.localMu.RLock()
+		local := p.local
+		p.localMu.RUnlock()
+		if local == nil {
+			return errors.New("livekit: warm-up without a local participant")
+		}
 		err := p.publishOnce(ctx, local, p.nextHeartbeatPayload(), opts)
 		if err == nil {
 			return nil
