@@ -19,7 +19,7 @@ import (
 	"github.com/Esteviredzu/shampoore/internal/multipipe/bond"
 	"github.com/Esteviredzu/shampoore/internal/multiplexing/tunnel"
 	"github.com/Esteviredzu/shampoore/internal/transport"
-	"github.com/Esteviredzu/shampoore/internal/transport/mimic"
+	"github.com/Esteviredzu/shampoore/internal/transport/engine/shttps/mimic"
 )
 
 func newRelayBrokerFront(t *testing.T, upstream string) (*mimic.Broker, *httptest.Server, *http.Client) {

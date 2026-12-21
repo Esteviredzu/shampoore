@@ -27,9 +27,9 @@ func TestStandaloneRouteAPI(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	bad := `{"name":"bad-raw","exit_node_id":` + itoa(exit.ID) + `,"transport_type":"raw_ws","transport":{"server_url":"wss://ws.example.com","endpoint":"wss://ws.example.com","signal_url":"wss://ws.example.com","url":"wss://ws.example.com","password":"ws-test","bucket":"bucket-test"},"enabled":true}`
+	bad := `{"name":"bad-raw","exit_node_id":` + itoa(exit.ID) + `,"transport_type":"sws","transport":{"server_url":"wss://ws.example.com","endpoint":"wss://ws.example.com","signal_url":"wss://ws.example.com","url":"wss://ws.example.com","password":"ws-test","bucket":"bucket-test"},"enabled":true}`
 	if rec := perform(h, http.MethodPost, "/api/routes", bad, authRequest()); rec.Code != http.StatusBadRequest {
-		t.Fatalf("raw_ws without relay = %d: %s", rec.Code, rec.Body.String())
+		t.Fatalf("sws without relay = %d: %s", rec.Code, rec.Body.String())
 	}
 
 	saas := `{"name":"yandex-direct","exit_node_id":` + itoa(exit.ID) +
@@ -84,15 +84,15 @@ func TestStandaloneRouteAPI(t *testing.T) {
 	}
 
 	selfHosted := `{"name":"raw-relay","relay_node_id":` + itoa(relay.ID) + `,"exit_node_id":` + itoa(exit.ID) +
-		`,"transport_type":"raw_ws","transport":{"server_url":"wss://ws.example.com","endpoint":"wss://ws.example.com","signal_url":"wss://ws.example.com","url":"wss://ws.example.com","password":"ws-test","bucket":"bucket-test"},"enabled":true}`
+		`,"transport_type":"sws","transport":{"server_url":"wss://ws.example.com","endpoint":"wss://ws.example.com","signal_url":"wss://ws.example.com","url":"wss://ws.example.com","password":"ws-test","bucket":"bucket-test"},"enabled":true}`
 	rec = perform(h, http.MethodPost, "/api/routes", selfHosted, authRequest())
 	if rec.Code != http.StatusCreated {
-		t.Fatalf("create raw_ws route = %d: %s", rec.Code, rec.Body.String())
+		t.Fatalf("create sws route = %d: %s", rec.Code, rec.Body.String())
 	}
 
 	multi := `{"name":"multi-standalone","exit_node_id":` + itoa(exit.ID) +
 		`,"transport_type":"multi","multi_strategy":"bond","transports":[` +
-		`{"type":"raw_ws","relay_node_id":` + itoa(relay.ID) + `,"transport":{"server_url":"wss://ws2.example.com"}},` +
+		`{"type":"sws","relay_node_id":` + itoa(relay.ID) + `,"transport":{"server_url":"wss://ws2.example.com"}},` +
 		`{"type":"yandex","transport":{"hash":"0123456789abcdef0123456789abcdef"}}` +
 		`],"enabled":true}`
 	rec = perform(h, http.MethodPost, "/api/routes", multi, authRequest())

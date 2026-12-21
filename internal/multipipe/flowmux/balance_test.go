@@ -43,7 +43,7 @@ func pickShares(m *FlowMux, picks int) map[*subflow]int {
 func TestFlowMuxBalancesFastTubes(t *testing.T) {
 	m := testFlowMux(t,
 		[]transport.Transport{fakeTransport{}, fakeTransport{}, fakeTransport{}},
-		[]string{"jellyfin", "raw_ws", "livekit"})
+		[]string{"jellyfin", "sws", "livekit"})
 	for _, sf := range m.subflows {
 		setTubeHealth(sf, 4_000_000, 40*time.Millisecond)
 	}
@@ -68,7 +68,7 @@ func TestFlowMuxBalancesFastTubes(t *testing.T) {
 func TestFlowMuxSkewedBandwidthStillSpreads(t *testing.T) {
 	m := testFlowMux(t,
 		[]transport.Transport{fakeTransport{}, fakeTransport{}, fakeTransport{}},
-		[]string{"jellyfin", "raw_ws", "livekit"})
+		[]string{"jellyfin", "sws", "livekit"})
 	setTubeHealth(m.subflows[0], 50_000_000, 40*time.Millisecond)
 	setTubeHealth(m.subflows[1], 5_000_000, 40*time.Millisecond)
 	setTubeHealth(m.subflows[2], 5_000_000, 40*time.Millisecond)
@@ -121,7 +121,7 @@ func TestFlowMuxBusyTubeIsSkipped(t *testing.T) {
 func TestFlowMuxKeepsSlowTubeInReserve(t *testing.T) {
 	m := testFlowMux(t,
 		[]transport.Transport{fakeTransport{}, fakeTransport{}, fakeTransport{}},
-		[]string{"jellyfin", "raw_ws", "silo"})
+		[]string{"jellyfin", "sws", "silo"})
 	setTubeHealth(m.subflows[0], 4_000_000, 40*time.Millisecond)
 	setTubeHealth(m.subflows[1], 4_000_000, 60*time.Millisecond)
 	setTubeHealth(m.subflows[2], 8_000_000, 400*time.Millisecond)

@@ -79,7 +79,7 @@ func TestGetMultipipeStatusBond(t *testing.T) {
 	installStatusMux(t, &statusMux{snap: status.Snapshot{
 		Mode: status.ModeBond,
 		Subflows: []status.Subflow{
-			{Name: "raw_ws", State: status.StateReady, RTTMs: 42, TxBps: 1024, RxBps: 2048, TxBytes: 10, RxBytes: 20},
+			{Name: "sws", State: status.StateReady, RTTMs: 42, TxBps: 1024, RxBps: 2048, TxBytes: 10, RxBytes: 20},
 			{Name: "silo", State: status.StateReady, RTTMs: 900},
 			{Name: "livekit", State: status.StateDead, LastError: "transport reset"},
 			{Name: "jellyfin", State: status.StatePending},
@@ -96,7 +96,7 @@ func TestGetMultipipeStatusBond(t *testing.T) {
 		t.Fatalf("subflows = %d, want 5", len(snap.Subflows))
 	}
 	want := map[string]string{
-		"raw_ws":   status.StateReady,
+		"sws":      status.StateReady,
 		"silo":     status.StateReady,
 		"livekit":  status.StateDead,
 		"jellyfin": status.StatePending,
@@ -118,14 +118,14 @@ func TestGetMultipipeStatusFlowmux(t *testing.T) {
 	installStatusMux(t, &statusMux{snap: status.Snapshot{
 		Mode: status.ModeFlowMux,
 		Subflows: []status.Subflow{
-			{Name: "raw_ws", State: status.StateReady, RTTMs: 120, TxBps: 10240, RxBps: 524288},
+			{Name: "sws", State: status.StateReady, RTTMs: 120, TxBps: 10240, RxBps: 524288},
 		},
 	}})
 	snap := decodeStatus(t, GetMultipipeStatus())
 	if snap.Mode != status.ModeFlowMux {
 		t.Fatalf("mode = %q, want flowmux", snap.Mode)
 	}
-	if len(snap.Subflows) != 1 || snap.Subflows[0].Name != "raw_ws" {
+	if len(snap.Subflows) != 1 || snap.Subflows[0].Name != "sws" {
 		t.Fatalf("unexpected subflows: %+v", snap.Subflows)
 	}
 	if snap.Subflows[0].RTTMs != 120 || snap.Subflows[0].RxBps != 524288 {
@@ -134,7 +134,7 @@ func TestGetMultipipeStatusFlowmux(t *testing.T) {
 }
 
 func TestGetMultipipeStatusSingleReady(t *testing.T) {
-	rememberSingleTransport("raw_ws")
+	rememberSingleTransport("sws")
 	installStatusMux(t, &fakeMux{doneCh: make(chan struct{})})
 	snap := decodeStatus(t, GetMultipipeStatus())
 	if snap.Mode != status.ModeSingle {
@@ -143,8 +143,8 @@ func TestGetMultipipeStatusSingleReady(t *testing.T) {
 	if len(snap.Subflows) != 1 {
 		t.Fatalf("subflows = %d, want 1", len(snap.Subflows))
 	}
-	if snap.Subflows[0].Name != "raw_ws" {
-		t.Fatalf("name = %q, want raw_ws", snap.Subflows[0].Name)
+	if snap.Subflows[0].Name != "sws" {
+		t.Fatalf("name = %q, want sws", snap.Subflows[0].Name)
 	}
 	if snap.Subflows[0].State != status.StateReady {
 		t.Fatalf("state = %q, want ready", snap.Subflows[0].State)
@@ -191,7 +191,7 @@ func TestGetMultipipeStatusBondAllLiveTubesAreReady(t *testing.T) {
 	installStatusMux(t, &statusMux{snap: status.Snapshot{
 		Mode: status.ModeBond,
 		Subflows: []status.Subflow{
-			{Name: "raw_ws", State: status.StateReady, RTTMs: 40, TxBps: 1 << 20, RxBps: 4 << 20},
+			{Name: "sws", State: status.StateReady, RTTMs: 40, TxBps: 1 << 20, RxBps: 4 << 20},
 			{Name: "jellyfin", State: status.StateReady, RTTMs: 120},
 			{Name: "livekit", State: status.StateReady, RTTMs: 180},
 			{Name: "silo", State: status.StateReady, RTTMs: 900},
@@ -218,7 +218,7 @@ func TestGetMultipipeStatusReportsEngine(t *testing.T) {
 	installStatusMux(t, &statusMux{snap: status.Snapshot{
 		Mode: status.ModeBond,
 		Subflows: []status.Subflow{
-			{Name: "raw_ws", State: status.StateReady},
+			{Name: "sws", State: status.StateReady},
 			{Name: "jellyfin", State: status.StateReady},
 			{Name: "silo", State: status.StateReady},
 			{Name: "livekit", State: status.StateReady},
@@ -234,8 +234,8 @@ func TestGetMultipipeStatusReportsEngine(t *testing.T) {
 	}
 	snap := decodeStatus(t, raw)
 	want := map[string]string{
-		"raw_ws":              "Secure WebSocket",
-		"jellyfin":            "Secure HTTPS stream",
+		"sws":                 "Shampoore WebSocket (sws)",
+		"jellyfin":            "Shampoore HTTPS (shttps)",
 		"silo":                "Secure object storage",
 		"livekit":             "WebRTC datachannel",
 		"yandex":              "Collaborative board",
@@ -256,7 +256,7 @@ func TestGetMultipipeStatusSingleReportsEngine(t *testing.T) {
 	if snap.Mode != status.ModeSingle || len(snap.Subflows) != 1 {
 		t.Fatalf("unexpected snapshot: %+v", snap)
 	}
-	if got := snap.Subflows[0].Engine; got != "Secure HTTPS stream" {
-		t.Fatalf("single engine = %q, want %q", got, "Secure HTTPS stream")
+	if got := snap.Subflows[0].Engine; got != "Shampoore HTTPS (shttps)" {
+		t.Fatalf("single engine = %q, want %q", got, "Shampoore HTTPS (shttps)")
 	}
 }

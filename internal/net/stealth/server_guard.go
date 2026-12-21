@@ -32,6 +32,8 @@ type ServerGuardConfig struct {
 	TimingJitterMs    int
 	StripHeaders      []string
 	UpgradePaths      []string
+
+	HiddenPaths []string
 }
 
 type ServerGuard struct {
@@ -40,6 +42,7 @@ type ServerGuard struct {
 	allowed map[string]struct{}
 	strip   map[string]struct{}
 	upgrade map[string]struct{}
+	hidden  map[string]struct{}
 }
 
 func NewServerGuard(cfg ServerGuardConfig) *ServerGuard {
@@ -63,12 +66,18 @@ func NewServerGuard(cfg ServerGuardConfig) *ServerGuard {
 			"X-Accel-Buffering": {},
 		},
 		upgrade: make(map[string]struct{}, len(cfg.UpgradePaths)),
+		hidden:  make(map[string]struct{}, len(cfg.HiddenPaths)),
 	}
 	for _, method := range cfg.AllowedMethods {
 		g.allowed[strings.ToUpper(strings.TrimSpace(method))] = struct{}{}
 	}
 	for _, header := range cfg.StripHeaders {
 		g.strip[http.CanonicalHeaderKey(strings.TrimSpace(header))] = struct{}{}
+	}
+	for _, hidden := range cfg.HiddenPaths {
+		if hidden = strings.TrimSpace(hidden); hidden != "" {
+			g.hidden[hidden] = struct{}{}
+		}
 	}
 	for _, route := range cfg.UpgradePaths {
 		g.upgrade[route] = struct{}{}
@@ -112,6 +121,15 @@ func (g *ServerGuard) Wrap(next http.Handler) http.Handler {
 	})
 }
 
+func (g *ServerGuard) isHidden(r *http.Request) bool {
+	if g == nil || len(g.hidden) == 0 || r == nil || r.URL == nil {
+		return false
+	}
+	clean := path.Clean("/" + r.URL.Path)
+	_, ok := g.hidden[clean]
+	return ok
+}
+
 func (g *ServerGuard) methodAllowed(method string) bool {
 	_, ok := g.allowed[strings.ToUpper(method)]
 	return ok
@@ -140,7 +158,7 @@ func (g *ServerGuard) serveDecoy(w http.ResponseWriter, r *http.Request, status 
 	}
 
 	name, body, modTime, err := g.decoyAsset(r)
-	if err != nil {
+	if err != nil || g.isHidden(r) {
 		name, body, modTime = "404.html", []byte(g.cfg.DefaultHTML), g.modTime
 	} else if status == http.StatusNotFound {
 		status = http.StatusOK

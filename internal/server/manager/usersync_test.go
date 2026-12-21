@@ -7,13 +7,13 @@ import (
 	"testing"
 
 	"github.com/Esteviredzu/shampoore/internal/app"
-	_ "github.com/Esteviredzu/shampoore/internal/transport/raw_ws"
+	_ "github.com/Esteviredzu/shampoore/internal/transport/sws"
 	"github.com/Esteviredzu/shampoore/internal/userlimit"
 )
 
 func speedSettings(t *testing.T, name, users string) *app.Settings {
 	t.Helper()
-	raw := `{"name":"` + name + `","type":"raw_ws","transport":{
+	raw := `{"name":"` + name + `","type":"sws","transport":{
 		"server_url":"wss://ws.example.com","room":"` + name + `","password":"pw",
 		"multiuser":true,"users":` + users + `}}`
 	var s app.Settings

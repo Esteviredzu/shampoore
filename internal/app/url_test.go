@@ -175,7 +175,7 @@ func TestSanitizeClientTransportRecursesIntoMulti(t *testing.T) {
 	raw := json.RawMessage(`{
 		"strategy":"bond",
 		"transports":[
-			{"type":"raw_ws","transport":{"server_url":"wss://a","user_id":"alice","exit_node_id":"4","multiuser":true,"users":[{"user_id":"bob"}]}},
+			{"type":"sws","transport":{"server_url":"wss://a","user_id":"alice","exit_node_id":"4","multiuser":true,"users":[{"user_id":"bob"}]}},
 			{"type":"yandex","transport":{"hash":"0123456789abcdef0123456789abcdef","users":[]}}
 		],
 		"users":["top-level-must-go"]

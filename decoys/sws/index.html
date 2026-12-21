@@ -1,0 +1,205 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <meta name="theme-color" content="#060a11">
+  <meta name="description" content="PulseMarkets — real-time market terminal for crypto, forex, metals and macro headlines. Streaming quotes, session statistics and a live news wire.">
+  <title>PulseMarkets — Live Crypto, Forex &amp; Market News Terminal</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0%200%2032%2032'%3E%3Crect width='32' height='32' rx='8' fill='%230b1420'/%3E%3Cpath d='M5 19h5l3-9 5 15 3-9h6' fill='none' stroke='%2338bdf8' stroke-width='2.4' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to terminal</a>
+
+  <div class="site-head">
+    <header class="topbar">
+      <div class="topbar__inner">
+        <a class="brand" href="#" aria-label="PulseMarkets home">
+          <span class="brand__mark" aria-hidden="true">
+            <svg viewBox="0 0 32 32" width="32" height="32" role="presentation" focusable="false">
+              <rect x="1" y="1" width="30" height="30" rx="9" fill="#0b1420" stroke="rgba(56,189,248,.35)"></rect>
+              <path d="M5 19h5l3-9 5 15 3-9h6" fill="none" stroke="#38bdf8" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"></path>
+            </svg>
+          </span>
+          <span class="brand__text">
+            <span class="brand__name">Pulse<span>Markets</span></span>
+            <span class="brand__tag">Market terminal</span>
+          </span>
+        </a>
+
+        <nav class="main-nav" aria-label="Primary">
+          <a class="main-nav__link is-active" href="#" aria-current="page">Markets</a>
+          <a class="main-nav__link" href="#">News</a>
+          <a class="main-nav__link" href="#">Terminal</a>
+          <a class="main-nav__link" href="#">Watchlist</a>
+        </nav>
+
+        <div class="topbar__meta">
+          <div class="feed-status" id="feed-status" data-state="connecting" title="Connecting to telemetry stream">
+            <span class="feed-status__dot" aria-hidden="true"></span>
+            <span class="feed-status__text">
+              <span class="feed-status__label" id="feed-status-label" role="status" aria-live="polite">CONNECTING</span>
+              <span class="feed-status__detail" id="feed-status-detail">handshake&hellip;</span>
+            </span>
+          </div>
+          <div class="clock" aria-label="Current UTC time">
+            <span class="clock__zone">UTC</span>
+            <time class="clock__time" id="clock" datetime="">--:--:--</time>
+          </div>
+        </div>
+      </div>
+    </header>
+
+    <nav class="ticker-strip" aria-label="Market tickers">
+      <div class="ticker-strip__track" id="ticker-strip" role="tablist" aria-label="Select an instrument">
+        <button class="ticker is-active" type="button" role="tab" data-symbol="BTC/USDT" aria-selected="true" aria-controls="chart-panel" tabindex="0">
+          <span class="ticker__row">
+            <span class="ticker__symbol">BTC/USDT</span>
+            <span class="ticker__change" data-field="change">&mdash;</span>
+          </span>
+          <span class="ticker__price" data-field="price">&mdash;</span>
+        </button>
+        <button class="ticker" type="button" role="tab" data-symbol="ETH/USDT" aria-selected="false" aria-controls="chart-panel" tabindex="-1">
+          <span class="ticker__row">
+            <span class="ticker__symbol">ETH/USDT</span>
+            <span class="ticker__change" data-field="change">&mdash;</span>
+          </span>
+          <span class="ticker__price" data-field="price">&mdash;</span>
+        </button>
+        <button class="ticker" type="button" role="tab" data-symbol="SOL/USDT" aria-selected="false" aria-controls="chart-panel" tabindex="-1">
+          <span class="ticker__row">
+            <span class="ticker__symbol">SOL/USDT</span>
+            <span class="ticker__change" data-field="change">&mdash;</span>
+          </span>
+          <span class="ticker__price" data-field="price">&mdash;</span>
+        </button>
+        <button class="ticker" type="button" role="tab" data-symbol="EUR/USD" aria-selected="false" aria-controls="chart-panel" tabindex="-1">
+          <span class="ticker__row">
+            <span class="ticker__symbol">EUR/USD</span>
+            <span class="ticker__change" data-field="change">&mdash;</span>
+          </span>
+          <span class="ticker__price" data-field="price">&mdash;</span>
+        </button>
+        <button class="ticker" type="button" role="tab" data-symbol="XAU/USD" aria-selected="false" aria-controls="chart-panel" tabindex="-1">
+          <span class="ticker__row">
+            <span class="ticker__symbol">XAU/USD</span>
+            <span class="ticker__change" data-field="change">&mdash;</span>
+          </span>
+          <span class="ticker__price" data-field="price">&mdash;</span>
+        </button>
+      </div>
+    </nav>
+  </div>
+
+  <main class="terminal" id="main">
+    <section class="panel chart-panel" id="chart-panel" aria-labelledby="chart-title">
+      <header class="chart-panel__head">
+        <div class="chart-panel__identity">
+          <div class="chart-panel__symbol-row">
+            <h1 class="chart-panel__title" id="chart-title">BTC/USDT</h1>
+            <span class="badge" id="chart-venue">SPOT &middot; CRYPTO</span>
+          </div>
+          <p class="chart-panel__price" id="chart-price">&mdash;</p>
+          <p class="chart-panel__delta" id="chart-delta">&mdash;</p>
+        </div>
+
+        <dl class="chart-stats" aria-label="Session statistics">
+          <div class="chart-stats__item">
+            <dt>Session high</dt>
+            <dd id="stat-high">&mdash;</dd>
+          </div>
+          <div class="chart-stats__item">
+            <dt>Session low</dt>
+            <dd id="stat-low">&mdash;</dd>
+          </div>
+          <div class="chart-stats__item">
+            <dt>Last update</dt>
+            <dd id="stat-updated">&mdash;</dd>
+          </div>
+        </dl>
+
+        <div class="chart-toolbar">
+          <div class="segmented" role="group" aria-label="Chart timeframe" id="timeframes">
+            <button class="segmented__btn is-active" type="button" data-timeframe="1H" aria-pressed="true">1H</button>
+            <button class="segmented__btn" type="button" data-timeframe="4H" aria-pressed="false">4H</button>
+            <button class="segmented__btn" type="button" data-timeframe="1D" aria-pressed="false">1D</button>
+          </div>
+          <button class="ghost-button" type="button" id="pause-button" aria-pressed="false">
+            <span class="ghost-button__icon" aria-hidden="true">
+              <svg viewBox="0 0 12 12" width="12" height="12" focusable="false"><path d="M3 2h2v8H3zM7 2h2v8H7z" fill="currentColor"></path></svg>
+            </span>
+            <span id="pause-label">Pause</span>
+          </button>
+        </div>
+      </header>
+
+      <div class="chart-wrap" id="chart-wrap">
+        <canvas id="price-chart" role="img" aria-label="Live price chart for BTC/USDT. Use the ticker tabs to switch instruments.">
+          Live price chart for the selected market. JavaScript is required to render the chart.
+        </canvas>
+        <div class="chart-tooltip" id="chart-tooltip" hidden aria-hidden="true">
+          <span class="chart-tooltip__time" data-tooltip="time">&mdash;</span>
+          <span class="chart-tooltip__price" data-tooltip="price">&mdash;</span>
+        </div>
+      </div>
+
+      <footer class="chart-panel__foot">
+        <span class="chart-foot__live" id="chart-stream">
+          <span class="chart-foot__dot" aria-hidden="true"></span>
+          <span id="chart-stream-label">STREAMING</span>
+        </span>
+        <span class="chart-foot__meta">
+          <span id="chart-points">0 ticks</span>
+          <span aria-hidden="true">&middot;</span>
+          <span>Streaming</span>
+        </span>
+      </footer>
+    </section>
+
+    <aside class="panel news-panel" aria-labelledby="news-title">
+      <header class="panel__head news-panel__head">
+        <div>
+          <h2 class="panel__title" id="news-title">Market Wire</h2>
+          <p class="panel__subtitle">Global headlines &middot; real-time</p>
+        </div>
+        <span class="news-count" id="news-count" aria-label="Headlines displayed">0</span>
+      </header>
+
+      <div class="news-filters" id="news-filters" role="group" aria-label="Filter headlines by category">
+        <button class="chip is-active" type="button" data-category="all" aria-pressed="true">All</button>
+        <button class="chip" type="button" data-category="crypto" aria-pressed="false">Crypto</button>
+        <button class="chip" type="button" data-category="markets" aria-pressed="false">Markets</button>
+        <button class="chip" type="button" data-category="macro" aria-pressed="false">Macro</button>
+        <button class="chip" type="button" data-category="commodities" aria-pressed="false">Commodities</button>
+      </div>
+
+      <ul class="news-list" id="news-list" aria-live="polite" aria-relevant="additions"></ul>
+      <p class="news-empty" id="news-empty" hidden>No headlines in this category yet. Stand by&hellip;</p>
+    </aside>
+  </main>
+
+  <footer class="site-footer">
+    <div class="site-footer__inner">
+      <p>&copy; 2026 PulseMarkets Data Services. Quotes are indicative and provided for information purposes only; they are not investment advice and may differ from executable prices on a venue.</p>
+      <p class="site-footer__meta">
+        <span>Feed: <strong id="footer-mode">CONNECTING</strong></span>
+        <span aria-hidden="true">&middot;</span>
+        <span>Protocol: <code>telemetry.v1</code></span>
+        <span aria-hidden="true">&middot;</span>
+        <span>Build 2.4.1</span>
+      </p>
+    </div>
+  </footer>
+
+  <noscript>
+    <p class="noscript">PulseMarkets needs JavaScript enabled to render the live chart and news feed.</p>
+  </noscript>
+
+  <div class="sr-only" id="sr-announcer" aria-live="polite" aria-atomic="true"></div>
+
+  <script src="app.js" defer></script>
+</body>
+</html>
+

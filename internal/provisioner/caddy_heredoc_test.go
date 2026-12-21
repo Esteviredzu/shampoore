@@ -13,7 +13,7 @@ import (
 	"github.com/Esteviredzu/shampoore/internal/panelstore"
 )
 
-func TestRelayCaddyfileHeredocSyntaxForSiloAndRawWS(t *testing.T) {
+func TestRelayCaddyfileHeredocSyntaxForSiloAndSWS(t *testing.T) {
 	node := panelstore.Node{
 		ID:               1,
 		Name:             "relay-caddy",
@@ -24,7 +24,7 @@ func TestRelayCaddyfileHeredocSyntaxForSiloAndRawWS(t *testing.T) {
 	exit := panelstore.Node{ID: 2, Name: "exit", IsExit: true, NodeSecret: "exit-secret"}
 	routes := []panelstore.Route{
 		{ID: 10, Name: "raw", RelayNodeID: node.ID, ExitNodeID: exit.ID,
-			TransportType: TransportRawWS, Transport: testTransport(TransportRawWS, "ws.example.com"), Enabled: true},
+			TransportType: TransportSWS, Transport: testTransport(TransportSWS, "ws.example.com"), Enabled: true},
 		{ID: 11, Name: "silo", RelayNodeID: node.ID, ExitNodeID: exit.ID,
 			TransportType: TransportSilo, Transport: testTransport(TransportSilo, "s3.example.com"), Enabled: true},
 	}
@@ -38,10 +38,10 @@ func TestRelayCaddyfileHeredocSyntaxForSiloAndRawWS(t *testing.T) {
 	}
 	caddy := string(file.Data)
 
-	if !strings.Contains(caddy, "reverse_proxy relay-route-10:8787") {
-		t.Fatalf("Caddyfile lost the raw_ws upstream:\n%s", caddy)
+	if !strings.Contains(caddy, "reverse_proxy 127.0.0.1:8787") {
+		t.Fatalf("Caddyfile lost the sws upstream:\n%s", caddy)
 	}
-	if !strings.Contains(caddy, "reverse_proxy relay-route-11:9000") {
+	if !strings.Contains(caddy, "reverse_proxy 127.0.0.1:9000") {
 		t.Fatalf("Caddyfile lost the silo upstream:\n%s", caddy)
 	}
 	if !strings.Contains(caddy, "header_up Accept-Encoding identity") {

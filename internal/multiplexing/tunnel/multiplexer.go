@@ -62,8 +62,9 @@ type Config struct {
 }
 
 const (
-	defaultPingInterval = 5 * time.Second
-	helloRetryInterval  = 500 * time.Millisecond
+	defaultPingInterval     = 5 * time.Second
+	helloRetryInterval      = 500 * time.Millisecond
+	handshakePendingBackoff = 20 * time.Millisecond
 
 	helloReadyBudget = 5 * time.Second
 
@@ -355,6 +356,19 @@ func (m *TunnelMultiplexer) resetHelloGateLocked() {
 	m.helloClosed = false
 }
 
+func (m *TunnelMultiplexer) reopenHelloGateLocked() {
+	ready := m.helloReady
+	closed := m.helloClosed
+	m.helloReady = make(chan struct{})
+	m.helloEpoch = 0
+	m.helloErr = nil
+	m.helloSettled = false
+	m.helloClosed = false
+	if ready != nil && !closed {
+		close(ready)
+	}
+}
+
 func (m *TunnelMultiplexer) helloSatisfiedLocked() bool {
 	if !m.hasClientIdentity() {
 		return true
@@ -368,8 +382,8 @@ func (m *TunnelMultiplexer) settleHello(epoch uint32, err error) {
 		m.mu.Unlock()
 		return
 	}
-	if m.helloSettled && (m.helloErr == nil || err != nil) {
 
+	if m.helloSettled && (m.helloErr == nil || err != nil) {
 		m.mu.Unlock()
 		return
 	}
@@ -489,11 +503,11 @@ func (m *TunnelMultiplexer) sendHelloLocked(ctx context.Context) {
 		return
 	}
 	if err := m.flushOutbound(ctx); err != nil {
-
 		if !isBenignFlushError(err) {
 			m.logger.Debug("tunnel: flush hello: ", err)
 		}
 
+		m.settleHello(epoch, err)
 		return
 	}
 	m.settleHello(epoch, nil)
@@ -1474,6 +1488,15 @@ func (m *TunnelMultiplexer) receiveLoop() {
 			if ctx.Err() != nil {
 				return
 			}
+
+			if errors.Is(err, transport.ErrHandshakePending) {
+				select {
+				case <-time.After(handshakePendingBackoff):
+				case <-ctx.Done():
+					return
+				}
+				continue
+			}
 			if errors.Is(err, transport.ErrTransportReset) {
 				m.logger.Warn("tunnel: transport reset; closing all streams")
 				decoder.Reset()
@@ -1545,7 +1568,8 @@ func (m *TunnelMultiplexer) handleTransportReset() {
 	m.sessionUser = ""
 	m.sessionExit = ""
 	m.authRejected = false
-	m.resetHelloGateLocked()
+	m.reopenHelloGateLocked()
+	m.helloAcked.Store(false)
 	m.mu.Unlock()
 
 	dropped := m.queuedBytes.Load()
@@ -1558,12 +1582,13 @@ func (m *TunnelMultiplexer) handleTransportReset() {
 
 	flushCtx, cancel := context.WithTimeout(context.Background(), closeFlushTimeout)
 	defer cancel()
-	m.sendReset(flushCtx, epoch)
+
 	if m.hasClientIdentity() {
 		m.sendHelloLocked(flushCtx)
 	} else {
 		m.settleHello(epoch, nil)
 	}
+	m.sendReset(flushCtx, epoch)
 }
 
 func (m *TunnelMultiplexer) failSession(reason error) {
@@ -1613,15 +1638,28 @@ func (m *TunnelMultiplexer) noteRemoteEpoch(epoch uint32) bool {
 	previous := m.remoteEpoch
 	m.retireEpochLocked(previous)
 	m.remoteEpoch = epoch
+
+	m.helloAcked.Store(false)
+	m.reopenHelloGateLocked()
 	m.mu.Unlock()
 
 	m.logger.Warn("tunnel: remote session epoch changed (", previous, " -> ",
 		epoch, "); closing all streams")
 	m.closeAllStreams(transport.ErrTransportReset)
+	m.resendHelloAfterRemoteEpoch()
 	if notify := m.cfg.OnRemoteEpochChange; notify != nil {
 		notify(previous, epoch)
 	}
 	return true
+}
+
+func (m *TunnelMultiplexer) resendHelloAfterRemoteEpoch() {
+	if !m.hasClientIdentity() {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), closeFlushTimeout)
+	defer cancel()
+	m.sendHello(ctx)
 }
 
 func (m *TunnelMultiplexer) retireEpochLocked(epoch uint32) {

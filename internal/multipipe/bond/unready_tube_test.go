@@ -39,7 +39,7 @@ func TestBondStatusNeverReportsAnUnreadyTubeAsReady(t *testing.T) {
 
 	m, err := NewMux(
 		[]transport.Transport{unready, ready},
-		[]string{"0-livekit", "1-raw_ws"},
+		[]string{"0-livekit", "1-sws"},
 		testLogger{},
 	)
 	if err != nil {
@@ -86,7 +86,7 @@ func TestBondStatusNeverReportsAnUnreadyTubeAsReady(t *testing.T) {
 		t.Fatalf("last_error = %q, want the concrete connect failure", livekit.LastError)
 	}
 
-	if ws := byName["raw_ws"]; ws.State != status.StateReady {
+	if ws := byName["sws"]; ws.State != status.StateReady {
 		t.Fatalf("the ready tube is not ready: %+v", ws)
 	}
 }

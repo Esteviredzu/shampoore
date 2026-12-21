@@ -32,7 +32,7 @@ func mkRelay(t *testing.T, s *Store, name, domain string) Node {
 	return n
 }
 
-func rawWSTransport(domain string) []byte {
+func swsTransport(domain string) []byte {
 	return []byte(`{"server_url":"wss://` + domain + `","room":"room-1"}`)
 }
 
@@ -168,8 +168,8 @@ func TestRouteCRUDAndCascade(t *testing.T) {
 		Name:          "direct",
 		RelayNodeID:   relay.ID,
 		ExitNodeID:    relay.ID,
-		TransportType: TransportRawWS,
-		Transport:     rawWSTransport("ws.example.com"),
+		TransportType: TransportSWS,
+		Transport:     swsTransport("ws.example.com"),
 		Enabled:       true,
 	})
 	if err != nil {
@@ -304,8 +304,8 @@ func TestActiveUsersAndLimits(t *testing.T) {
 		Name:          "route",
 		RelayNodeID:   relay.ID,
 		ExitNodeID:    exit.ID,
-		TransportType: TransportRawWS,
-		Transport:     rawWSTransport("ws.example.com"),
+		TransportType: TransportSWS,
+		Transport:     swsTransport("ws.example.com"),
 		Enabled:       true,
 	})
 	if err != nil {

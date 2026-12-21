@@ -18,11 +18,11 @@ func TestRenderExitRunsChildAndMultiSideBySide(t *testing.T) {
 	}
 	childA := panelstore.Route{
 		ID: 7, Name: "raw-a", RelayNodeID: relay.ID, ExitNodeID: exit.ID,
-		TransportType: TransportRawWS, Transport: testTransport(TransportRawWS, "a.example.com"), Enabled: true,
+		TransportType: TransportSWS, Transport: testTransport(TransportSWS, "a.example.com"), Enabled: true,
 	}
 	childB := panelstore.Route{
 		ID: 8, Name: "raw-b", RelayNodeID: relay.ID, ExitNodeID: exit.ID,
-		TransportType: TransportRawWS, Transport: testTransport(TransportRawWS, "b.example.com"), Enabled: true,
+		TransportType: TransportSWS, Transport: testTransport(TransportSWS, "b.example.com"), Enabled: true,
 	}
 	multi := panelstore.Route{
 		ID: 9, Name: "bond", RelayNodeID: relay.ID, ExitNodeID: exit.ID,

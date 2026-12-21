@@ -10,7 +10,7 @@ import (
 func TestSubflowsPrefersSubRouteIDs(t *testing.T) {
 	child := panelstore.Route{
 		ID: 7, Name: "child", ExitNodeID: 2, RelayNodeID: 3,
-		TransportType: "raw_ws", Transport: []byte(`{"server_url":"wss://ws.example.com"}`), Enabled: true,
+		TransportType: "sws", Transport: []byte(`{"server_url":"wss://ws.example.com"}`), Enabled: true,
 	}
 	route := panelstore.Route{
 		ID: 9, Name: "multi", TransportType: "multi",

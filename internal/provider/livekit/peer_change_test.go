@@ -175,8 +175,8 @@ func TestSendMessageSurvivesABudgetExhaustingBurst(t *testing.T) {
 	h.simulatePeerJoin("server-1")
 	h.start(t)
 
-	chunk := make([]byte, maxPacketSize)
-	frames := (maxOutboundBytes / maxPacketSize) * 2
+	chunk := make([]byte, h.pipe.MaxMessageSize())
+	frames := (maxOutboundBytes / len(chunk)) * 2
 
 	var wg sync.WaitGroup
 	wg.Add(1)

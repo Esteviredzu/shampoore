@@ -117,7 +117,7 @@ func TestRoomReconnectKeepsTheSecureSession(t *testing.T) {
 	pipe.lastRecv.Store(old)
 
 	p := &Provider{logger: nopLogger{}, pipe: pipe}
-	p.afterReconnect(pipe, true)
+	p.afterReconnect(pipe, true, "server-1", "server-1")
 
 	select {
 	case err := <-pipe.resetCh:
@@ -129,7 +129,7 @@ func TestRoomReconnectKeepsTheSecureSession(t *testing.T) {
 	}
 
 	pipe.lastRecv.Store(old)
-	p.afterReconnect(pipe, false)
+	p.afterReconnect(pipe, false, "", "")
 	if got := pipe.lastRecv.Load(); got != old {
 		t.Fatal("a first connect must not touch the liveness baseline")
 	}

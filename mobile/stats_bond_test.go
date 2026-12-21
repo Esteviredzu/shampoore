@@ -45,7 +45,7 @@ func installStatsMux(t *testing.T, mux multiplexing.StreamMultiplexer, ttl time.
 }
 
 func TestGetStatsBondAggregatesRealtimeRates(t *testing.T) {
-	kinds := []string{"raw_ws", "jellyfin", "livekit", "silo"}
+	kinds := []string{"sws", "jellyfin", "livekit", "silo"}
 
 	layers := []transport.Layer{{
 		Kind: "mux", Type: "bond",
@@ -65,7 +65,7 @@ func TestGetStatsBondAggregatesRealtimeRates(t *testing.T) {
 		snap: status.Snapshot{
 			Mode: status.ModeBond,
 			Subflows: []status.Subflow{
-				{Name: "raw_ws", State: status.StateReady, TxBps: 1024, RxBps: 4096},
+				{Name: "sws", State: status.StateReady, TxBps: 1024, RxBps: 4096},
 				{Name: "jellyfin", State: status.StateReady, TxBps: 512, RxBps: 2048},
 				{Name: "livekit", State: status.StateReady, TxBps: 256, RxBps: 1024},
 				{Name: "silo", State: status.StateReady, TxBps: 128, RxBps: 512},
@@ -145,8 +145,8 @@ var _ transport.Telemetry = (*bondTelemetryMux)(nil)
 
 func TestGetStatsReportsEnginePerSubflow(t *testing.T) {
 	kinds := map[string]string{
-		"raw_ws":   "Secure WebSocket",
-		"jellyfin": "Secure HTTPS stream",
+		"sws":      "Shampoore WebSocket (sws)",
+		"jellyfin": "Shampoore HTTPS (shttps)",
 		"silo":     "Secure object storage",
 		"livekit":  "WebRTC datachannel",
 	}

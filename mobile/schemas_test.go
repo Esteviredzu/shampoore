@@ -43,7 +43,7 @@ func TestGetTransportSchemasCarriesEngineAndDomain(t *testing.T) {
 	cases := []struct {
 		kind, engine, domain, scheme string
 	}{
-		{"raw_ws", "sws", "server_url", "wss"},
+		{"sws", "sws", "server_url", "wss"},
 		{"jellyfin", "shttps", "url", "https"},
 		{"silo", "sobj", "endpoint", "https"},
 		{"livekit_datachannel", "rtc", "signal_url", "https"},

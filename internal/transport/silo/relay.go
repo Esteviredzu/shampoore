@@ -65,8 +65,9 @@ func (relayProvider) RelayAsset(ctx capability.RelayContext) (capability.RelayAs
 		return capability.RelayAsset{}, err
 	}
 	return capability.RelayAsset{
-		Name:          name,
-		Upstream:      name + ":9000",
+		Name: name,
+
+		Upstream:      fmt.Sprintf("127.0.0.1:%d", port),
 		LocalUpstream: fmt.Sprintf("127.0.0.1:%d", port),
 		Compose:       buf.Bytes(),
 		HTTP: &capability.RelayHTTPGuard{

@@ -221,7 +221,7 @@ func TestBondStatusReportsEveryState(t *testing.T) {
 		newBarrierTransport(nil),
 		newBarrierTransport(nil),
 	}
-	names := []string{"0-raw_ws", "1-silo", "2-livekit"}
+	names := []string{"0-sws", "1-silo", "2-livekit"}
 	mux, err := NewMux(
 		[]transport.Transport{paths[0], paths[1], paths[2]},
 		names,
@@ -325,7 +325,7 @@ func TestBondStatusKeepsEveryLiveTubeReady(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	names := []string{"0-raw_ws", "1-jellyfin", "2-livekit", "3-silo"}
+	names := []string{"0-sws", "1-jellyfin", "2-livekit", "3-silo"}
 	transports := make([]transport.Transport, len(names))
 	paths := make([]*barrierTransport, len(names))
 	for i := range names {

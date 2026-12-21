@@ -43,7 +43,7 @@ func TestInspectContainersCommandQuotesIDs(t *testing.T) {
 	if !strings.Contains(cmd, "abc") || !strings.Contains(cmd, "id-2") {
 		t.Fatalf("ids are missing: %q", cmd)
 	}
-	if !strings.Contains(cmd, `'{{.Name}} {{.State.Status}}'`) {
+	if !strings.Contains(cmd, `'{{.Name}} {{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}{{else}}-{{end}}'`) {
 		t.Fatalf("format is not quoted: %q", cmd)
 	}
 }
@@ -170,5 +170,42 @@ func TestSetNodeRunningFailsWhenContainerStaysCreated(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "shampoore-server") {
 		t.Fatalf("error = %v, want the container name", err)
+	}
+}
+
+func TestParseContainerStatesCarriesHealth(t *testing.T) {
+	states := parseContainerStates("/shampoore-caddy running starting\n/shampoore-server running -")
+	if len(states) != 2 {
+		t.Fatalf("states = %+v", states)
+	}
+	if states[0].Health != "starting" {
+		t.Fatalf("health = %q, want starting", states[0].Health)
+	}
+	if !states[0].running() || states[1].ready() == false {
+		t.Fatalf("running() must ignore health: %+v", states)
+	}
+	if states[0].ready() {
+		t.Fatal("a container still starting its healthcheck is not ready")
+	}
+	if !states[1].ready() {
+		t.Fatal("a container without a healthcheck is ready once running")
+	}
+}
+
+func TestContainersReadyRequiresHealthcheck(t *testing.T) {
+	if containersReady([]containerState{{Name: "caddy", State: "running", Health: "starting"}}) {
+		t.Fatal("starting health was accepted as ready")
+	}
+	if !containersReady([]containerState{{Name: "caddy", State: "running", Health: "healthy"}}) {
+		t.Fatal("healthy was rejected")
+	}
+	if !containersReady([]containerState{{Name: "relay", State: "running", Health: "-"}}) {
+		t.Fatal("an unchecked container was rejected")
+	}
+	if containersReady(nil) {
+		t.Fatal("an empty container list counted as ready")
+	}
+	if containersReady([]containerState{{Name: "caddy", State: "running", Health: "unhealthy"}}) {
+		t.Fatal("unhealthy was accepted")
 	}
 }

@@ -1,13 +1,13 @@
 package bond
 
 import (
-	"github.com/Esteviredzu/shampoore/internal/transport/raw_ws"
 	"github.com/Esteviredzu/shampoore/internal/transport/silo"
+	"github.com/Esteviredzu/shampoore/internal/transport/sws"
 )
 
 func init() {
-	raw_ws.RegisterClientBuilders()
-	raw_ws.RegisterServerBuilders()
+	sws.RegisterClientBuilders()
+	sws.RegisterServerBuilders()
 	silo.RegisterClientBuilders()
 	silo.RegisterServerBuilders()
 }

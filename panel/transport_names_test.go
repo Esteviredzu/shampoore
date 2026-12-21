@@ -1,7 +1,7 @@
 package panel
 
 const (
-	TransportRawWS   = "raw_ws"
+	TransportSWS     = "sws"
 	TransportSilo    = "silo"
 	TransportLiveKit = "livekit"
 	TransportMulti   = "multi"

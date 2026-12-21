@@ -39,8 +39,8 @@ func TestYandexGeneratedLinkAndExitConfigShareSecurePipeKey(t *testing.T) {
 	}
 	relayRoute, err := store.CreateRoute(ctx, panelstore.Route{
 		Name: "yandex-key-relay", RelayNodeID: relayNode.ID, ExitNodeID: exitNode.ID,
-		TransportType: TransportRawWS,
-		Transport:     json.RawMessage(`{"server_url":"https://raw.example.com","room":"yandex-key","password":"raw-key","raw_ws_password":"raw-key"}`),
+		TransportType: TransportSWS,
+		Transport:     json.RawMessage(`{"server_url":"https://raw.example.com","room":"yandex-key","password":"raw-key","sws_password":"raw-key"}`),
 		Enabled:       true,
 	})
 	if err != nil {

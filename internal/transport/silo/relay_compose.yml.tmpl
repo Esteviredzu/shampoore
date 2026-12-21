@@ -10,6 +10,7 @@
       MINIO_BROWSER: "off"
     volumes:
       - ./{{ .Name }}-data:/data
-{{ if .LocalRelay }}    ports:
+    ports:
+      # Caddy runs with host networking, so it reaches this service over loopback.
+      # Publishing on 127.0.0.1 keeps the port off the public interface.
       - "127.0.0.1:{{ .Port }}:9000"
-{{ end }}

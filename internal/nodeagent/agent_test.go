@@ -80,7 +80,7 @@ func multiuserSettings(t *testing.T, multiuser bool) *app.Settings {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return &app.Settings{Name: "route-1", Type: "raw_ws", Transport: raw}
+	return &app.Settings{Name: "route-1", Type: "sws", Transport: raw}
 }
 
 func TestSyncOnceReportsDeltasAndUpdatesUsers(t *testing.T) {
@@ -167,7 +167,7 @@ func TestPatchUsersFillsMultiChildren(t *testing.T) {
 	raw := json.RawMessage(`{
 		"strategy": "bond",
 		"transports": [
-			{"type": "raw_ws", "transport": {"multiuser": true, "room": "route-9"}},
+			{"type": "sws", "transport": {"multiuser": true, "room": "route-9"}},
 			{"type": "silo", "transport": {"multiuser": true, "tunnel_id": "route-9"}},
 			{"type": "livekit_datachannel", "transport": {"multiuser": false}}
 		]

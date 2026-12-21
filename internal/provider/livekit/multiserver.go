@@ -24,7 +24,6 @@ import (
 	"github.com/Esteviredzu/shampoore/internal/multiplexing"
 	"github.com/Esteviredzu/shampoore/internal/multiplexing/tunnel"
 	"github.com/Esteviredzu/shampoore/internal/net/stealth"
-	"github.com/Esteviredzu/shampoore/internal/net/utlsdial"
 	"github.com/Esteviredzu/shampoore/internal/transport/muserserver"
 )
 
@@ -87,10 +86,12 @@ type MultiServer struct {
 
 	serverTTL time.Duration
 
-	connectRoom roomDialFunc
-	deleteRoom  func(ctx context.Context, room string) error
-	session     *stealth.Session
-	httpClient  *http.Client
+	connectRoom   roomDialFunc
+	deleteRoom    func(ctx context.Context, room string) error
+	session       *stealth.Session
+	signal        *signalSession
+	restoreSignal func()
+	httpClient    *http.Client
 
 	mu           sync.Mutex
 	handler      app.SessionHandler
@@ -116,11 +117,7 @@ func NewMultiServer(
 ) *MultiServer {
 	cfg.applyDefaults()
 	muxCfg.Registry = registry
-	profile := utlsdial.NormalizeProfile(utlsdial.Profile(strings.TrimSpace(cfg.UTLSProfile)))
-	if profile == utlsdial.ProfileRandom {
-		profile = utlsdial.ProfileChrome
-	}
-	sess := stealth.NewSession(stealth.SessionConfig{Profile: profile})
+	signal := newSignalSession(cfg.UTLSProfile, cfg.SignalURL)
 	m := &MultiServer{
 		cfg:          cfg,
 		logger:       logger,
@@ -132,11 +129,12 @@ func NewMultiServer(
 		starting:     make(map[string]struct{}),
 		syncInterval: defaultSyncInterval,
 		syncCh:       make(chan struct{}, 1),
-		session:      sess,
-		httpClient:   sess.HTTPClient(stealth.HTTPClientOptions{}),
+		signal:       signal,
+		session:      signal.session,
+		httpClient:   signal.session.HTTPClient(stealth.HTTPClientOptions{}),
 	}
 	m.connectRoom = func(ctx context.Context, url, token string, events roomEvents) (roomSession, error) {
-		return connectLiveKitRoomWithSession(ctx, url, token, events, sess)
+		return connectLiveKitRoomWithSession(ctx, url, token, events, signal)
 	}
 	m.deleteRoom = m.deleteRemoteRoom
 	return m
@@ -167,10 +165,10 @@ func (m *MultiServer) transportSink() app.SessionTransportSink {
 }
 
 func connectLiveKitRoom(ctx context.Context, url, token string, events roomEvents) (roomSession, error) {
-	return connectLiveKitRoomWithSession(ctx, url, token, events, stealth.NewSession(stealth.SessionConfig{}))
+	return connectLiveKitRoomWithSession(ctx, url, token, events, newSignalSession("", url))
 }
 
-func connectLiveKitRoomWithSession(ctx context.Context, url, token string, events roomEvents, sess *stealth.Session) (roomSession, error) {
+func connectLiveKitRoomWithSession(ctx context.Context, url, token string, events roomEvents, _ *signalSession) (roomSession, error) {
 	cb := &lksdk.RoomCallback{
 		ParticipantCallback: lksdk.ParticipantCallback{
 			OnDataPacket: func(data lksdk.DataPacket, params lksdk.DataReceiveParams) {
@@ -212,7 +210,7 @@ func connectLiveKitRoomWithSession(ctx context.Context, url, token string, event
 	}
 	room := lksdk.NewRoom(cb)
 
-	err := room.JoinWithContextAndToken(ctx, url, token, defaultRoomConnectOptions().options()...)
+	err := room.JoinWithContextAndToken(ctx, url, token, serverRoomConnectOptions().options()...)
 	if err != nil {
 		return nil, err
 	}
@@ -233,6 +231,10 @@ func (m *MultiServer) Start(ctx context.Context) error {
 	m.ctx = serveCtx
 	m.cancel = cancel
 	m.started = true
+
+	if m.restoreSignal == nil {
+		m.restoreSignal = installSignalDialer(m.signal)
+	}
 	m.mu.Unlock()
 
 	if m.registry != nil {
@@ -270,8 +272,13 @@ func (m *MultiServer) Stop(ctx context.Context) error {
 	}
 	m.cancel = nil
 	m.unsubscribe = nil
+	restore := m.restoreSignal
+	m.restoreSignal = nil
 	m.mu.Unlock()
 
+	if restore != nil {
+		restore()
+	}
 	if unsub != nil {
 		unsub()
 	}
@@ -472,6 +479,11 @@ func (m *MultiServer) openSession(
 
 	pipe := newPipe(roomConn.LocalParticipant(), m.cfg.DataTopic, userID)
 
+	audio := newAudioTrack(m.logger)
+	if m.cfg.audioTrackEnabled() {
+		audio.attach(sessionCtx, roomConn.LocalParticipant())
+	}
+
 	pipe.SetAdoptFirstPacket(true)
 	pipe.SetRoomConnectedFunc(func() bool {
 		return sessionCtx.Err() == nil
@@ -536,6 +548,7 @@ func (m *MultiServer) openSession(
 
 	session.mu.Lock()
 	session.roomConn = roomConn
+	session.audio = audio
 	session.pipe = pipe
 	session.mux = mux
 	session.aggregated = aggregated
@@ -704,6 +717,7 @@ type activeSession struct {
 	roomConn       roomSession
 	pipe           *Pipe
 	mux            *tunnel.TunnelMultiplexer
+	audio          *audioTrack
 	aggregated     bool
 	release        func()
 	aggregatedDone <-chan struct{}
@@ -780,16 +794,21 @@ func (s *activeSession) closeWith(reason string, deleteRoom bool) {
 	s.closed = true
 	mux := s.mux
 	pipe := s.pipe
+	audio := s.audio
 	roomConn := s.roomConn
 	release := s.release
 	s.mux = nil
 	s.pipe = nil
+	s.audio = nil
 	s.roomConn = nil
 	s.release = nil
 	s.mu.Unlock()
 
 	s.server.logger.Info("livekit: closing session ", s.room, " (", reason, ")")
 	s.cancel()
+	if audio != nil {
+		audio.detach()
+	}
 
 	if release != nil {
 		s.releaseOnce.Do(release)

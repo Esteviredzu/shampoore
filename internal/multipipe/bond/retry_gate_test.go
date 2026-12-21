@@ -97,7 +97,7 @@ func TestBondTubeRestartsAreSerializedByTheRetryGate(t *testing.T) {
 	defer cancel()
 
 	var active, peak atomic.Int32
-	names := []string{"0-silo", "1-raw_ws", "2-jellyfin"}
+	names := []string{"0-silo", "1-sws", "2-jellyfin"}
 	tubes := make([]tubeLike, len(names))
 	flaky := make([]*gatedFlakyTransport, len(names))
 	for i := range names {
@@ -179,7 +179,7 @@ func TestBondStartSerializationEngagesOnSuccess(t *testing.T) {
 
 	m, err := NewMux(
 		[]transport.Transport{ready, other},
-		[]string{"0-raw_ws", "1-livekit"},
+		[]string{"0-sws", "1-livekit"},
 		testLogger{},
 	)
 	if err != nil {

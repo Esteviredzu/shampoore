@@ -28,7 +28,7 @@ func TestRequestTubeRestartSkipsSelfHealingTransports(t *testing.T) {
 	defer cancel()
 
 	self := &selfHealingTestTube{}
-	bc := NewBondConn(ctx, []string{"0-raw_ws"}, []tubeLike{self}, testLogger{})
+	bc := NewBondConn(ctx, []string{"0-sws"}, []tubeLike{self}, testLogger{})
 	defer func() { _ = bc.Close() }()
 
 	sf := bc.sched.list()[0]

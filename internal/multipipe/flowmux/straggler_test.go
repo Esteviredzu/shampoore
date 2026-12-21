@@ -111,7 +111,7 @@ func TestWatchSubflowsRemovesDeadTube(t *testing.T) {
 
 func TestLatencyFilterKeepsA180msTubeNextToA40msTube(t *testing.T) {
 	m := testFlowMux(t,
-		[]transport.Transport{fakeTransport{}, fakeTransport{}}, []string{"raw_ws", "jellyfin"})
+		[]transport.Transport{fakeTransport{}, fakeTransport{}}, []string{"sws", "jellyfin"})
 	for i, sf := range m.subflows {
 		sf.healthMu.Lock()
 		sf.medianRTT = []time.Duration{40 * time.Millisecond, 180 * time.Millisecond}[i]

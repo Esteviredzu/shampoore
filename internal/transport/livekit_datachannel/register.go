@@ -22,7 +22,7 @@ import (
 )
 
 var defaults = app.Values{
-	"mux_flush_ms":        5,
+	"mux_flush_ms":        20,
 	"mux_flush_threshold": 12000,
 }
 
@@ -64,6 +64,16 @@ func init() {
 				Required: true,
 			},
 			{
+				Key:         "decoy_repo_url",
+				Label:       "Сайт-заглушка / Decoy repo URL",
+				Type:        app.FieldTypeText,
+				Required:    false,
+				ServerOnly:  true,
+				Role:        app.RoleDecoyRepo,
+				Placeholder: "https://github.com/owner/site",
+				Hint:        "GitHub repository or .zip archive served as the decoy site; when empty the built-in conferencing portal is deployed",
+			},
+			{
 				Key:         "room",
 				Label:       "Room",
 				Type:        app.FieldTypeText,
@@ -78,7 +88,7 @@ func init() {
 				Label:       "Data Topic",
 				Type:        app.FieldTypeText,
 				Advanced:    true,
-				Placeholder: "shampoore",
+				Placeholder: "chat",
 			},
 			{
 				Key:      "user_id",
@@ -105,6 +115,15 @@ func init() {
 				Required:    false,
 				Advanced:    true,
 				Placeholder: "shampoore",
+			},
+			{
+				Key:      "audio_track",
+				Label:    "Publish a microphone track",
+				Type:     app.FieldTypeBool,
+				Required: false,
+				Advanced: true,
+				Default:  "true",
+				Hint:     "publishes a silent Opus track so the participant looks like a browser in the room",
 			},
 			{
 				Key:         "utls_profile",
@@ -229,7 +248,7 @@ func buildClient(
 	t := lk.NewTransport(pipe)
 
 	logger.Info("livekit_datachannel: ready (max_msg=", t.MaxMessageSize(),
-		" flush_ms=", eff.Int("mux_flush_ms", 5),
+		" flush_ms=", eff.Int("mux_flush_ms", 20),
 		" flush_threshold=", eff.Int("mux_flush_threshold", 12000), ")")
 
 	return &app.BuildResult{
@@ -330,7 +349,7 @@ func buildSubscriptionConfig(p app.RouteParams) (app.Settings, error) {
 		SignalURL:  signalURL,
 		APIKey:     p.Secret("livekit_api_key"),
 		APISecret:  p.Secret("livekit_api_secret"),
-		DataTopic:  "shampoore",
+		DataTopic:  "chat",
 		RoomPrefix: routeRoomPrefix(p),
 		UserID:     p.UserID,
 		ExitNodeID: p.ExitNodeID,
@@ -357,7 +376,7 @@ func buildServerConfig(p app.RouteParams) (app.Settings, error) {
 		APISecret:  p.Secret("livekit_api_secret"),
 		Multiuser:  true,
 		Users:      make([]auth.UserSpec, 0),
-		DataTopic:  "shampoore",
+		DataTopic:  "chat",
 		RoomPrefix: routeRoomPrefix(p),
 	}
 	if err := cfg.ValidateForRole("server"); err != nil {

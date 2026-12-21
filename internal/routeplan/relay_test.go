@@ -12,10 +12,10 @@ func TestRelayInstancesUseUniqueServicesAndPorts(t *testing.T) {
 	exit := panelstore.Node{ID: 2, Name: "exit", IsExit: true}
 	nodes := []panelstore.Node{relay, exit}
 	routes := []panelstore.Route{
-		{ID: 10, Name: "raw-a", RelayNodeID: relay.ID, ExitNodeID: exit.ID, TransportType: "raw_ws",
-			Transport: []byte(`{"server_url":"wss://ws-a.example.com","password":"a","raw_ws_password":"a"}`), Enabled: true},
-		{ID: 11, Name: "raw-b", RelayNodeID: relay.ID, ExitNodeID: exit.ID, TransportType: "raw_ws",
-			Transport: []byte(`{"server_url":"wss://ws-b.example.com","password":"b","raw_ws_password":"b"}`), Enabled: true},
+		{ID: 10, Name: "raw-a", RelayNodeID: relay.ID, ExitNodeID: exit.ID, TransportType: "sws",
+			Transport: []byte(`{"server_url":"wss://ws-a.example.com","password":"a","sws_password":"a"}`), Enabled: true},
+		{ID: 11, Name: "raw-b", RelayNodeID: relay.ID, ExitNodeID: exit.ID, TransportType: "sws",
+			Transport: []byte(`{"server_url":"wss://ws-b.example.com","password":"b","sws_password":"b"}`), Enabled: true},
 		{ID: 12, Name: "silo", RelayNodeID: relay.ID, ExitNodeID: exit.ID, TransportType: "silo",
 			Transport: []byte(`{"endpoint":"s3.example.com"}`), Enabled: true},
 		{ID: 13, Name: "jellyfin", RelayNodeID: relay.ID, ExitNodeID: exit.ID, TransportType: "jellyfin",
@@ -38,10 +38,10 @@ func TestRelayInstancesUseUniqueServicesAndPorts(t *testing.T) {
 		byRoute[instance.RouteID] = instance
 	}
 	if got := byRoute[10]; got.ServiceName != "relay-route-10" || got.Ports[0] != 8787 {
-		t.Fatalf("first raw_ws instance = %+v", got)
+		t.Fatalf("first sws instance = %+v", got)
 	}
 	if got := byRoute[11]; got.ServiceName != "relay-route-11" || got.Ports[0] != 8788 {
-		t.Fatalf("second raw_ws instance = %+v", got)
+		t.Fatalf("second sws instance = %+v", got)
 	}
 	if got := byRoute[12]; got.ServiceName != "relay-route-12" || got.Ports[0] != 9000 {
 		t.Fatalf("silo instance = %+v", got)
@@ -62,8 +62,8 @@ func TestRelayInstancesSkipMultiAssembledFromSubRoutes(t *testing.T) {
 	exit := panelstore.Node{ID: 2, Name: "exit", IsExit: true}
 	nodes := []panelstore.Node{relay, exit}
 	childWS := panelstore.Route{
-		ID: 10, Name: "raw-a", RelayNodeID: relay.ID, ExitNodeID: exit.ID, TransportType: "raw_ws",
-		Transport: []byte(`{"server_url":"wss://ws-a.example.com","password":"a","raw_ws_password":"a"}`), Enabled: true,
+		ID: 10, Name: "raw-a", RelayNodeID: relay.ID, ExitNodeID: exit.ID, TransportType: "sws",
+		Transport: []byte(`{"server_url":"wss://ws-a.example.com","password":"a","sws_password":"a"}`), Enabled: true,
 	}
 	childSilo := panelstore.Route{
 		ID: 12, Name: "silo", RelayNodeID: relay.ID, ExitNodeID: exit.ID, TransportType: "silo",
@@ -73,13 +73,13 @@ func TestRelayInstancesSkipMultiAssembledFromSubRoutes(t *testing.T) {
 		ID: 20, Name: "multi", ExitNodeID: exit.ID, TransportType: "multi", MultiStrategy: "bond",
 		SubRouteIDs: []int64{childWS.ID, childSilo.ID}, Enabled: true,
 
-		Transports: []panelstore.RouteSubflow{{Type: "raw_ws", RelayNodeID: relay.ID,
-			Transport: []byte(`{"server_url":"wss://ws-a.example.com","password":"a","raw_ws_password":"a"}`)}},
+		Transports: []panelstore.RouteSubflow{{Type: "sws", RelayNodeID: relay.ID,
+			Transport: []byte(`{"server_url":"wss://ws-a.example.com","password":"a","sws_password":"a"}`)}},
 	}
 	legacy := panelstore.Route{
 		ID: 21, Name: "legacy-multi", ExitNodeID: exit.ID, TransportType: "multi", MultiStrategy: "flowmux",
-		Transports: []panelstore.RouteSubflow{{Type: "raw_ws", RelayNodeID: relay.ID,
-			Transport: []byte(`{"server_url":"wss://ws-legacy.example.com","password":"c","raw_ws_password":"c"}`)}}, Enabled: true,
+		Transports: []panelstore.RouteSubflow{{Type: "sws", RelayNodeID: relay.ID,
+			Transport: []byte(`{"server_url":"wss://ws-legacy.example.com","password":"c","sws_password":"c"}`)}}, Enabled: true,
 	}
 	instances, err := RelayInstances(relay, []panelstore.Route{childWS, childSilo, multi, legacy}, nodes, false)
 	if err != nil {
@@ -93,7 +93,7 @@ func TestRelayInstancesSkipMultiAssembledFromSubRoutes(t *testing.T) {
 		t.Fatalf("multi %d must reuse child relay services, got instance %+v", multi.ID, byRoute[multi.ID])
 	}
 	if got, ok := byRoute[childWS.ID]; !ok || got.ServiceName != "relay-route-10" {
-		t.Fatalf("child raw_ws instance = %+v", got)
+		t.Fatalf("child sws instance = %+v", got)
 	}
 	if got, ok := byRoute[childSilo.ID]; !ok || got.ServiceName != "relay-route-12" {
 		t.Fatalf("child silo instance = %+v", got)
@@ -108,8 +108,8 @@ func TestRelayInstancesSharedByBondAndFlowMuxAreNotDuplicated(t *testing.T) {
 	exit := panelstore.Node{ID: 2, Name: "exit", IsExit: true}
 	nodes := []panelstore.Node{relay, exit}
 	childWS := panelstore.Route{
-		ID: 10, Name: "raw-a", RelayNodeID: relay.ID, ExitNodeID: exit.ID, TransportType: "raw_ws",
-		Transport: []byte(`{"server_url":"wss://ws-a.example.com","password":"a","raw_ws_password":"a"}`), Enabled: true,
+		ID: 10, Name: "raw-a", RelayNodeID: relay.ID, ExitNodeID: exit.ID, TransportType: "sws",
+		Transport: []byte(`{"server_url":"wss://ws-a.example.com","password":"a","sws_password":"a"}`), Enabled: true,
 	}
 	childSilo := panelstore.Route{
 		ID: 12, Name: "silo", RelayNodeID: relay.ID, ExitNodeID: exit.ID, TransportType: "silo",

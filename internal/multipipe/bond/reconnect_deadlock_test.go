@@ -77,7 +77,7 @@ func fullQueues(bc *BondConn) bool {
 }
 
 func newBlockedDataBond(ctx context.Context, logger *captureLogger, opts connOptions) (*BondConn, []*blockedDataTube) {
-	names := []string{"0-raw_ws", "1-jellyfin", "2-livekit_datachannel"}
+	names := []string{"0-sws", "1-jellyfin", "2-livekit_datachannel"}
 	tubes := make([]*blockedDataTube, len(names))
 	like := make([]tubeLike, len(names))
 	for i, name := range names {
@@ -220,7 +220,7 @@ func TestBondPeerReconnectClearsFullQueuesAndResumesAtSeqZero(t *testing.T) {
 	for i := range tubes {
 		healthyClient[i], healthyServer[i] = newMemPair()
 	}
-	receiver := NewBondConn(ctx, []string{"0-raw_ws", "1-jellyfin", "2-livekit_datachannel"},
+	receiver := NewBondConn(ctx, []string{"0-sws", "1-jellyfin", "2-livekit_datachannel"},
 		[]tubeLike{healthyServer[0], healthyServer[1], healthyServer[2]}, testLogger{})
 	defer func() { _ = receiver.Close() }()
 

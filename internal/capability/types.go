@@ -2,6 +2,7 @@ package capability
 
 import (
 	"context"
+	"io/fs"
 
 	"github.com/Esteviredzu/shampoore/internal/logging"
 )
@@ -58,6 +59,12 @@ type RelayHTTPGuard struct {
 	BlockPaths []string
 
 	ETag string
+
+	DecoyDir string
+
+	PassPaths []string
+
+	SanitizeIPs bool
 }
 
 type RelayAsset struct {
@@ -70,9 +77,13 @@ type RelayAsset struct {
 	Steps         []NodeStep
 	Domains       []string
 
-	ShapeEndpoint bool
+	StripProxyHeaders bool
 
 	HTTP *RelayHTTPGuard
+}
+
+type DecoyProvider interface {
+	DefaultDecoy() fs.FS
 }
 
 type SidecarEnv struct {

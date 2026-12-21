@@ -39,7 +39,7 @@ func TestTransportWithoutUsersStripsNestedUsers(t *testing.T) {
 		"room": "route-1",
 		"users": [{"user_id":"alice","enabled":true}],
 		"transports": [
-			{"name":"raw_ws","transport": {"multiuser": true, "users": [{"user_id":"bob"}], "room":"r"}}
+			{"name":"sws","transport": {"multiuser": true, "users": [{"user_id":"bob"}], "room":"r"}}
 		]
 	}`)
 	cleaned, err := TransportWithoutUsers(raw)
@@ -62,7 +62,7 @@ func TestTransportWithoutUsersStripsNestedUsers(t *testing.T) {
 		"room": "route-2",
 		"users": [{"user_id":"bob"}],
 		"transports": [
-			{"name":"raw_ws","transport": {"multiuser": true, "users": [{"user_id":"bob"}], "room":"r"}}
+			{"name":"sws","transport": {"multiuser": true, "users": [{"user_id":"bob"}], "room":"r"}}
 		]
 	}`)
 	other, err := TransportWithoutUsers(withOtherChange)
@@ -78,7 +78,7 @@ func TestTransportWithoutUsersStripsNestedUsers(t *testing.T) {
 		"room": "route-1",
 		"users": [{"user_id":"carol"}],
 		"transports": [
-			{"name":"raw_ws","transport": {"multiuser": true, "users": [{"user_id":"carol"}], "room":"r"}}
+			{"name":"sws","transport": {"multiuser": true, "users": [{"user_id":"carol"}], "room":"r"}}
 		]
 	}`)
 	same, err := TransportWithoutUsers(usersOnly)

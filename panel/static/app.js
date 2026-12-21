@@ -18,6 +18,9 @@ let modalOpen = false;
 
 const LIVE_POLL_INTERVAL = 3000;
 const RELATIVE_TIME_INTERVAL = 1000;
+/* A node counts as "reported in" when its heartbeat is younger than the panel's
+   own online window (NodeOnlineWindow = 15s), with a little slack. */
+const NODE_READY_WINDOW_MS = 20000;
 
 function isEditableFocus() {
   const el = document.activeElement;
@@ -1071,7 +1074,7 @@ function withTransportDefaults(type, values) {
 }
 
 /* Values for a transport block the operator just created: generated secrets
-   plus descriptor defaults (for example raw_ws room = "tunnel-1"). */
+   plus descriptor defaults (for example sws room = "tunnel-1"). */
 function newTransportValues(type) {
   return withTransportDefaults(type, withTransportSecrets(type, {}));
 }
@@ -1799,6 +1802,20 @@ function renderDeployQueue(dialog, queued, skipped) {
     </div>`).join('')}</div>${deployQueueSkippedHTML(skipped)}`);
 }
 
+/* allNodesReported is true once every queued node has a fresh heartbeat, i.e.
+   the restarted services actually came up and reached the panel. */
+function allNodesReported(byId, queued) {
+  return queued.every(item => {
+    const node = byId.get(String(item.id));
+    if (!node) return false;
+    if (node.online === true) return true;
+    if (!node.last_seen) return false;
+    const then = parseISOTime(node.last_seen);
+    if (!Number.isFinite(then) || new Date(then).getUTCFullYear() < 1970) return false;
+    return (Date.now() - then) <= NODE_READY_WINDOW_MS;
+  });
+}
+
 async function watchDeployQueue(dialog, queued) {
   const deadline = Date.now() + 15 * 60 * 1000;
   const names = new Map(queued.map(item => [String(item.id), item.name]));
@@ -1821,8 +1838,11 @@ async function watchDeployQueue(dialog, queued) {
       if (!step) return;
       const cls = node.status === 'error' ? 'is-error' : (node.status === 'deploying' ? '' : 'is-ok');
       step.className = `deploy-step ${cls}`;
+      const stage = node.status === 'deploying'
+        ? `<div class="deploy-step__cmd"><span class="deploy-spinner"></span>${esc(t('nodes.phaseVerify'))}…</div>`
+        : `<div class="deploy-step__cmd">${esc(nodeStatusText(node))}</div>`;
       step.innerHTML = `<div class="deploy-step__name">${esc(names.get(String(item.id)) || node.name)}</div>
-        <div class="deploy-step__cmd">${esc(nodeStatusText(node))}</div>
+        ${stage}
         ${node.last_error ? `<pre class="deploy-step__err">${esc(node.last_error)}</pre>` : ''}`;
     });
     if (!busy) {
@@ -1837,6 +1857,21 @@ async function watchDeployQueue(dialog, queued) {
           failures.push(`${node.name}: ${node.last_error || nodeStatusText(node)}`);
         }
       });
+      // A finished deploy is not a ready node: the containers were just
+      // restarted and the agent has to report back. Wait for a fresh heartbeat
+      // before telling the operator the servers accept connections.
+      if (!failures.length && !allNodesReported(byId, queued)) {
+        queued.forEach(item => {
+          const node = byId.get(String(item.id));
+          const step = document.querySelector(`[data-queue-step="${escAttr(item.id)}"]`);
+          if (!step || !node) return;
+          step.className = 'deploy-step';
+          step.innerHTML = `<div class="deploy-step__name">${esc(names.get(String(item.id)) || node.name)}</div>
+            <div class="deploy-step__cmd"><span class="deploy-spinner"></span>${esc(t('nodes.waitingReady'))}</div>`;
+        });
+        await new Promise(resolve => setTimeout(resolve, 1500));
+        continue;
+      }
       if (failures.length) {
         dialog.setBody(`<div class="deploy-summary is-error">
             <span class="material-symbols-rounded">error</span>${esc(t('nodes.deployAffectedFailed'))}
@@ -1910,7 +1945,6 @@ function renderNodes() {
         <div class="node-card__meta">
           <span class="role-chip">${esc(nodeRoles(node))}</span>
           ${nodeDeployBadge(node)}
-          <span class="meta-chip"><span class="material-symbols-rounded">sensors</span><span data-node-last-seen="${escAttr(node.id)}">${esc(nodeLastSeenText(node))}</span></span>
           <span class="meta-chip" title="${escAttr(t('nodes.updatedAt'))}"><span class="material-symbols-rounded">rocket_launch</span><span data-node-updated="${escAttr(node.id)}" data-time-iso="${escAttr(node.updated_at || '')}">${esc(nodeDeployedText(node))}</span></span>
         </div>
         ${nodeMetricsHTML(node)}
@@ -2032,13 +2066,36 @@ function renderDeployResult(dialog, result) {
     ${esc(success ? t('nodes.deploySucceeded') : t('nodes.deployFailed'))}
   </div><div class="deploy-log">`;
   if (!steps.length) html += `<div class="deploy-step">${esc(t('nodes.noSteps'))}</div>`;
+  /* Group the raw steps into the stages the operator actually thinks in:
+     configs -> containers -> readiness. The phase comes from the API. */
+  const phases = ['prepare', 'upload', 'restart', 'verify'];
+  const byPhase = new Map();
   steps.forEach(step => {
-    html += `<div class="deploy-step ${step.error ? 'is-error' : 'is-ok'}">
-      <div class="deploy-step__name">${step.error ? '✗' : '✓'} ${esc(step.name)}</div>
-      ${step.command ? `<div class="deploy-step__cmd">${esc(step.command)}</div>` : ''}
-      ${step.output ? `<pre class="deploy-step__out">${esc(step.output)}</pre>` : ''}
-      ${step.error ? `<pre class="deploy-step__err">${esc(step.error)}</pre>` : ''}
-    </div>`;
+    const phase = step.phase || 'prepare';
+    if (!byPhase.has(phase)) byPhase.set(phase, []);
+    byPhase.get(phase).push(step);
+  });
+  const stageLabels = {
+    prepare: t('nodes.phasePrepare'),
+    upload: t('nodes.phaseUpload'),
+    restart: t('nodes.phaseRestart'),
+    verify: t('nodes.phaseVerify')
+  };
+  const order = phases.filter(p => byPhase.has(p)).concat([...byPhase.keys()].filter(p => !phases.includes(p)));
+  order.forEach(phase => {
+    const items = byPhase.get(phase);
+    const bad = items.some(s => s.error);
+    html += `<div class="deploy-stage ${bad ? 'is-error' : 'is-ok'}">
+      <div class="deploy-stage__title">${bad ? '✗' : '✓'} ${esc(stageLabels[phase] || phase)}</div>`;
+    items.forEach(step => {
+      html += `<div class="deploy-step ${step.error ? 'is-error' : 'is-ok'}">
+        <div class="deploy-step__name">${step.error ? '✗' : '✓'} ${esc(step.name)}</div>
+        ${step.command ? `<div class="deploy-step__cmd">${esc(step.command)}</div>` : ''}
+        ${step.output ? `<pre class="deploy-step__out">${esc(step.output)}</pre>` : ''}
+        ${step.error ? `<pre class="deploy-step__err">${esc(step.error)}</pre>` : ''}
+      </div>`;
+    });
+    html += `</div>`;
   });
   html += '</div>';
   dialog.setBody(html);

@@ -8,14 +8,17 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/http"
 	"net/url"
 	"path"
+	"path/filepath"
 	"sort"
 	"strings"
 	"time"
 
 	"github.com/Esteviredzu/shampoore/internal/app"
+	"github.com/Esteviredzu/shampoore/internal/capability"
 	"github.com/Esteviredzu/shampoore/internal/panelstore"
 	"github.com/Esteviredzu/shampoore/internal/routeplan"
 )
@@ -69,6 +72,11 @@ func (p *Provisioner) decoyFiles(ctx context.Context, node panelstore.Node, rout
 		repoURL := decoyRepoURL(instance.Kind, instanceTransport(instance, routesByID))
 		prefix := decoyExtractPrefix + instance.ServiceName + "/"
 		if repoURL == "" {
+
+			if embedded := builtinDecoyFiles(descriptor, prefix); len(embedded) > 0 {
+				files = append(files, embedded...)
+				continue
+			}
 			files = append(files, File{Name: prefix + ".keep", Mode: 0o644})
 			continue
 		}
@@ -232,4 +240,38 @@ func extractDecoySite(data []byte) ([]File, error) {
 	}
 	sort.Slice(files, func(i, j int) bool { return files[i].Name < files[j].Name })
 	return files, nil
+}
+
+func builtinDecoyFiles(descriptor app.Descriptor, prefix string) []File {
+	if descriptor.Caps.Relay == nil {
+		return nil
+	}
+	provider, ok := descriptor.Caps.Relay.(capability.DecoyProvider)
+	if !ok {
+		return nil
+	}
+	site := provider.DefaultDecoy()
+	if site == nil {
+		return nil
+	}
+	var files []File
+	walkErr := fs.WalkDir(site, ".", func(name string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if entry.IsDir() {
+			return nil
+		}
+		data, readErr := fs.ReadFile(site, name)
+		if readErr != nil {
+			return readErr
+		}
+		files = append(files, File{Name: prefix + filepath.ToSlash(name), Mode: 0o644, Data: data})
+		return nil
+	})
+	if walkErr != nil {
+		return nil
+	}
+	sort.Slice(files, func(i, j int) bool { return files[i].Name < files[j].Name })
+	return files
 }

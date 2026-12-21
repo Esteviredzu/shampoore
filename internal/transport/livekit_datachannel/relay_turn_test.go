@@ -25,23 +25,22 @@ func TestRelayAssetPinsTURNTLSToIANAPort(t *testing.T) {
 		t.Fatalf("relay asset: %v", err)
 	}
 
-	var config, compose string
+	var config string
 	for _, file := range asset.Files {
-		switch {
-		case strings.HasSuffix(file.Name, ".yaml"):
+		if strings.HasSuffix(file.Name, ".yaml") {
 			config = string(file.Data)
 		}
 	}
-	compose = string(asset.Compose)
 
 	if !strings.Contains(config, "tls_port: 5349") {
 		t.Fatalf("livekit config does not pin turn.tls_port to 5349:\n%s", config)
 	}
-	if !strings.Contains(compose, `"5349:5349"`) {
-		t.Fatalf("compose does not publish 5349:5349:\n%s", compose)
+
+	if !strings.Contains(string(asset.Compose), "network_mode: host") {
+		t.Fatalf("compose does not use host networking:\n%s", asset.Compose)
 	}
-	if strings.Contains(compose, "7883") {
-		t.Fatalf("compose still references the old 7883 TURN port:\n%s", compose)
+	if strings.Contains(config, "7883") {
+		t.Fatalf("config still references the old 7883 TURN port:\n%s", config)
 	}
 }
 

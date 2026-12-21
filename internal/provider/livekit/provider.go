@@ -37,6 +37,8 @@ const (
 
 var iceTransportPolicy = webrtc.ICETransportPolicyRelay
 
+var iceTransportPolicyServer = webrtc.ICETransportPolicyRelay
+
 var iceProxyDialer = func() proxy.Dialer { return netdial.NewProtectedDialer() }
 
 func SetICEDialerFactory(fn func() proxy.Dialer) {
@@ -59,6 +61,14 @@ type roomConnectOptions struct {
 
 func defaultRoomConnectOptions() roomConnectOptions {
 	return chooseRoomConnectOptions(connectTimeout)
+}
+
+func serverRoomConnectOptions() roomConnectOptions {
+	return roomConnectOptions{
+		Timeout:            connectTimeout,
+		ICETransportPolicy: iceTransportPolicyServer,
+		ProxyDialer:        iceProxyDialer(),
+	}
 }
 
 func chooseRoomConnectOptions(timeout time.Duration) roomConnectOptions {
@@ -92,6 +102,10 @@ type Provider struct {
 	pipeMu sync.Mutex
 	pipe   *Pipe
 
+	signal *signalSession
+
+	restoreSignal func()
+
 	roomMu   sync.Mutex
 	room     *lksdk.Room
 	closing  bool
@@ -111,7 +125,7 @@ type Provider struct {
 
 	connectedOnce atomic.Bool
 
-	relayOnly atomic.Bool
+	audio *audioTrack
 
 	startAttempt atomic.Int32
 	joinMu       sync.Mutex
@@ -144,9 +158,11 @@ func NewProvider(
 		identity:     identity,
 		disconnected: make(chan struct{}, 1),
 		pipe:         newPipe(nil, cfg.DataTopic, ""),
+		audio:        newAudioTrack(logger),
+		signal:       newSignalSession(cfg.UTLSProfile, cfg.SignalURL),
 	}
+	p.restoreSignal = installSignalDialer(p.signal)
 
-	p.relayOnly.Store(true)
 	p.retryGate = retry.FromContext(ctx)
 	p.retryKey = "livekit/" + sanitizeRoomKey(cfg.Room)
 	p.ctx, p.cancel = context.WithCancel(ctx)
@@ -249,19 +265,19 @@ func (p *Provider) Ready() <-chan struct{} {
 	return pipe.Ready()
 }
 
+func (p *Provider) connectOptions() roomConnectOptions {
+	opts := chooseRoomConnectOptions(transport.AttemptTimeout(int(p.startAttempt.Load()), connectTimeout))
+	opts.ICETransportPolicy = webrtc.ICETransportPolicyRelay
+	return opts
+}
+
 func (p *Provider) connect() error {
 	token, signalURL, roomName, err := p.connectionToken()
 	if err != nil {
 		return err
 	}
 
-	opts := chooseRoomConnectOptions(transport.AttemptTimeout(int(p.startAttempt.Load()), connectTimeout))
-
-	if p.relayOnly.Load() {
-		opts.ICETransportPolicy = webrtc.ICETransportPolicyRelay
-	} else {
-		opts.ICETransportPolicy = webrtc.ICETransportPolicyAll
-	}
+	opts := p.connectOptions()
 
 	cb := &lksdk.RoomCallback{
 		ParticipantCallback: lksdk.ParticipantCallback{
@@ -370,12 +386,11 @@ func (p *Provider) connect() error {
 
 	if opts.ICETransportPolicy == webrtc.ICETransportPolicyRelay && !roomAdvertisesTURN(room) {
 		if p.logger != nil {
-			p.logger.Warn("livekit: the SFU advertises no TURN server; falling back to P2P media. " +
-				"Enable rtc.turn_servers or turn.enabled on the server to keep traffic on the relay")
+			p.logger.Warn("livekit: the SFU advertises no TURN server; refusing to fall back to host candidates. " +
+				"Enable turn.enabled on the relay or point the route at an SFU with TURN")
 		}
-		p.relayOnly.Store(false)
 		room.Disconnect()
-		return errors.New("livekit: relay-only media needs a TURN server")
+		return errors.New("livekit: relay-only media requires a TURN server")
 	}
 	p.rememberICEServers(room)
 
@@ -399,15 +414,21 @@ func (p *Provider) connect() error {
 	pipe.SetRoomConnectedFunc(p.isRoomConnected)
 	pipe.SetWarmHandler(p.logWarmResult)
 
+	prevRemote := pipe.GetRemoteID()
 	pipe.PeerLeft()
 	pipe.SetAdoptFirstPacket(true)
 	if rps := room.GetRemoteParticipants(); len(rps) > 0 {
 		pipe.SetRemoteID(rps[0].Identity())
 	}
+	nextRemote := ""
+	if rps := room.GetRemoteParticipants(); len(rps) > 0 {
+		nextRemote = rps[0].Identity()
+	}
 	p.rememberICEServers(room)
-	p.afterReconnect(pipe, reused)
+	p.afterReconnect(pipe, reused, prevRemote, nextRemote)
 
 	pipe.AttachLocal(room.LocalParticipant)
+	p.attachAudio(ctx, room)
 
 	p.roomMu.Lock()
 	p.closing = false
@@ -423,14 +444,31 @@ func (p *Provider) connect() error {
 	return nil
 }
 
-func (p *Provider) afterReconnect(pipe *Pipe, reused bool) {
+func (p *Provider) afterReconnect(pipe *Pipe, reused bool, prevRemote, nextRemote string) {
 	if pipe == nil || !reused {
+		return
+	}
+	if prevRemote != "" && nextRemote != "" && prevRemote != nextRemote {
+		pipe.DrainOutbound()
+		pipe.firePeerReset()
+		if p.logger != nil {
+			p.logger.Info("livekit: peer changed from ", prevRemote, " to ", nextRemote,
+				"; restarting the secure handshake")
+		}
 		return
 	}
 	pipe.ResetLiveness()
 	if p.logger != nil {
 		p.logger.Info("livekit: room reconnected; keeping the secure session")
 	}
+}
+
+func (p *Provider) attachAudio(ctx context.Context, room *lksdk.Room) {
+	if p == nil || room == nil || !p.cfg.audioTrackEnabled() {
+		return
+	}
+	p.audio.detach()
+	p.audio.attach(ctx, room.LocalParticipant)
 }
 
 const publishReconnectGrace = 3 * time.Second
@@ -635,6 +673,12 @@ func (p *Provider) Stop(ctx context.Context) error {
 		p.stopped.Store(true)
 		if p.cancel != nil {
 			p.cancel()
+		}
+
+		p.audio.detach()
+		if p.restoreSignal != nil {
+			p.restoreSignal()
+			p.restoreSignal = nil
 		}
 
 		p.pipeMu.Lock()

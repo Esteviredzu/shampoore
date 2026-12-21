@@ -3,14 +3,19 @@ services:
   caddy:
     image: caddy:2-alpine
     restart: unless-stopped
-    ports:
-      - "80:80"
-      - "443:443"
-      - "443:443/udp"
+    # Host networking, like the media services beside it: the relays bind their own
+    # ports on the host stack, so Caddy has to reach them over loopback and must not
+    # sit in a separate namespace where 127.0.0.1 means the container itself.
+    # Nothing is published: 80/443 are bound by Caddy directly on the host.
+    network_mode: host
     volumes:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
       - caddy_data:/data
       - caddy_config:/config
+      # The provisioner uploads the decoy sites under /opt/shampoore/decoy; the
+      # Caddyfile serves them from /srv/decoy. The directory always exists on a
+      # deployed relay, so an empty mount is harmless.
+      - ./decoy:/srv/decoy:ro
     depends_on:
 {{- range .Services }}
       - {{ .Name }}

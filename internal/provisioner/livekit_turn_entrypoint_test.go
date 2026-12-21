@@ -48,6 +48,7 @@ func stubLiveKit(t *testing.T) (binDir, outFile string) {
 		"  echo \"cert=${LIVEKIT_TURN_CERT:-}\"\n" +
 		"  echo \"key=${LIVEKIT_TURN_KEY:-}\"\n" +
 		"  echo \"enabled=${LIVEKIT_TURN_ENABLED:-}\"\n" +
+		"  echo \"node_ip=${NODE_IP:-}\"\n" +
 		"  echo \"args=$*\"\n" +
 		"} > " + outFile + "\n"
 	if err := os.WriteFile(filepath.Join(binDir, "livekit-server"), []byte(script), 0o755); err != nil {

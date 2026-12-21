@@ -9,7 +9,7 @@ import (
 )
 
 const (
-	defaultDataTopic      = "shampoore"
+	defaultDataTopic      = "chat"
 	defaultRoomPrefix     = "shampoore"
 	defaultIdleTimeout    = 5 * time.Minute
 	defaultClientTokenTTL = 2 * time.Hour
@@ -37,6 +37,8 @@ type Config struct {
 
 	UTLSProfile string `json:"utls_profile,omitempty"`
 
+	AudioTrack *bool `json:"audio_track,omitempty"`
+
 	IdleTimeoutMs         int `json:"idle_timeout_ms,omitempty"`
 	TokenTTLSeconds       int `json:"token_ttl_seconds,omitempty"`
 	ServerTokenTTLSeconds int `json:"server_token_ttl_seconds,omitempty"`
@@ -58,6 +60,13 @@ func (c *Config) applyDefaults() {
 	if c.ServerTokenTTLSeconds <= 0 {
 		c.ServerTokenTTLSeconds = int(defaultServerTokenTTL / time.Second)
 	}
+}
+
+func (c *Config) audioTrackEnabled() bool {
+	if c.AudioTrack == nil {
+		return true
+	}
+	return *c.AudioTrack
 }
 
 func (c *Config) idleTimeout() time.Duration {

@@ -44,10 +44,13 @@ func TestLiveKitRelayConfigIsValidYAML(t *testing.T) {
 	}
 
 	var cfg struct {
-		Port uint32 `yaml:"port"`
-		RTC  struct {
-			TCPPort int `yaml:"tcp_port"`
-			UDPPort int `yaml:"udp_port"`
+		Port          uint32   `yaml:"port"`
+		BindAddresses []string `yaml:"bind_addresses"`
+		RTC           struct {
+			TCPPort       int    `yaml:"tcp_port"`
+			UDPPort       int    `yaml:"udp_port"`
+			UseExternalIP *bool  `yaml:"use_external_ip"`
+			NodeIP        string `yaml:"node_ip"`
 		} `yaml:"rtc"`
 		TURN struct {
 			Enabled         bool   `yaml:"enabled"`
@@ -67,6 +70,13 @@ func TestLiveKitRelayConfigIsValidYAML(t *testing.T) {
 
 	if cfg.Port != 7880 || cfg.RTC.TCPPort != 7881 || cfg.RTC.UDPPort != 7882 {
 		t.Fatalf("signalling/rtc ports = %d/%d/%d", cfg.Port, cfg.RTC.TCPPort, cfg.RTC.UDPPort)
+	}
+
+	if cfg.RTC.UseExternalIP == nil || !*cfg.RTC.UseExternalIP {
+		t.Fatalf("rtc.use_external_ip = %v, want an explicit true for a domain route", cfg.RTC.UseExternalIP)
+	}
+	if len(cfg.BindAddresses) != 1 || cfg.BindAddresses[0] != "127.0.0.1" {
+		t.Fatalf("bind_addresses = %v, want [127.0.0.1]", cfg.BindAddresses)
 	}
 	if !cfg.TURN.Enabled {
 		t.Fatal("TURN is not enabled")
@@ -108,10 +118,11 @@ func TestLiveKitRelayComposeIsValidYAML(t *testing.T) {
 
 			var compose struct {
 				Services map[string]struct {
-					Image    string   `yaml:"image"`
-					Ports    []string `yaml:"ports"`
-					Volumes  []string `yaml:"volumes"`
-					Entrypoi []string `yaml:"entrypoint"`
+					Image       string   `yaml:"image"`
+					Ports       []string `yaml:"ports"`
+					Volumes     []string `yaml:"volumes"`
+					Entrypoi    []string `yaml:"entrypoint"`
+					NetworkMode string   `yaml:"network_mode"`
 				} `yaml:"services"`
 				Volumes map[string]any `yaml:"volumes"`
 			}
@@ -127,16 +138,11 @@ func TestLiveKitRelayComposeIsValidYAML(t *testing.T) {
 				t.Fatalf("image = %q", service.Image)
 			}
 
-			joined := strings.Join(service.Ports, " ")
-			for _, want := range []string{"7881:7881", "7882:7882/udp", "5349:5349"} {
-				if !strings.Contains(joined, want) {
-					t.Fatalf("published ports %v are missing %q", service.Ports, want)
-				}
+			if service.NetworkMode != "host" {
+				t.Fatalf("network_mode = %q, want host", service.NetworkMode)
 			}
-			if local {
-				if !strings.Contains(joined, "127.0.0.1:7880:7880") {
-					t.Fatalf("local relay does not bind signalling to loopback: %v", service.Ports)
-				}
+			if len(service.Ports) != 0 {
+				t.Fatalf("host networking must not publish ports, got %v", service.Ports)
 			}
 
 			if !strings.Contains(strings.Join(service.Volumes, " "), "caddy_data:/turn-certs:ro") {

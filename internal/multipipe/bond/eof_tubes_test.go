@@ -35,7 +35,7 @@ func TestBondRunsOnLiveTubesWhileOthersFailWithEOF(t *testing.T) {
 
 	fastA1, fastB1 := newMemPair()
 	fastA2, fastB2 := newMemPair()
-	names := []string{"0-livekit_datachannel", "1-silo", "2-jellyfin", "3-raw_ws"}
+	names := []string{"0-livekit_datachannel", "1-silo", "2-jellyfin", "3-sws"}
 
 	sender := NewBondConn(ctx, names, []tubeLike{
 		&eofTube{delay: 100 * time.Millisecond},
@@ -98,7 +98,7 @@ func TestBondRunsOnLiveTubesWhileOthersFailWithEOF(t *testing.T) {
 
 	liveTubes := 0
 	for _, snap := range sender.sched.Snapshot() {
-		if snap.Name == "2-jellyfin" || snap.Name == "3-raw_ws" {
+		if snap.Name == "2-jellyfin" || snap.Name == "3-sws" {
 			if snap.SentBytes > 0 {
 				liveTubes++
 			}
@@ -148,7 +148,7 @@ func TestBondStartupDoesNotWaitForSlowTubes(t *testing.T) {
 	slowA2, slowB2 := newMemPair()
 
 	const slowDelay = 500 * time.Millisecond
-	names := []string{"0-slow-a", "1-slow-b", "2-jellyfin", "3-raw_ws"}
+	names := []string{"0-slow-a", "1-slow-b", "2-jellyfin", "3-sws"}
 
 	sender := NewBondConn(ctx, names, []tubeLike{
 		&slowTube{inner: slowA1, delay: slowDelay},

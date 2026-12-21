@@ -30,8 +30,8 @@ func TestOpenMigratesLegacyNodeTransportsIntoRoutes(t *testing.T) {
 	}
 	route, err := store.CreateRoute(ctx, Route{
 		Name: "legacy-raw", RelayNodeID: relay.ID, ExitNodeID: exit.ID,
-		TransportType: "raw_ws",
-		Transport:     []byte(`{"server_url":"wss://old.example.com","password":"old","raw_ws_password":"old"}`),
+		TransportType: "sws",
+		Transport:     []byte(`{"server_url":"wss://old.example.com","password":"old","sws_password":"old"}`),
 		Enabled:       true,
 	})
 	if err != nil {
@@ -41,7 +41,7 @@ func TestOpenMigratesLegacyNodeTransportsIntoRoutes(t *testing.T) {
 	if err := json.Unmarshal([]byte(mustString(t, store, `SELECT generated_secrets_json FROM nodes WHERE id = ?`, relay.ID)), &secrets); err != nil {
 		t.Fatal(err)
 	}
-	secrets["raw_ws_password"] = "legacy-pass"
+	secrets["sws_password"] = "legacy-pass"
 	secretsJSON, _ := json.Marshal(secrets)
 	if _, err := store.db.Exec(`ALTER TABLE nodes ADD COLUMN transports_json TEXT NOT NULL DEFAULT '[]'`); err != nil {
 		t.Fatal(err)
@@ -50,7 +50,7 @@ func TestOpenMigratesLegacyNodeTransportsIntoRoutes(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, err := store.db.Exec(`UPDATE nodes SET transports_json = ? WHERE id = ?`,
-		`[{"type":"raw_ws","domain":"ws.example.com","decoy_repo_url":"https://github.com/acme/site","enabled":true}]`, relay.ID); err != nil {
+		`[{"type":"sws","domain":"ws.example.com","decoy_repo_url":"https://github.com/acme/site","enabled":true}]`, relay.ID); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := store.db.Exec(`UPDATE routes SET transport_json = '{}' WHERE id = ?`, route.ID); err != nil {
@@ -79,7 +79,7 @@ func TestOpenMigratesLegacyNodeTransportsIntoRoutes(t *testing.T) {
 	if transport["decoy_repo_url"] != "https://github.com/acme/site" {
 		t.Fatalf("decoy_repo_url = %v", transport["decoy_repo_url"])
 	}
-	if transport["raw_ws_password"] != "legacy-pass" || transport["password"] != "legacy-pass" {
+	if transport["sws_password"] != "legacy-pass" || transport["password"] != "legacy-pass" {
 		t.Fatalf("legacy secrets = %v", transport)
 	}
 	hasLegacy, err := reopened.hasColumn(ctx, "nodes", "transports_json")
@@ -129,7 +129,7 @@ func TestOpenDropsLegacyNodeTransportsColumn(t *testing.T) {
 	}
 	if _, err := db.Exec(`INSERT INTO nodes
 		(name, ssh_host, is_relay, node_secret, transports_json, updated_at)
-		VALUES ('legacy-relay', '203.0.113.1', 1, 'legacy-secret', '[{"type":"raw_ws"}]', '2026-01-01T00:00:00Z')`); err != nil {
+		VALUES ('legacy-relay', '203.0.113.1', 1, 'legacy-secret', '[{"type":"sws"}]', '2026-01-01T00:00:00Z')`); err != nil {
 		db.Close()
 		t.Fatal(err)
 	}

@@ -3,7 +3,7 @@ package panelstore
 import _ "github.com/Esteviredzu/shampoore/internal/transport/all"
 
 const (
-	TransportRawWS   = "raw_ws"
+	TransportSWS     = "sws"
 	TransportSilo    = "silo"
 	TransportLiveKit = "livekit"
 	TransportMulti   = "multi"

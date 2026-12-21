@@ -309,7 +309,7 @@ func TestBondStatusNeverReportsDegraded(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 
-	names := []string{"0-raw_ws", "1-jellyfin", "2-livekit", "3-silo"}
+	names := []string{"0-sws", "1-jellyfin", "2-livekit", "3-silo"}
 	paths := make([]*barrierTransport, len(names))
 	transports := make([]transport.Transport, len(names))
 	for i := range names {

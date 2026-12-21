@@ -54,7 +54,7 @@
 
 В проекте используются два подхода к маскировке:
 * **Туннелирование внутри сервиса** (`silo`, `yandex`, `livekit_datachannel`) - трафик кладётся прямо в легитимные объекты, сообщения или медиапотоки существующего API.
-* **Мимикрия под реальное подключение** (`jellyfin`, `raw_ws`) - соединение имитирует поведение живого веб-приложения или стримингового плеера: выравнивает размеры пакетов, подбирает интервалы и отдаёт настоящую веб страницу при заходе на сайт.
+* **Мимикрия под реальное подключение** (`jellyfin`, `sws`) - соединение имитирует поведение живого веб-приложения или стримингового плеера: выравнивает размеры пакетов, подбирает интервалы и отдаёт настоящую веб страницу при заходе на сайт.
 
 | Транспорт | Описание |
 | :--- | :--- |
@@ -62,11 +62,38 @@
 | **`yandex`** | Трафик упаковывается в запросы к публичному Socket.IO API Яндекс Доски. |
 | **`yandex_telemost_raw`** | Данные обзаводятся заголовками VP8 и идут как видео в звонке. |
 | **`yandex_telemost_squares`** | Создаёт реальный видеопоток с сеткой квадратов, в которые закодирован трафик. |
-| **`livekit_datachannel`** | Трафик поверх LiveKit DataChannel. |
+| **`livekit_datachannel`** | Трафик поверх LiveKit DataChannel в WebRTC-звонке: браузерный uTLS на сигнализации, TURN/TLS, публикация Opus-трека (`m=audio`) и сайт-заглушка на домене. |
 | **`silo`** | Данные складываются как объекты в S3-хранилище. Клиент пишет объект, сервер читает, и наоборот. |
 | **`multi`** | Агрегатор, собирает несколько транспортов в один канал. Умеет работать в режимах `flowmux` и `bond`. |
-| **`raw_ws`** | Трафик внутри WebSocket (`TLS in TLS`). Для скрытия паттерна используются батчинг, рандомный паддинг, и синхронизированный с профилем трафика сайт-заглушка. |
+| **`sws`** | Трафик внутри WebSocket (`TLS in TLS`). Для скрытия паттерна используются батчинг, рандомный паддинг, и синхронизированный с профилем трафика сайт-заглушка. |
 
+---
+
+### Устройство канала
+
+Каждый транспорт несёт непрозрачные сообщения; общая цепочка выглядит так:
+
+```
+SOCKS5 / TUN -> мультиплексор (TUN1) -> SecurePipe (SPV2/SPV3) -> транспортный кадр -> провод
+```
+
+- **Мультиплексор** превращает потоки в кадры `TUN1` (заголовок 30 байт) и
+  собирает их обратно. Работает одинаково поверх любого транспорта.
+- **SecurePipe** шифрует канал ровно один раз на атомарный транспорт
+  (XChaCha20-Poly1305, per-user ключ). `bond`/`flowmux` не накладывают второе
+  шифрование.
+- **Транспорт** задаёт, как байты едут по проводу. У части транспортов есть
+  собственные движки и форматы доставки (`HST1` в `shttps`, `SWFT` в `sws`,
+  `KCP` поверх WebRTC в `meet`), у `yandex` поверх Socket.IO стоит надёжная
+  сессия `RSB2`, а `livekit_datachannel` и `silo` своего протокола доставки не
+  имеют - `livekit_datachannel` полагается на штатный SCTP, а `silo` пишет
+  нумерованные записи в S3.
+
+Граница "движок <-> транспорт": движок отвечает только за механику канала
+(framing, паддинг, батчинг, backpressure, восстановление), транспорт - за
+профиль трафика (размеры, тайминги, форма потока) и сайт-заглушку. Один движок
+может нести несколько транспортов (`shttps` -> `jellyfin`), но профиль и decoy у
+каждого свои.
 
 ---
 
@@ -279,10 +306,39 @@ val links = Mobile.configLinks(subscriptionJson)
 
 ---
 
-## Техническая документация
+<details>
+<summary><strong>Кому очень интересно и не лень почитать</strong></summary>
 
-Флаги запуска, ручная сборка, внутренности control-сокета, полный Android SDK и другие детали лежат в [advanced.md](advanced.md).
+Подробное описание лежит рядом с кодом: протоколы универсальных слоёв, движки и конкретные транспорты.
+
+| Уровень | Почитать |
+| :--- | :--- |
+| Мультиплексор (`TUN1`) | [internal/multiplexing/README.md](internal/multiplexing/README.md) |
+| Шифрование (`SPV2`/`SPV3`) | [internal/core/security/README.md](internal/core/security/README.md) |
+| Надёжная доставка (`RSB2`, KCP) | [internal/core/reliability/README.md](internal/core/reliability/README.md) |
+| Агрегация (`bond`, `flowmux`) | [internal/multipipe/README.md](internal/multipipe/README.md) |
+
+| Движок | Почитать |
+| :--- | :--- |
+| `shttps` (HTTPS-мимикрия, `HST1`) | [internal/transport/engine/shttps/README.md](internal/transport/engine/shttps/README.md) |
+| `sws` (`SWFT`, WebSocket-канал) | [internal/transport/engine/sws/README.md](internal/transport/engine/sws/README.md) |
+| `meet` (конференц-медиа) | [internal/transport/engine/meet/README.md](internal/transport/engine/meet/README.md) |
+
+| Транспорт | Почитать |
+| :--- | :--- |
+| `sws` | [internal/transport/sws/README.md](internal/transport/sws/README.md) |
+| `jellyfin` | [internal/transport/jellyfin/README.md](internal/transport/jellyfin/README.md) |
+| `silo` | [internal/transport/silo/README.md](internal/transport/silo/README.md) |
+| `livekit_datachannel` | [internal/transport/livekit_datachannel/README.md](internal/transport/livekit_datachannel/README.md) |
+| `yandex` | [internal/transport/yandex/README.md](internal/transport/yandex/README.md) |
+| `yandex_telemost_raw` | [internal/transport/yandex_telemost_raw/README.md](internal/transport/yandex_telemost_raw/README.md) |
+| `yandex_telemost_squares` | [internal/transport/yandex_telemost_squares/README.md](internal/transport/yandex_telemost_squares/README.md) |
+
+Как написать и подключить свой транспорт - [internal/transport/README.md](internal/transport/README.md).
+
+</details>
 
 ---
 
-<sub> Я вдохновился [olcrtc](https://github.com/openlibrecommunity/olcrtc) и [OpenFlux](https://github.com/p1neapplexpress/OpenFlux) и захотел наколхозить что-то своё.</sub>
+## О проекте
+Я вдохновился [olcrtc](https://github.com/openlibrecommunity/olcrtc) и [OpenFlux](https://github.com/p1neapplexpress/OpenFlux) и захотел наколхозить что-то своё.

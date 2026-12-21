@@ -16,7 +16,7 @@ func (testPolicy) Known(kind string) bool {
 
 func TestDescriptorPolicyMatchesHistoricalBehaviour(t *testing.T) {
 	policy := DescriptorPolicy{}
-	for _, kind := range []string{TransportRawWS, TransportSilo, TransportLiveKit, TransportMulti} {
+	for _, kind := range []string{TransportSWS, TransportSilo, TransportLiveKit, TransportMulti} {
 		if !policy.Known(kind) {
 			t.Fatalf("DescriptorPolicy does not know %q", kind)
 		}
@@ -24,17 +24,17 @@ func TestDescriptorPolicyMatchesHistoricalBehaviour(t *testing.T) {
 	if policy.Known("plugin_transport") {
 		t.Fatal("DescriptorPolicy accepted an unknown transport")
 	}
-	if !policy.IsMulti(TransportMulti) || policy.IsMulti(TransportRawWS) {
+	if !policy.IsMulti(TransportMulti) || policy.IsMulti(TransportSWS) {
 		t.Fatal("DescriptorPolicy multi detection is wrong")
 	}
 	if len(policy.MultiStrategies(TransportMulti)) != 2 {
 		t.Fatalf("DescriptorPolicy strategies = %+v", policy.MultiStrategies(TransportMulti))
 	}
-	if !policy.AllowsDecoy(TransportRawWS) || policy.AllowsDecoy(TransportSilo) {
+	if !policy.AllowsDecoy(TransportSWS) || policy.AllowsDecoy(TransportSilo) {
 		t.Fatal("DescriptorPolicy decoy policy is wrong")
 	}
-	if !policy.EditableSecret("raw_ws_password") {
-		t.Fatal("raw_ws_password should be editable")
+	if !policy.EditableSecret("sws_password") {
+		t.Fatal("sws_password should be editable")
 	}
 	if policy.EditableSecret("tunnel_id") {
 		t.Fatal("tunnel_id should not be editable")

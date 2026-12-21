@@ -25,8 +25,8 @@ import (
 	"github.com/Esteviredzu/shampoore/internal/panelstore"
 	"github.com/Esteviredzu/shampoore/internal/provisioner"
 	"github.com/Esteviredzu/shampoore/internal/transport"
-	"github.com/Esteviredzu/shampoore/internal/transport/httpstream"
-	"github.com/Esteviredzu/shampoore/internal/transport/mimic"
+	"github.com/Esteviredzu/shampoore/internal/transport/engine/shttps/httpstream"
+	"github.com/Esteviredzu/shampoore/internal/transport/engine/shttps/mimic"
 )
 
 const (
@@ -229,17 +229,48 @@ func TestMediaClientHeaderRandomized(t *testing.T) {
 	if !strings.HasPrefix(headerA, `MediaBrowser Client="Jellyfin%20Web"`) {
 		t.Fatalf("authorization = %q", headerA)
 	}
+
+	if !strings.Contains(headerA, `DeviceId="{device}"`) {
+		t.Fatalf("authorization should carry the per-client placeholder: %q", headerA)
+	}
 	if !strings.Contains(headerA, `Device="Chrome"`) {
-		t.Fatalf("device is not neutral: %q", headerA)
+		t.Fatalf("authorization should follow the browser profile: %q", headerA)
 	}
-	if strings.Contains(headerA, "Firefox") {
-		t.Fatalf("hardcoded Firefox fingerprint leaked: %q", headerA)
-	}
-	if !strings.Contains(headerA, `DeviceId="`) || !strings.Contains(headerA, `Version="12.4.0"`) {
+	if !strings.Contains(headerA, `Version="12.4.0"`) {
 		t.Fatalf("authorization = %q", headerA)
 	}
-	if headerA == headerB {
-		t.Fatal("DeviceId must be regenerated for every client instance")
+	if headerA != headerB {
+		t.Fatal("profile authorization must be stable; per-client identity comes from the engine")
+	}
+}
+
+func TestMediaClientHeaderFollowsBrowserProfile(t *testing.T) {
+	cases := map[string]string{
+		"":        "Chrome",
+		"chrome":  "Chrome",
+		"firefox": "Firefox",
+		"safari":  "Safari",
+		"ios":     "Safari",
+		"edge":    "Edge",
+	}
+	for utls, want := range cases {
+		header := profileFor(utls).UplinkSpecs[0].Headers["Authorization"]
+		if !strings.Contains(header, `Device="`+want+`"`) {
+			t.Fatalf("profile %q: device should be %q, header = %q", utls, want, header)
+		}
+	}
+}
+
+func TestProfileSubstitutesBrowserIntoBothSpecs(t *testing.T) {
+	profile := profileFor("firefox")
+	for _, spec := range []httpstream.RequestSpec{profile.DownlinkSpecs[0], profile.UplinkSpecs[0]} {
+		authorization := spec.Headers["Authorization"]
+		if strings.Contains(authorization, "{browser}") {
+			t.Fatalf("browser placeholder survived substitution: %q", authorization)
+		}
+		if !strings.Contains(authorization, `Device="Firefox"`) {
+			t.Fatalf("authorization does not follow the profile: %q", authorization)
+		}
 	}
 }
 
@@ -254,8 +285,14 @@ func TestProfileMatchesHAR(t *testing.T) {
 	if profile.UTLSProfile != "chrome" {
 		t.Fatalf("utls = %q", profile.UTLSProfile)
 	}
-	if profile.SessionPlacement.Mode != httpstream.PlaceHeader || profile.SessionPlacement.Name != "X-Emby-Token" {
+	if profile.SessionPlacement.Mode != httpstream.PlaceMediaBrowser {
 		t.Fatalf("placement = %+v", profile.SessionPlacement)
+	}
+	if profile.SessionPlacement.Name != "X-Emby-Token" {
+		t.Fatalf("legacy fallback header = %q", profile.SessionPlacement.Name)
+	}
+	if profile.CursorPlacement != httpstream.CursorNone {
+		t.Fatalf("cursor placement = %q, a Jellyfin URL has no cursor parameter", profile.CursorPlacement)
 	}
 	if profile.DownlinkMode != httpstream.DownlinkStream {
 		t.Fatalf("downlink mode = %q", profile.DownlinkMode)
@@ -270,22 +307,60 @@ func TestProfileMatchesHAR(t *testing.T) {
 		t.Fatalf("replay/ack/inflight = %d/%s/%d, want 16MiB/500ms/2 (7e0ee8b tuning)",
 			profile.DownlinkReplayBytes, profile.AckInterval, profile.MaxUplinkInflight)
 	}
+
+	if profile.UplinkPipelining {
+		if profile.ReorderTimeout <= 0 || profile.UplinkAttemptTimeout <= 0 {
+			t.Fatalf("pipelined profile without uplink budgets: reorder=%s attempt=%s",
+				profile.ReorderTimeout, profile.UplinkAttemptTimeout)
+		}
+		if profile.UplinkAttemptTimeout*2 > profile.ReorderTimeout {
+			t.Fatalf("attempt budget %s leaves no room inside the reorder window %s",
+				profile.UplinkAttemptTimeout, profile.ReorderTimeout)
+		}
+		if profile.NackHeader == "" {
+			t.Fatal("pipelined profile must carry a reorder hint header")
+		}
+	}
 	if len(profile.Padding.TargetBuckets) != 0 {
 		t.Fatalf("fixed target buckets remain configured: %v", profile.Padding.TargetBuckets)
 	}
 	if profile.Padding.MinPad != 64 || profile.Padding.MaxPad != 512 {
 		t.Fatalf("padding = %+v", profile.Padding)
 	}
+	if profile.UplinkPadMin != uplinkPadMin || profile.UplinkPadMax != uplinkPadMax {
+		t.Fatalf("uplink padding = %d..%d", profile.UplinkPadMin, profile.UplinkPadMax)
+	}
+	if profile.MaxPlausibleUplinkBody != maxPlausibleUplinkBody {
+		t.Fatalf("uplink body cap = %d", profile.MaxPlausibleUplinkBody)
+	}
+	if profile.UplinkResponse.Status != http.StatusNoContent {
+		t.Fatalf("uplink response status = %d", profile.UplinkResponse.Status)
+	}
+	if profile.StreamContentType != "video/mp4" || profile.StreamCacheControl != "no-cache" {
+		t.Fatalf("stream headers = %q/%q", profile.StreamContentType, profile.StreamCacheControl)
+	}
+	if profile.ForceHeaders["Server"] != "Kestrel" {
+		t.Fatalf("server banner = %q", profile.ForceHeaders["Server"])
+	}
+	if profile.MaxMediaRateBps != 0 {
+		t.Fatalf("media rate cap should stay disabled, got %d", profile.MaxMediaRateBps)
+	}
+	if len(profile.RangeChunks) != 3 {
+		t.Fatalf("range plan = %+v", profile.RangeChunks)
+	}
+	if profile.RangeTotalMin != mediaSizeMin || profile.RangeTotalMax != mediaSizeMax {
+		t.Fatalf("range total = %d..%d", profile.RangeTotalMin, profile.RangeTotalMax)
+	}
 
 	down := profile.DownlinkSpecs[0]
-	if down.Method != http.MethodGet || len(down.Paths) != 1 || down.Paths[0] != "/Videos/{id}/stream.mp4" {
+	if down.Method != http.MethodGet || len(down.Paths) != 1 || down.Paths[0] != "/Videos/{item}/stream.mp4" {
 		t.Fatalf("downlink spec = %+v", down)
 	}
-	if down.Query["Static"][0] != "true" || down.Query["mediaSourceId"][0] != "{id}" ||
-		down.Query["deviceId"][0] != "{rand}" || down.Query["Tag"][0] != "{cursor}" {
+	if down.Query["Static"][0] != "true" || down.Query["mediaSourceId"][0] != "{item}" ||
+		down.Query["deviceId"][0] != "{device}" || down.Query["Tag"][0] != "{tag}" {
 		t.Fatalf("downlink query = %+v", down.Query)
 	}
-	if down.Headers["Range"] != "bytes={seq}-" {
+	if down.Headers["Range"] != "bytes={offset}-{end}" {
 		t.Fatalf("range header = %q", down.Headers["Range"])
 	}
 
@@ -300,12 +375,76 @@ func TestProfileMatchesHAR(t *testing.T) {
 		t.Fatalf("authorization = %q", up.Headers["Authorization"])
 	}
 
-	if len(profile.DecoyRequests) != 1 {
+	if len(profile.DecoyRequests) != 5 {
 		t.Fatalf("decoys = %+v", profile.DecoyRequests)
 	}
-	decoy := profile.DecoyRequests[0]
-	if decoy.IntervalMin != 30*time.Second || decoy.IntervalMax != 90*time.Second {
-		t.Fatalf("decoy interval = %s..%s", decoy.IntervalMin, decoy.IntervalMax)
+	if got := profile.DecoyRequests[0].Paths[0]; got != "/Users/{user}/Items/{item}" {
+		t.Fatalf("first startup request = %q", got)
+	}
+	if !profile.DecoyRequests[0].Once {
+		t.Fatal("the metadata request must run once at playback start")
+	}
+	if got := profile.DecoyRequests[1].Paths[0]; got != "/Users/{user}/Items/{item}/Intros" {
+		t.Fatalf("second startup request = %q", got)
+	}
+	if got := profile.DecoyRequests[2].Paths[0]; got != "/System/Endpoint" {
+		t.Fatalf("third startup request = %q", got)
+	}
+	if got := profile.DecoyRequests[3]; got.Method != http.MethodPost || got.Paths[0] != "/Items/{item}/PlaybackInfo" {
+		t.Fatalf("playback info request = %+v", got)
+	}
+	background := profile.DecoyRequests[len(profile.DecoyRequests)-1]
+	if background.Once || background.Paths[0] != "/SyncPlay/List" {
+		t.Fatalf("background request = %+v", background)
+	}
+	if background.IntervalMin != 50*time.Second || background.IntervalMax != 70*time.Second {
+		t.Fatalf("sync play interval = %s..%s", background.IntervalMin, background.IntervalMax)
+	}
+	for _, decoy := range profile.DecoyRequests {
+		if decoy.WithToken {
+			t.Fatalf("decoy %v must not carry the tunnel token", decoy.Paths)
+		}
+	}
+	for i := 1; i < 4; i++ {
+		if profile.DecoyRequests[i].Delay <= profile.DecoyRequests[i-1].Delay {
+			t.Fatalf("startup requests are not staggered: %v", profile.DecoyRequests)
+		}
+	}
+}
+
+func TestRangeChunkPlanStaysBounded(t *testing.T) {
+	profile := profileFor("")
+	sawSmall, sawLarge, sawHuge := false, false, false
+	for i := 0; i < 2000; i++ {
+		chunk := profile.NextRangeChunk()
+		switch {
+		case chunk >= mediaChunkSmallMin && chunk <= mediaChunkSmallMax:
+			sawSmall = true
+		case chunk >= mediaChunkLargeMin && chunk <= mediaChunkLargeMax:
+			sawLarge = true
+		case chunk >= mediaChunkHugeMin && chunk <= mediaChunkHugeMax:
+			sawHuge = true
+		default:
+			t.Fatalf("chunk %d is outside every planned band", chunk)
+		}
+	}
+	if !sawSmall || !sawLarge || !sawHuge {
+		t.Fatalf("range plan did not cover every band: small=%v large=%v huge=%v", sawSmall, sawLarge, sawHuge)
+	}
+}
+
+func TestRangeTotalIsStablePerSeed(t *testing.T) {
+	profile := profileFor("")
+	first := profile.RangeTotalFor("session-a")
+	second := profile.RangeTotalFor("session-a")
+	if first != second {
+		t.Fatalf("range total is not deterministic: %d != %d", first, second)
+	}
+	if first < mediaSizeMin || first > mediaSizeMax {
+		t.Fatalf("range total %d is outside %d..%d", first, mediaSizeMin, mediaSizeMax)
+	}
+	if other := profile.RangeTotalFor("session-b"); other == first {
+		t.Logf("two seeds produced the same total (%d); acceptable but unlikely", other)
 	}
 }
 
@@ -475,8 +614,14 @@ func TestTunnelEndToEnd(t *testing.T) {
 	if downlink == nil {
 		t.Fatalf("no Jellyfin downlink request observed: %+v", requests)
 	}
-	if downlink.Header.Get("X-Emby-Token") == "" {
-		t.Fatal("downlink request has no X-Emby-Token")
+	if !strings.Contains(downlink.Header.Get("Authorization"), `Token="`) {
+		t.Fatalf("downlink Authorization has no token: %q", downlink.Header.Get("Authorization"))
+	}
+	if !strings.Contains(downlink.Header.Get("Authorization"), `Client="Jellyfin%20Web"`) {
+		t.Fatalf("downlink Authorization has no client block: %q", downlink.Header.Get("Authorization"))
+	}
+	if strings.Contains(downlink.RawQuery, "cursor=") {
+		t.Fatalf("downlink query leaked the transport cursor: %q", downlink.RawQuery)
 	}
 	for _, key := range []string{"Static=true", "mediaSourceId=", "deviceId=", "Tag="} {
 		if !strings.Contains(downlink.RawQuery, key) {
@@ -490,8 +635,8 @@ func TestTunnelEndToEnd(t *testing.T) {
 	if uplink == nil {
 		t.Fatalf("no Jellyfin uplink request observed: %+v", requests)
 	}
-	if uplink.Header.Get("X-Emby-Token") == "" {
-		t.Fatal("uplink request has no X-Emby-Token")
+	if !strings.Contains(uplink.Header.Get("Authorization"), `Token="`) {
+		t.Fatalf("uplink Authorization has no token: %q", uplink.Header.Get("Authorization"))
 	}
 	if !strings.Contains(uplink.Header.Get("Content-Type"), "application/json") {
 		t.Fatalf("uplink content type = %q", uplink.Header.Get("Content-Type"))
@@ -593,11 +738,16 @@ func TestMultiuserAuthorizationQuotaAndTelemetry(t *testing.T) {
 	sendCtx, sendCancel := context.WithTimeout(ctx, 5*time.Second)
 	err = bobRaw.Send(sendCtx, []byte("blocked"))
 	sendCancel()
-	if err == nil {
-		t.Fatal("quota-exceeded user was not blocked")
-	}
-	if !errorsIsTransportReset(err) {
+	if err != nil && !errorsIsTransportReset(err) {
 		t.Fatalf("blocked send error = %v", err)
+	}
+
+	if err == nil {
+		if failure := roundTripFailure(t, ctx, bobMux, []byte("blocked")); failure == nil {
+			t.Fatal("quota-exceeded user was not blocked")
+		} else if !errorsIsTransportReset(failure) {
+			t.Fatalf("blocked round trip error = %v", failure)
+		}
 	}
 
 	roundTrip(t, ctx, aliceMux, []byte("alice-still-works"))
@@ -617,6 +767,24 @@ func testRegistry(t *testing.T, ids ...string) *auth.UserRegistry {
 func errorsIsTransportReset(err error) bool {
 	return err != nil && (errors.Is(err, transport.ErrTransportReset) ||
 		strings.Contains(err.Error(), transport.ErrTransportReset.Error()))
+}
+
+func roundTripFailure(t *testing.T, ctx context.Context, mux multiplexing.StreamMultiplexer, payload []byte) error {
+	t.Helper()
+	stream, err := mux.OpenStream(ctx, map[string]any{"host": "media.example.com", "port": 443})
+	if err != nil {
+		return err
+	}
+	defer stream.Close()
+	_ = stream.SetDeadline(time.Now().Add(6 * time.Second))
+	if _, err := stream.Write(payload); err != nil {
+		return err
+	}
+	got := make([]byte, len(payload))
+	if _, err := io.ReadFull(stream, got); err != nil {
+		return err
+	}
+	return nil
 }
 
 func TestBondAggregatesJellyfin(t *testing.T) {
@@ -846,7 +1014,7 @@ func TestProvisionerRendersJellyfinRelayPlan(t *testing.T) {
 	}
 	caddy := files["Caddyfile"]
 	if !strings.Contains(caddy, "media.example.com") ||
-		!strings.Contains(caddy, "reverse_proxy relay-route-7-broker:8097") {
+		!strings.Contains(caddy, "reverse_proxy 127.0.0.1:8097") {
 		t.Fatalf("Caddyfile missing jellyfin broker upstream:\n%s", caddy)
 	}
 	if strings.Contains(caddy, "shampoore-server:8097") {

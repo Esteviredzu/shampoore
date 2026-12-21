@@ -34,25 +34,29 @@ func TestLiveKitRelayConfigConsistency(t *testing.T) {
 	}
 	files := fileMap(relayResult.Files)
 	caddy := string(files["Caddyfile"].Data)
-	if !strings.Contains(caddy, "reverse_proxy relay-route-12:7880") {
+	if !strings.Contains(caddy, "reverse_proxy 127.0.0.1:7880") {
 		t.Fatalf("Caddyfile has no LiveKit WS upstream:\n%s", caddy)
 	}
 	compose := string(files["docker-compose.yml"].Data)
 	for _, want := range []string{
 		"relay-route-12:",
 		"livekit/livekit-server",
-		`"7881:7881"`,
-		`"7882:7882/udp"`,
-
-		"5349:5349",
 		"./livekit-relay-route-12.yaml",
-
 		"caddy_data:/turn-certs:ro",
 		"LIVEKIT_TURN_CERT",
 		"LIVEKIT_TURN_ENABLED=false",
 	} {
 		if !strings.Contains(compose, want) {
 			t.Fatalf("relay compose missing %q:\n%s", want, compose)
+		}
+	}
+
+	if !strings.Contains(compose, "network_mode: host") {
+		t.Fatalf("relay compose does not use host networking:\n%s", compose)
+	}
+	for _, unwanted := range []string{"5349:5349", `"7881:`, `"7882:7882`} {
+		if strings.Contains(compose, unwanted) {
+			t.Fatalf("relay compose still publishes %q under host networking:\n%s", unwanted, compose)
 		}
 	}
 	if !strings.Contains(compose, "volumes:\n  caddy_data:") {
@@ -87,8 +91,12 @@ func TestLiveKitRelayConfigConsistency(t *testing.T) {
 		t.Fatalf("render local relay: %v", err)
 	}
 	localCompose := string(fileMap(localResult.Files)["docker-compose.yml"].Data)
-	if !strings.Contains(localCompose, `"127.0.0.1:7880:7880"`) {
-		t.Fatalf("local LiveKit does not publish 127.0.0.1:7880:\n%s", localCompose)
+
+	if !strings.Contains(localCompose, "network_mode: host") {
+		t.Fatalf("local LiveKit does not use host networking:\n%s", localCompose)
+	}
+	if strings.Contains(localCompose, "  caddy:") {
+		t.Fatalf("a local relay must not start Caddy:\n%s", localCompose)
 	}
 
 	users := []panelstore.User{

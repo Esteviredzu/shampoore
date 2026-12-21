@@ -132,13 +132,13 @@ func TestRoomAdvertisesTURNDetection(t *testing.T) {
 	}
 }
 
-func TestConnectPolicyFollowsRelayOnlyFlag(t *testing.T) {
+func TestConnectPolicyIsAlwaysRelayOnly(t *testing.T) {
 	cfg := Config{
 		SignalURL: "ws://127.0.0.1:1",
 		APIKey:    "key",
 		APISecret: "secret",
 		Room:      "room",
-		DataTopic: "shampoore",
+		DataTopic: "chat",
 	}
 	p, err := NewProvider(context.Background(), cfg, nopLogger{})
 	if err != nil {
@@ -146,12 +146,8 @@ func TestConnectPolicyFollowsRelayOnlyFlag(t *testing.T) {
 	}
 	defer func() { _ = p.Stop(context.Background()) }()
 
-	if !p.relayOnly.Load() {
-		t.Fatal("a fresh provider must start relay-only")
-	}
-	p.relayOnly.Store(false)
-	if p.relayOnly.Load() {
-		t.Fatal("relayOnly flag did not clear")
+	if got := p.connectOptions().ICETransportPolicy; got != webrtc.ICETransportPolicyRelay {
+		t.Fatalf("ICE policy = %v, want relay", got)
 	}
 }
 
@@ -160,5 +156,28 @@ func TestConnectOptionsNeverDisableTURN(t *testing.T) {
 	opts := defaultRoomConnectOptions().options()
 	if len(opts) != 3 {
 		t.Fatalf("options = %d, want 3", len(opts))
+	}
+}
+
+func TestServerRoomConnectOptionsAreRelayOnly(t *testing.T) {
+	opts := serverRoomConnectOptions()
+
+	if opts.ICETransportPolicy != webrtc.ICETransportPolicyRelay {
+		t.Fatalf("server ICE policy = %v, want relay-only", opts.ICETransportPolicy)
+	}
+	if opts.Timeout != connectTimeout {
+		t.Fatalf("server connect timeout = %s, want %s", opts.Timeout, connectTimeout)
+	}
+	if opts.ProxyDialer == nil {
+		t.Fatal("the exit still needs the protected dialer for TURN/TCP and TURNS")
+	}
+}
+
+func TestBothRolesAreRelayOnly(t *testing.T) {
+	if got := defaultRoomConnectOptions().ICETransportPolicy; got != webrtc.ICETransportPolicyRelay {
+		t.Fatalf("client policy = %v, want relay-only", got)
+	}
+	if got := serverRoomConnectOptions().ICETransportPolicy; got != webrtc.ICETransportPolicyRelay {
+		t.Fatalf("server policy = %v, want relay-only", got)
 	}
 }

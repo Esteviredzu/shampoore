@@ -37,7 +37,7 @@ func TestHandshakeTimeoutRecognisesShapedDial(t *testing.T) {
 		},
 		{
 			name: "plain eof after established session",
-			err:  errors.New("raw_ws: read: EOF"),
+			err:  errors.New("sws: read: EOF"),
 			want: false,
 		},
 		{
@@ -47,7 +47,7 @@ func TestHandshakeTimeoutRecognisesShapedDial(t *testing.T) {
 		},
 		{
 			name: "connection reset",
-			err:  errors.New("raw_ws: read: connection reset by peer"),
+			err:  errors.New("sws: read: connection reset by peer"),
 			want: false,
 		},
 		{

@@ -19,7 +19,7 @@ type topology struct {
 
 func testRouteTransport(kind string) []byte {
 	switch kind {
-	case TransportRawWS:
+	case TransportSWS:
 		return []byte(`{"server_url":"wss://ws.example.com"}`)
 	case TransportSilo:
 		return []byte(`{"endpoint":"s3.example.com"}`)
@@ -54,7 +54,7 @@ func seedTopology(t *testing.T, store *panelstore.Store) topology {
 		t.Fatal(err)
 	}
 	var routes []panelstore.Route
-	for _, kind := range []string{TransportRawWS, TransportSilo, TransportLiveKit} {
+	for _, kind := range []string{TransportSWS, TransportSilo, TransportLiveKit} {
 		r, err := store.CreateRoute(ctx, panelstore.Route{
 			Name:          "route-" + kind,
 			RelayNodeID:   relay.ID,
@@ -129,12 +129,12 @@ func TestSubscriptionGeneration(t *testing.T) {
 		}
 	}
 	var rawTransport map[string]any
-	_ = json.Unmarshal(byType["raw_ws"].Transport, &rawTransport)
+	_ = json.Unmarshal(byType["sws"].Transport, &rawTransport)
 	if rawTransport["server_url"] != "wss://ws.example.com" {
-		t.Fatalf("raw_ws server_url = %v", rawTransport["server_url"])
+		t.Fatalf("sws server_url = %v", rawTransport["server_url"])
 	}
-	if rawTransport["password"] != rawTransport["raw_ws_password"] {
-		t.Fatalf("raw_ws password = %v", rawTransport["password"])
+	if rawTransport["password"] != rawTransport["sws_password"] {
+		t.Fatalf("sws password = %v", rawTransport["password"])
 	}
 	var siloTransport map[string]any
 	_ = json.Unmarshal(byType["silo"].Transport, &siloTransport)
@@ -154,7 +154,7 @@ func TestSubscriptionGeneration(t *testing.T) {
 	rec = perform(public, http.MethodGet, "/sub/"+topo.user.SubToken+"?format=json", "", nil)
 	var limited []app.Settings
 	_ = json.Unmarshal(rec.Body.Bytes(), &limited)
-	if len(limited) != 1 || limited[0].Type != "raw_ws" {
+	if len(limited) != 1 || limited[0].Type != "sws" {
 		t.Fatalf("restricted settings = %+v", limited)
 	}
 }

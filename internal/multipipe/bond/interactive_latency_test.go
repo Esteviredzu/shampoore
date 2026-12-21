@@ -121,11 +121,11 @@ func runInteractiveLatency(t *testing.T, fastRTT, slowRTT time.Duration, chunkSi
 
 	opts.probeHold = 2 * fastRTT
 
-	client := newBondConn(ctx, []string{"raw_ws", "silo"}, []tubeLike{
+	client := newBondConn(ctx, []string{"sws", "silo"}, []tubeLike{
 		&latencyTube{link: fastLink, side: 'a', maxMsg: 65536},
 		&latencyTube{link: slowLink, side: 'a', maxMsg: 65536},
 	}, testLogger{}, opts)
-	server := newBondConn(ctx, []string{"raw_ws", "silo"}, []tubeLike{
+	server := newBondConn(ctx, []string{"sws", "silo"}, []tubeLike{
 		&latencyTube{link: fastLink, side: 'b', maxMsg: 65536},
 		&latencyTube{link: slowLink, side: 'b', maxMsg: 65536},
 	}, testLogger{}, opts)
@@ -260,10 +260,10 @@ func TestBulkChunksStillAggregateAcrossTubes(t *testing.T) {
 	}
 	clientFast := counting(fastLink, 'a')
 	clientSlow := counting(slowLink, 'a')
-	bc := newBondConn(ctx, []string{"raw_ws", "silo"}, []tubeLike{clientFast, clientSlow},
+	bc := newBondConn(ctx, []string{"sws", "silo"}, []tubeLike{clientFast, clientSlow},
 		testLogger{}, defaultConnOptions())
 	t.Cleanup(func() { _ = bc.Close() })
-	server := newBondConn(ctx, []string{"raw_ws", "silo"}, []tubeLike{
+	server := newBondConn(ctx, []string{"sws", "silo"}, []tubeLike{
 		counting(fastLink, 'b'), counting(slowLink, 'b'),
 	}, testLogger{}, defaultConnOptions())
 	t.Cleanup(func() { _ = server.Close() })
@@ -306,7 +306,7 @@ func TestBulkChunksStillAggregateAcrossTubes(t *testing.T) {
 	})
 
 	fast, slow := clientFast.dataFrames(), clientSlow.dataFrames()
-	t.Logf("bulk 16KB frames: raw_ws=%d silo=%d", fast, slow)
+	t.Logf("bulk 16KB frames: sws=%d silo=%d", fast, slow)
 	if slow == 0 {
 		t.Fatal("the slow tube carried no bulk chunks: aggregation collapsed onto the fastest tube")
 	}
@@ -333,7 +333,7 @@ func (bc *BondConn) totalDelivered() int {
 }
 
 func TestSmallChunksPreferLowestRTTOverBandwidth(t *testing.T) {
-	s := newScheduler([]string{"raw_ws", "silo"}, []tubeLike{newFakeTube(), newFakeTube()})
+	s := newScheduler([]string{"sws", "silo"}, []tubeLike{newFakeTube(), newFakeTube()})
 	now := time.Now()
 	fast, slow := s.list()[0], s.list()[1]
 	fast.confirmed.Store(true)
@@ -362,7 +362,7 @@ func TestSmallChunksPreferLowestRTTOverBandwidth(t *testing.T) {
 }
 
 func TestBulkChunksStillReachTheSlowTube(t *testing.T) {
-	s := newScheduler([]string{"raw_ws", "silo"}, []tubeLike{newFakeTube(), newFakeTube()})
+	s := newScheduler([]string{"sws", "silo"}, []tubeLike{newFakeTube(), newFakeTube()})
 	now := time.Now()
 	fast, slow := s.list()[0], s.list()[1]
 	fast.confirmed.Store(true)
@@ -407,7 +407,7 @@ func TestBandwidthSampleExpires(t *testing.T) {
 }
 
 func TestUnmeasuredTubeIsNotChosenWhileThePoolIsIdle(t *testing.T) {
-	s := newScheduler([]string{"raw_ws", "silo"}, []tubeLike{newFakeTube(), newFakeTube()})
+	s := newScheduler([]string{"sws", "silo"}, []tubeLike{newFakeTube(), newFakeTube()})
 	now := time.Now()
 	fast, cold := s.list()[0], s.list()[1]
 	fast.confirmed.Store(true)
@@ -444,7 +444,7 @@ func TestDeadTubeReleasesItsInFlightFrames(t *testing.T) {
 
 	dead := newFakeTube()
 	live := newFakeTube()
-	bc := newBondConn(ctx, []string{"0-livekit", "1-raw_ws"}, []tubeLike{dead, live},
+	bc := newBondConn(ctx, []string{"0-livekit", "1-sws"}, []tubeLike{dead, live},
 		testLogger{}, defaultConnOptions())
 	defer func() { _ = bc.Close() }()
 
@@ -497,7 +497,7 @@ func TestReleasedFrameIsResentThroughALiveTube(t *testing.T) {
 
 	dead := newFakeTube()
 	live := newFakeTube()
-	bc := newBondConn(ctx, []string{"0-livekit", "1-raw_ws"}, []tubeLike{dead, live},
+	bc := newBondConn(ctx, []string{"0-livekit", "1-sws"}, []tubeLike{dead, live},
 		testLogger{}, defaultConnOptions())
 	defer func() { _ = bc.Close() }()
 
@@ -523,7 +523,7 @@ func TestAckedBytesDriveEfficiency(t *testing.T) {
 	defer cancel()
 
 	tube := newFakeTube()
-	bc := newBondConn(ctx, []string{"0-raw_ws"}, []tubeLike{tube}, testLogger{}, defaultConnOptions())
+	bc := newBondConn(ctx, []string{"0-sws"}, []tubeLike{tube}, testLogger{}, defaultConnOptions())
 	defer func() { _ = bc.Close() }()
 	tubeSF := bc.sched.list()[0]
 	tubeSF.confirmed.Store(true)

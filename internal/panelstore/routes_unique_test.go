@@ -17,8 +17,8 @@ func TestCreateRouteRejectsDuplicateEndpointsAndTransport(t *testing.T) {
 		Name:          "dup-raw-ws",
 		RelayNodeID:   relay.ID,
 		ExitNodeID:    exit.ID,
-		TransportType: TransportRawWS,
-		Transport:     rawWSTransport("ws.dup.example.com"),
+		TransportType: TransportSWS,
+		Transport:     swsTransport("ws.dup.example.com"),
 		Enabled:       true,
 	}
 	if _, err := store.CreateRoute(ctx, route); err != nil {
@@ -27,7 +27,7 @@ func TestCreateRouteRejectsDuplicateEndpointsAndTransport(t *testing.T) {
 
 	duplicate := route
 	duplicate.Name = "dup-raw-ws-2"
-	duplicate.Transport = rawWSTransport("ws.dup2.example.com")
+	duplicate.Transport = swsTransport("ws.dup2.example.com")
 	if _, err := store.CreateRoute(ctx, duplicate); !errors.Is(err, ErrConflict) {
 		t.Fatalf("duplicate route error = %v, want conflict", err)
 	}
@@ -47,16 +47,16 @@ func TestUpdateRouteRejectsDuplicateEndpointsAndTransport(t *testing.T) {
 	relay := mkRelay(t, store, "relay-upd", "ws.upd.example.com")
 	exit := mkExit(t, store, "exit-upd")
 
-	rawWS, err := store.CreateRoute(ctx, Route{
+	sws, err := store.CreateRoute(ctx, Route{
 		Name:          "raw-ws",
 		RelayNodeID:   relay.ID,
 		ExitNodeID:    exit.ID,
-		TransportType: TransportRawWS,
-		Transport:     rawWSTransport("ws.upd.example.com"),
+		TransportType: TransportSWS,
+		Transport:     swsTransport("ws.upd.example.com"),
 		Enabled:       true,
 	})
 	if err != nil {
-		t.Fatalf("create raw_ws route: %v", err)
+		t.Fatalf("create sws route: %v", err)
 	}
 	silo, err := store.CreateRoute(ctx, Route{
 		Name:          "silo",
@@ -70,9 +70,9 @@ func TestUpdateRouteRejectsDuplicateEndpointsAndTransport(t *testing.T) {
 		t.Fatalf("create silo route: %v", err)
 	}
 
-	rawWS.TransportType = TransportSilo
-	rawWS.Transport = siloTransport("s3.upd.example.com")
-	if _, err := store.UpdateRoute(ctx, rawWS); !errors.Is(err, ErrConflict) {
+	sws.TransportType = TransportSilo
+	sws.Transport = siloTransport("s3.upd.example.com")
+	if _, err := store.UpdateRoute(ctx, sws); !errors.Is(err, ErrConflict) {
 		t.Fatalf("conflicting update error = %v, want conflict", err)
 	}
 

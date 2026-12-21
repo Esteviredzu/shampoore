@@ -50,7 +50,9 @@ func New(store NodeStore, opts Options) *Provisioner {
 }
 
 type Step struct {
-	Name    string `json:"name"`
+	Name string `json:"name"`
+
+	Phase   string `json:"phase,omitempty"`
 	Command string `json:"command,omitempty"`
 	Output  string `json:"output,omitempty"`
 	Error   string `json:"error,omitempty"`
@@ -73,6 +75,27 @@ func errString(err error) string {
 		return ""
 	}
 	return err.Error()
+}
+
+func stepPhase(name string) string {
+	n := strings.ToLower(name)
+	switch {
+	case strings.Contains(n, "connected") || strings.Contains(n, "detect"):
+		return "prepare"
+	case strings.Contains(n, "upload") || strings.Contains(n, "binaries") ||
+		strings.Contains(n, "directory") || strings.Contains(n, "rules") ||
+		strings.Contains(n, "decoy") || strings.Contains(n, "docker") ||
+		strings.Contains(n, "prepare"):
+		return "upload"
+	case strings.Contains(n, "compose up") || strings.Contains(n, "start container") ||
+		strings.Contains(n, "restart") || strings.Contains(n, "recreate"):
+		return "restart"
+	case strings.Contains(n, "verify") || strings.Contains(n, "inspect") ||
+		strings.Contains(n, "compose ps") || strings.Contains(n, "wait") ||
+		strings.Contains(n, "health"):
+		return "verify"
+	}
+	return "prepare"
 }
 
 func (p *Provisioner) panelURL(ctx context.Context) (string, error) {
@@ -322,7 +345,12 @@ func (p *Provisioner) DeployNode(ctx context.Context, node panelstore.Node) (*De
 	files = append(files, decoy...)
 
 	result := &DeployResult{NodeID: node.ID}
-	addStep := func(step Step) { result.Steps = append(result.Steps, step) }
+	addStep := func(step Step) {
+		if step.Phase == "" {
+			step.Phase = stepPhase(step.Name)
+		}
+		result.Steps = append(result.Steps, step)
+	}
 	fail := func(step Step, err error) (*DeployResult, error) {
 		step.Error = err.Error()
 		addStep(step)

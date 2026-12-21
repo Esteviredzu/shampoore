@@ -29,7 +29,7 @@ func TestSubscriptionExportsEveryEnabledRoute(t *testing.T) {
 		kind string
 		raw  string
 	}{
-		{"single-raw", TransportRawWS, `{"server_url":"wss://ws.example.com"}`},
+		{"single-raw", TransportSWS, `{"server_url":"wss://ws.example.com"}`},
 		{"single-silo", TransportSilo, `{"endpoint":"https://s3.example.com"}`},
 		{"single-jellyfin", "jellyfin", `{"url":"https://media.example.com"}`},
 		{"single-livekit", TransportLiveKit, `{"signal_url":"wss://lk.example.com","room":"room-1"}`},
@@ -48,7 +48,7 @@ func TestSubscriptionExportsEveryEnabledRoute(t *testing.T) {
 			Enabled:       true,
 		}
 		switch item.kind {
-		case TransportRawWS, TransportSilo, TransportLiveKit, "jellyfin":
+		case TransportSWS, TransportSilo, TransportLiveKit, "jellyfin":
 			route.RelayNodeID = relay.ID
 		}
 		created, err := store.CreateRoute(ctx, route)
@@ -169,8 +169,8 @@ func TestSubscriptionExportsEveryEnabledRoute(t *testing.T) {
 		t.Fatalf("bond payload = %+v", bondPayload)
 	}
 	wantBond := map[string]string{
-		TransportRawWS: "route-" + itoa(bond.ID) + "-" + itoa(routes["single-raw"].ID),
-		TransportSilo:  "route-" + itoa(bond.ID) + "-" + itoa(routes["single-silo"].ID),
+		TransportSWS:  "route-" + itoa(bond.ID) + "-" + itoa(routes["single-raw"].ID),
+		TransportSilo: "route-" + itoa(bond.ID) + "-" + itoa(routes["single-silo"].ID),
 	}
 	for _, child := range bondPayload.Transports {
 		var raw map[string]any
@@ -178,7 +178,7 @@ func TestSubscriptionExportsEveryEnabledRoute(t *testing.T) {
 			t.Fatalf("decode bond child %s: %v", child.Type, err)
 		}
 		key := "tunnel_id"
-		if child.Type == TransportRawWS {
+		if child.Type == TransportSWS {
 			key = "room"
 		}
 		if got, _ := raw[key].(string); got != wantBond[child.Type] {

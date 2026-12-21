@@ -25,7 +25,7 @@ func TestRenderExitReusedSubRoutesGetPerParentNamespaces(t *testing.T) {
 	}
 	childWS := panelstore.Route{
 		ID: 7, Name: "route-raw", RelayNodeID: relay.ID, ExitNodeID: exit.ID,
-		TransportType: TransportRawWS, Transport: testTransport(TransportRawWS, "ws.example.com"), Enabled: true,
+		TransportType: TransportSWS, Transport: testTransport(TransportSWS, "ws.example.com"), Enabled: true,
 	}
 	childSilo := panelstore.Route{
 		ID: 8, Name: "route-silo", RelayNodeID: relay.ID, ExitNodeID: exit.ID,
@@ -81,8 +81,8 @@ func TestRenderExitReusedSubRoutesGetPerParentNamespaces(t *testing.T) {
 				t.Fatalf("decode %s %s transport: %v", name, sf.Type, err)
 			}
 			switch sf.Type {
-			case TransportRawWS:
-				namespaces[parent.ID]["raw_ws"], _ = raw["room"].(string)
+			case TransportSWS:
+				namespaces[parent.ID]["sws"], _ = raw["room"].(string)
 			case TransportSilo:
 				namespaces[parent.ID]["silo"], _ = raw["tunnel_id"].(string)
 			}
@@ -95,14 +95,14 @@ func TestRenderExitReusedSubRoutesGetPerParentNamespaces(t *testing.T) {
 	}
 	for _, parent := range []panelstore.Route{bond, flow} {
 		wantRoom, wantTunnel := want(parent.ID)
-		if got := namespaces[parent.ID]["raw_ws"]; got != wantRoom {
-			t.Fatalf("parent %d raw_ws room = %q, want %q", parent.ID, got, wantRoom)
+		if got := namespaces[parent.ID]["sws"]; got != wantRoom {
+			t.Fatalf("parent %d sws room = %q, want %q", parent.ID, got, wantRoom)
 		}
 		if got := namespaces[parent.ID]["silo"]; got != wantTunnel {
 			t.Fatalf("parent %d silo tunnel_id = %q, want %q", parent.ID, got, wantTunnel)
 		}
 	}
-	if namespaces[bond.ID]["raw_ws"] == namespaces[flow.ID]["raw_ws"] ||
+	if namespaces[bond.ID]["sws"] == namespaces[flow.ID]["sws"] ||
 		namespaces[bond.ID]["silo"] == namespaces[flow.ID]["silo"] {
 		t.Fatalf("bond and flowmux share a namespace: %+v", namespaces)
 	}
@@ -116,6 +116,6 @@ func TestRenderExitReusedSubRoutesGetPerParentNamespaces(t *testing.T) {
 		t.Fatal(err)
 	}
 	if singleRaw["room"] != fmt.Sprintf("route-%d", childWS.ID) {
-		t.Fatalf("standalone raw_ws room = %v, want route-%d", singleRaw["room"], childWS.ID)
+		t.Fatalf("standalone sws room = %v, want route-%d", singleRaw["room"], childWS.ID)
 	}
 }

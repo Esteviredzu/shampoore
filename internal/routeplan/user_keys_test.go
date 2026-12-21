@@ -20,7 +20,7 @@ func TestClientSettingsUsePerUserEncryptionPassword(t *testing.T) {
 		GeneratedSecrets: map[string]string{"encryption_password": "route-key"}}
 	route := panelstore.Route{
 		ID: 21, Name: "raw", ExitNodeID: exit.ID, RelayNodeID: relay.ID,
-		TransportType: "raw_ws",
+		TransportType: "sws",
 		Transport:     json.RawMessage(`{"server_url":"wss://raw.example.com","room":"room","password":"room-pass","encryption_password":"route-key"}`),
 		UserID:        "route-21",
 	}
@@ -116,7 +116,7 @@ func TestMultiSettingsCarryPerUserKeyAndExitUsers(t *testing.T) {
 		ID: 41, Name: "multi", ExitNodeID: exit.ID,
 		TransportType: "multi", MultiStrategy: "bond",
 		Transports: []panelstore.RouteSubflow{
-			{Type: "raw_ws", RelayNodeID: relay.ID, Transport: json.RawMessage(`{"server_url":"wss://a.example.com","room":"a","password":"a-pass"}`)},
+			{Type: "sws", RelayNodeID: relay.ID, Transport: json.RawMessage(`{"server_url":"wss://a.example.com","room":"a","password":"a-pass"}`)},
 			{Type: "silo", RelayNodeID: relay.ID, Transport: json.RawMessage(`{"endpoint":"https://b.example.com","bucket":"b","access_key":"ak","secret_key":"sk"}`)},
 		},
 	}

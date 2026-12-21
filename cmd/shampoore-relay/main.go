@@ -12,7 +12,7 @@ import (
 	"github.com/Esteviredzu/shampoore/internal/app"
 	"github.com/Esteviredzu/shampoore/internal/capability"
 	"github.com/Esteviredzu/shampoore/internal/logging"
-	"github.com/Esteviredzu/shampoore/internal/relay"
+	"github.com/Esteviredzu/shampoore/internal/transport/engine/sws/relay"
 	"github.com/Esteviredzu/shampoore/internal/version"
 
 	_ "github.com/Esteviredzu/shampoore/internal/transport/all/relay"

@@ -1,6 +1,6 @@
 package jellyfin
 
-import "github.com/Esteviredzu/shampoore/internal/transport/mimic"
+import "github.com/Esteviredzu/shampoore/internal/transport/engine/shttps/mimic"
 
 func RegisterClientBuilders() { mimic.RegisterClientBuilders(spec()) }
 

@@ -65,9 +65,9 @@ func TestBondNamesFollowTransportIdentityRegardlessOfStartOrder(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 
-	kinds := []string{"raw_ws", "jellyfin", "livekit", "silo"}
+	kinds := []string{"sws", "jellyfin", "livekit", "silo"}
 
-	configured := []string{"silo", "jellyfin", "raw_ws", "livekit"}
+	configured := []string{"silo", "jellyfin", "sws", "livekit"}
 	names := make([]string, len(configured))
 	for i, kind := range configured {
 		names[i] = status.Label(i, kind)

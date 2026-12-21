@@ -232,7 +232,7 @@ func runHeterogeneousSim(
 	a3, b3, c3 := newSimTubePair(ch3Mbps, 900*time.Millisecond, siloBatch)
 	defer c3()
 
-	names := []string{"raw_ws", "livekit", "silo"}
+	names := []string{"sws", "livekit", "silo"}
 	sender := NewBondConn(ctx, names, []tubeLike{a1, a2, a3}, nil)
 	defer func() { _ = sender.Close() }()
 	receiver := NewBondConn(ctx, names, []tubeLike{b1, b2, b3}, nil)
@@ -380,7 +380,7 @@ func runHeterogeneousSim(
 func TestBondHeterogeneousThroughput(t *testing.T) {
 	res := runHeterogeneousSim(t, 0, 2500*time.Millisecond, 5*time.Second)
 
-	t.Logf("heterogeneous bond: goodput=%.2f/%.2f Mbps (%.1f%%), retransmit=%.2f%%, maxUnacked=%d, maxReorder=%d, tubes=[raw_ws=%dKB, livekit=%dKB, silo=%dKB]",
+	t.Logf("heterogeneous bond: goodput=%.2f/%.2f Mbps (%.1f%%), retransmit=%.2f%%, maxUnacked=%d, maxReorder=%d, tubes=[sws=%dKB, livekit=%dKB, silo=%dKB]",
 		res.goodputMbps, res.theoreticalMbps, res.efficiencyPct,
 		res.retransmitPct, res.maxUnacked, res.maxReorder,
 		res.perTubeBytes[0]/1024, res.perTubeBytes[1]/1024, res.perTubeBytes[2]/1024,
@@ -393,7 +393,7 @@ func TestBondHeterogeneousThroughput(t *testing.T) {
 	if res.retransmitPct > 5.0 {
 		t.Fatalf("retransmit overhead = %.2f%%, want <= 5%%", res.retransmitPct)
 	}
-	for i, name := range []string{"raw_ws", "livekit", "silo"} {
+	for i, name := range []string{"sws", "livekit", "silo"} {
 		if res.perTubeBytes[i] == 0 {
 			t.Fatalf("subflow %s carried 0 bytes", name)
 		}
@@ -404,7 +404,7 @@ func TestBondHeterogeneousWithS3Batching(t *testing.T) {
 
 	res := runHeterogeneousSim(t, 250*time.Millisecond, 4*time.Second, 8*time.Second)
 
-	t.Logf("heterogeneous bond (S3 250ms batch): goodput=%.2f/%.2f Mbps (%.1f%%), retransmit=%.2f%%, maxUnacked=%d, maxReorder=%d, tubes=[raw_ws=%dKB, livekit=%dKB, silo=%dKB]",
+	t.Logf("heterogeneous bond (S3 250ms batch): goodput=%.2f/%.2f Mbps (%.1f%%), retransmit=%.2f%%, maxUnacked=%d, maxReorder=%d, tubes=[sws=%dKB, livekit=%dKB, silo=%dKB]",
 		res.goodputMbps, res.theoreticalMbps, res.efficiencyPct,
 		res.retransmitPct, res.maxUnacked, res.maxReorder,
 		res.perTubeBytes[0]/1024, res.perTubeBytes[1]/1024, res.perTubeBytes[2]/1024,

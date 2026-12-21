@@ -17,7 +17,7 @@ func TestSubscriptionFollowsUserRouteOrder(t *testing.T) {
 	if _, err := store.UpdateUser(context.Background(), topo.user); err != nil {
 		t.Fatal(err)
 	}
-	wantTypes := []string{"livekit_datachannel", "raw_ws", "silo"}
+	wantTypes := []string{"livekit_datachannel", "sws", "silo"}
 
 	rec := perform(api.PublicHandler(), http.MethodGet, "/sub/"+topo.user.SubToken+"?format=json", "", nil)
 	if rec.Code != http.StatusOK {

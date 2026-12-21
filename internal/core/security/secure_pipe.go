@@ -37,8 +37,12 @@ const (
 
 	handshakeRetryInterval = 500 * time.Millisecond
 
+	defaultHandshakeRefreshInterval = 30 * time.Second
+
 	maxRetiredSalts = 256
 )
+
+var handshakeRefreshInterval = defaultHandshakeRefreshInterval
 
 var (
 	secureMagic    = [4]byte{'S', 'P', 'V', '2'}
@@ -46,8 +50,14 @@ var (
 
 	ErrAuthentication = errors.New("secure-pipe: authentication failed")
 
-	ErrHandshakeRequired = errors.New("secure-pipe: user handshake is required")
+	ErrHandshakeRequired error = handshakePending{}
 )
+
+type handshakePending struct{}
+
+func (handshakePending) Error() string { return "secure-pipe: user handshake is required" }
+
+func (handshakePending) Is(target error) bool { return target == transport.ErrHandshakePending }
 
 type PipeIdentity struct {
 	UserID          string
@@ -89,6 +99,8 @@ type SecurePipe struct {
 	handshakeAck atomic.Bool
 	handshakeMu  sync.Mutex
 	handshakeAt  atomic.Int64
+
+	handshakeAnnouncedAt atomic.Int64
 
 	handshakeCancel context.CancelFunc
 	handshakeWG     sync.WaitGroup
@@ -247,8 +259,9 @@ func (p *SecurePipe) handshakeLoop(ctx context.Context) {
 	defer p.handshakeWG.Done()
 	ticker := time.NewTicker(250 * time.Millisecond)
 	defer ticker.Stop()
+
 	for {
-		if p.handshakeAck.Load() || ctx.Err() != nil {
+		if ctx.Err() != nil {
 			return
 		}
 		if p.handshakeDue() {
@@ -353,14 +366,19 @@ func (p *SecurePipe) ResetSessionIfHandshaken() bool {
 }
 
 func (p *SecurePipe) handshakeDue() bool {
-	if p.role != RoleClient || strings.TrimSpace(p.identity.UserID) == "" || p.handshakeAck.Load() {
+	if p.role != RoleClient || strings.TrimSpace(p.identity.UserID) == "" {
 		return false
 	}
 	last := p.handshakeAt.Load()
 	if last == 0 {
 		return true
 	}
-	return time.Since(time.Unix(0, last)) >= handshakeRetryInterval
+
+	interval := handshakeRetryInterval
+	if p.handshakeAck.Load() {
+		interval = handshakeRefreshInterval
+	}
+	return time.Since(time.Unix(0, last)) >= interval
 }
 
 func (p *SecurePipe) NotifyNetworkChanged() {
@@ -409,7 +427,7 @@ func (p *SecurePipe) SendMessage(ctx context.Context, data []byte, key string) e
 	if len(data) > p.maxPlaintext {
 		return errors.New("secure-pipe: plaintext too large")
 	}
-	if p.role == RoleClient && strings.TrimSpace(p.identity.UserID) != "" && !p.handshakeAck.Load() && p.handshakeDue() {
+	if p.role == RoleClient && strings.TrimSpace(p.identity.UserID) != "" && p.handshakeDue() {
 		if err := p.sendHandshake(ctx); err != nil && p.logger != nil {
 			p.logger.Debug("secure-pipe: retry handshake prelude: ", err)
 		}
@@ -473,6 +491,7 @@ func (p *SecurePipe) ReceiveMessage(ctx context.Context) ([]byte, error) {
 		if p.keyReady != nil && !p.ready.Load() {
 
 			if p.identity.RequireHandshake || p.identity.DefaultPassword == "" {
+
 				return nil, ErrHandshakeRequired
 			}
 			if err := p.activate(p.identity.DefaultPassword); err != nil {
@@ -505,7 +524,7 @@ func (p *SecurePipe) sendHandshake(ctx context.Context) error {
 	p.handshakeMu.Lock()
 	defer p.handshakeMu.Unlock()
 
-	if p.handshakeAck.Load() || !p.handshakeDue() {
+	if !p.handshakeDue() {
 		return nil
 	}
 	password := ""

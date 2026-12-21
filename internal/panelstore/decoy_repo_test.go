@@ -20,7 +20,7 @@ func TestNormalizeDecoyRepoURL(t *testing.T) {
 		{"https://codeload.github.com/owner/repo/zip/refs/heads/main.zip", "https://codeload.github.com/owner/repo/zip/refs/heads/main.zip"},
 	}
 	for _, tc := range valid {
-		got, err := normalizeDecoyRepoURL(TransportRawWS, tc.in, DescriptorPolicy{})
+		got, err := normalizeDecoyRepoURL(TransportSWS, tc.in, DescriptorPolicy{})
 		if err != nil {
 			t.Fatalf("normalizeDecoyRepoURL(%q) error: %v", tc.in, err)
 		}
@@ -41,7 +41,7 @@ func TestNormalizeDecoyRepoURL(t *testing.T) {
 		"ftp://github.com/owner/repo",
 	}
 	for _, raw := range invalid {
-		if got, err := normalizeDecoyRepoURL(TransportRawWS, raw, DescriptorPolicy{}); err == nil {
+		if got, err := normalizeDecoyRepoURL(TransportSWS, raw, DescriptorPolicy{}); err == nil {
 			t.Fatalf("normalizeDecoyRepoURL(%q) = %q, want error", raw, got)
 		}
 	}
@@ -49,8 +49,11 @@ func TestNormalizeDecoyRepoURL(t *testing.T) {
 	if _, err := normalizeDecoyRepoURL(TransportSilo, "https://github.com/owner/repo", DescriptorPolicy{}); !errors.Is(err, ErrInvalid) {
 		t.Fatalf("silo decoy url error = %v, want ErrInvalid", err)
 	}
-	if _, err := normalizeDecoyRepoURL(TransportLiveKit, "https://github.com/owner/repo", DescriptorPolicy{}); !errors.Is(err, ErrInvalid) {
-		t.Fatalf("livekit decoy url error = %v, want ErrInvalid", err)
+
+	if got, err := normalizeDecoyRepoURL(TransportLiveKit, "https://github.com/owner/repo", DescriptorPolicy{}); err != nil {
+		t.Fatalf("livekit decoy url error = %v", err)
+	} else if got != "https://github.com/owner/repo" {
+		t.Fatalf("livekit decoy url = %q", got)
 	}
 }
 
@@ -63,7 +66,7 @@ func TestRouteDecoyRepoURLRoundTrip(t *testing.T) {
 		Name:          "decoy-route",
 		RelayNodeID:   relay.ID,
 		ExitNodeID:    exit.ID,
-		TransportType: TransportRawWS,
+		TransportType: TransportSWS,
 		Transport:     []byte(`{"server_url":"wss://ws.example.com","room":"r1","decoy_repo_url":"https://github.com/owner/repo/"}`),
 		Enabled:       true,
 	})
@@ -77,7 +80,7 @@ func TestRouteDecoyRepoURLRoundTrip(t *testing.T) {
 	if obj["decoy_repo_url"] != "https://github.com/owner/repo" {
 		t.Fatalf("stored decoy url = %v", obj["decoy_repo_url"])
 	}
-	if obj["raw_ws_password"] == nil || obj["password"] == nil {
+	if obj["sws_password"] == nil || obj["password"] == nil {
 		t.Fatalf("route secrets were not generated: %s", route.Transport)
 	}
 }
@@ -91,7 +94,7 @@ func TestRouteRejectsInvalidDecoyRepoURL(t *testing.T) {
 		Name:          "bad-decoy",
 		RelayNodeID:   relay.ID,
 		ExitNodeID:    exit.ID,
-		TransportType: TransportRawWS,
+		TransportType: TransportSWS,
 		Transport:     []byte(`{"server_url":"wss://ws.example.com","room":"r1","decoy_repo_url":"http://github.com/owner/repo"}`),
 		Enabled:       true,
 	})

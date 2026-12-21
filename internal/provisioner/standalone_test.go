@@ -115,7 +115,7 @@ func TestStandaloneSelfHostedRelayEndpoint(t *testing.T) {
 	relay, exit := standaloneNodes()
 	route := panelstore.Route{
 		ID: 8, Name: "raw-relay", RelayNodeID: relay.ID, ExitNodeID: exit.ID,
-		TransportType: TransportRawWS, Transport: testTransport(TransportRawWS, "ws.example.com"), UserID: "route-8", Enabled: true,
+		TransportType: TransportSWS, Transport: testTransport(TransportSWS, "ws.example.com"), UserID: "route-8", Enabled: true,
 	}
 	client, err := routeplan.RouteSettings(route, routeplan.NodeSet{relay.ID: relay, exit.ID: exit}, nil, routeplan.Identity{UserID: "route-8"}, false, nil)
 	if err != nil {
@@ -149,7 +149,7 @@ func TestRenderRelayOnlyActiveRouteTransports(t *testing.T) {
 	relay, exit := standaloneNodes()
 	raw := panelstore.Route{
 		ID: 10, Name: "raw-only", RelayNodeID: relay.ID, ExitNodeID: exit.ID,
-		TransportType: TransportRawWS, Transport: testTransport(TransportRawWS, "ws.example.com"), Enabled: true,
+		TransportType: TransportSWS, Transport: testTransport(TransportSWS, "ws.example.com"), Enabled: true,
 	}
 	silo := panelstore.Route{
 		ID: 11, Name: "silo-only", RelayNodeID: relay.ID, ExitNodeID: exit.ID,
@@ -189,7 +189,7 @@ func TestMultiRouteSaaSandRelayCleansUp(t *testing.T) {
 		ID: 9, Name: "multi-standalone", ExitNodeID: exit.ID, TransportType: "multi",
 		MultiStrategy: "bond", UserID: "route-9", Enabled: true,
 		Transports: []panelstore.RouteSubflow{
-			{Type: TransportRawWS, Transport: testTransport(TransportRawWS, "ws.example.com"), RelayNodeID: relay.ID},
+			{Type: TransportSWS, Transport: testTransport(TransportSWS, "ws.example.com"), RelayNodeID: relay.ID},
 			{Type: "yandex", Transport: []byte(`{"hash":"0123456789abcdef0123456789abcdef"}`)},
 		},
 	}

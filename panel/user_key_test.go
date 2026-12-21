@@ -24,7 +24,7 @@ func TestUserKeyIsExposedAndRotated(t *testing.T) {
 	}
 	route, err := store.CreateRoute(ctx, panelstore.Route{
 		Name: "key-route", RelayNodeID: relay.ID, ExitNodeID: exit.ID,
-		TransportType: TransportRawWS,
+		TransportType: TransportSWS,
 		Transport:     []byte(`{"server_url":"wss://key.example.com","room":"room"}`),
 		Enabled:       true,
 	})

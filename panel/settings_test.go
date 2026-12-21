@@ -89,7 +89,7 @@ func TestSettingsAPIUpdatesPublicURLAndCaddy(t *testing.T) {
 	local := relay[len(relay)-1]
 	if _, err := store.CreateRoute(context.Background(), panelstore.Route{
 		Name: "local-route", RelayNodeID: local.ID, ExitNodeID: local.ID,
-		TransportType: "raw_ws", Transport: []byte(`{"server_url":"wss://ws.example.com"}`), Enabled: true,
+		TransportType: "sws", Transport: []byte(`{"server_url":"wss://ws.example.com"}`), Enabled: true,
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -228,7 +228,7 @@ func TestRouteChangeMarksNeedsDeployWithoutAutoDeploy(t *testing.T) {
 	}
 	before := deployCalls(deployer)
 	h := api.Handler()
-	body := `{"name":"de-fr","entry_node_id":` + itoa(relay.ID) + `,"exit_node_id":` + itoa(exit.ID) + `,"transport_type":"raw_ws","transport":{"server_url":"wss://ws.example.com","password":"ws-test"},"enabled":true}`
+	body := `{"name":"de-fr","entry_node_id":` + itoa(relay.ID) + `,"exit_node_id":` + itoa(exit.ID) + `,"transport_type":"sws","transport":{"server_url":"wss://ws.example.com","password":"ws-test"},"enabled":true}`
 	rec := perform(h, http.MethodPost, "/api/routes", body, authRequest())
 	if rec.Code != http.StatusCreated {
 		t.Fatalf("create route = %d: %s", rec.Code, rec.Body.String())

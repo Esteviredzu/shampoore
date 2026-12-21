@@ -1,0 +1,18 @@
+  {{ .Name }}:
+    image: debian:bookworm-slim
+    restart: unless-stopped
+    command:
+      - /opt/shampoore/bin/shampoore-relay
+      - -listen
+      - ":8787"
+      - -password
+      - "{{ .Password }}"
+      - -decoy-dir
+      - /opt/shampoore/decoy
+    volumes:
+      - ./bin/shampoore-relay:/opt/shampoore/bin/shampoore-relay:ro
+      - ./decoy/{{ .Name }}:/opt/shampoore/decoy:ro
+    ports:
+      # Caddy runs with host networking, so it reaches this service over loopback.
+      # Publishing on 127.0.0.1 keeps the port off the public interface.
+      - "127.0.0.1:{{ .Port }}:8787"

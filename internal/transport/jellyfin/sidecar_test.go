@@ -8,7 +8,7 @@ import (
 
 	"github.com/Esteviredzu/shampoore/internal/capability"
 	"github.com/Esteviredzu/shampoore/internal/logging"
-	"github.com/Esteviredzu/shampoore/internal/transport/mimic"
+	"github.com/Esteviredzu/shampoore/internal/transport/engine/shttps/mimic"
 )
 
 func TestBrokerSidecarDeclaresOptions(t *testing.T) {

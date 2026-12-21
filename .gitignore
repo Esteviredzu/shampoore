@@ -17,7 +17,7 @@ shampoore-sources.jar
 .idea/
 *.swp
 *~
-.DS_Store/bin/
+.DS_Store
 /shampoore-server
 /shampoore-panel
 /shampoore-client

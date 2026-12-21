@@ -107,7 +107,7 @@ func TestFlowmuxRecoveryIsSerializedByTheRetryGate(t *testing.T) {
 	var active, peak atomic.Int32
 	tubes := make([]*countingTransport, 3)
 	transports := make([]transport.Transport, 3)
-	names := []string{"0-raw_ws", "1-silo", "2-livekit"}
+	names := []string{"0-sws", "1-silo", "2-livekit"}
 	for i := range tubes {
 		tubes[i] = newCountingTransport(&active, &peak, true)
 		transports[i] = tubes[i]

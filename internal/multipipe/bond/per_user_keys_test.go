@@ -13,8 +13,8 @@ import (
 	"github.com/Esteviredzu/shampoore/internal/auth"
 	"github.com/Esteviredzu/shampoore/internal/multiplexing"
 	"github.com/Esteviredzu/shampoore/internal/multiplexing/tunnel"
-	"github.com/Esteviredzu/shampoore/internal/relay"
 	"github.com/Esteviredzu/shampoore/internal/transport"
+	"github.com/Esteviredzu/shampoore/internal/transport/engine/sws/relay"
 )
 
 func TestBondPerUserEncryptionIsolation(t *testing.T) {
@@ -42,14 +42,14 @@ func TestBondPerUserEncryptionIsolation(t *testing.T) {
 	var clientTransports [2]map[string]transport.Transport
 	for i, name := range names {
 		room := name + "-room"
-		serverJSON := tubesJSON(t, rawWSServerConfig(relayHTTP.URL, room, users))
-		serverRes := buildSubflow(t, "server", "raw_ws", serverJSON, "", "42", tubesPassword, logger)
+		serverJSON := tubesJSON(t, swsServerConfig(relayHTTP.URL, room, users))
+		serverRes := buildSubflow(t, "server", "sws", serverJSON, "", "42", tubesPassword, logger)
 		children = append(children, serverRes.SessionServer)
 		clientTransports[i] = map[string]transport.Transport{}
 		for _, user := range []string{"alice", "bob"} {
 			key := user + "-key"
-			clientJSON := tubesJSON(t, rawWSClientConfig(relayHTTP.URL, room, user))
-			clientRes := buildSubflow(t, "client", "raw_ws", clientJSON, user, "42", key, logger)
+			clientJSON := tubesJSON(t, swsClientConfig(relayHTTP.URL, room, user))
+			clientRes := buildSubflow(t, "client", "sws", clientJSON, user, "42", key, logger)
 			clientTransports[i][user] = clientRes.Transport
 		}
 	}
@@ -140,7 +140,7 @@ func TestBondPerUserEncryptionIsolation(t *testing.T) {
 	}
 }
 
-func rawWSServerConfig(serverURL, room string, users []auth.UserSpec) map[string]any {
+func swsServerConfig(serverURL, room string, users []auth.UserSpec) map[string]any {
 	return map[string]any{
 		"server_url":        serverURL,
 		"room":              room,
@@ -151,7 +151,7 @@ func rawWSServerConfig(serverURL, room string, users []auth.UserSpec) map[string
 	}
 }
 
-func rawWSClientConfig(serverURL, room, userID string) map[string]any {
+func swsClientConfig(serverURL, room, userID string) map[string]any {
 	return map[string]any{
 		"server_url":        serverURL,
 		"room":              room,

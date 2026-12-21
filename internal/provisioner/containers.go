@@ -13,7 +13,7 @@ const (
 	containerStateCreated = "created"
 	containerStateRunning = "running"
 
-	containerInspectFormat = "{{.Name}} {{.State.Status}}"
+	containerInspectFormat = "{{.Name}} {{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}{{else}}-{{end}}"
 	shampooreComposeFile   = "/opt/shampoore/docker-compose.yml"
 )
 
@@ -23,11 +23,27 @@ var (
 )
 
 type containerState struct {
-	Name  string
-	State string
+	Name   string
+	State  string
+	Health string
 }
 
 func (c containerState) running() bool { return strings.EqualFold(c.State, containerStateRunning) }
+
+func (c containerState) ready() bool {
+	if !c.running() {
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(c.Health)) {
+	case "", "-", "none":
+		return true
+	case "healthy":
+		return true
+	default:
+
+		return false
+	}
+}
 
 func parseContainerStates(out string) []containerState {
 	var states []containerState
@@ -41,7 +57,11 @@ func parseContainerStates(out string) []containerState {
 		if name == "" || state == "" {
 			continue
 		}
-		states = append(states, containerState{Name: name, State: state})
+		health := ""
+		if len(fields) >= 3 {
+			health = fields[2]
+		}
+		states = append(states, containerState{Name: name, State: state, Health: health})
 	}
 	return states
 }
@@ -120,7 +140,7 @@ func (p *Provisioner) ensureContainersRunning(
 		if ctx != nil && ctx.Err() != nil {
 			return ctx.Err()
 		}
-		if containersRunning(last) {
+		if containersReady(last) {
 			return nil
 		}
 		if attempt == containerWaitAttempts-1 {
@@ -143,21 +163,37 @@ func (p *Provisioner) ensureContainersRunning(
 
 	failed := make([]string, 0, len(last))
 	for _, state := range last {
-		if !state.running() {
+		if !state.ready() {
+			if state.running() && state.Health != "" && state.Health != "-" {
+				failed = append(failed, fmt.Sprintf("%s=%s/%s", state.Name, state.State, state.Health))
+				continue
+			}
 			failed = append(failed, fmt.Sprintf("%s=%s", state.Name, state.State))
 		}
 	}
 	if len(failed) == 0 {
 		return nil
 	}
-	return fmt.Errorf("containers did not reach %q: %s (waited %s after compose up)",
-		containerStateRunning, strings.Join(failed, ", "),
+	return fmt.Errorf("containers did not become ready: %s (waited %s after compose up)",
+		strings.Join(failed, ", "),
 		time.Duration(containerWaitAttempts)*containerWaitInterval)
 }
 
 func containersRunning(states []containerState) bool {
 	for _, state := range states {
 		if !state.running() {
+			return false
+		}
+	}
+	return true
+}
+
+func containersReady(states []containerState) bool {
+	if len(states) == 0 {
+		return false
+	}
+	for _, state := range states {
+		if !state.ready() {
 			return false
 		}
 	}

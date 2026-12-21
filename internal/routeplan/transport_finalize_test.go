@@ -71,14 +71,14 @@ func TestLiveKitRouteUsesPersonalRoomAfterMerge(t *testing.T) {
 	}
 }
 
-func TestRawWSEmptyRoomIsFinalizedAndLinkParses(t *testing.T) {
+func TestSWSEmptyRoomIsFinalizedAndLinkParses(t *testing.T) {
 	nodes, subflow := finalizeTestNodes()
 	route := panelstore.Route{
-		ID: 12, Name: "raw", ExitNodeID: 4, RelayNodeID: 5, TransportType: "raw_ws",
-		Transport: json.RawMessage(`{"server_url":"https://ws.example.com","room":"","password":"p","raw_ws_password":"p"}`),
+		ID: 12, Name: "raw", ExitNodeID: 4, RelayNodeID: 5, TransportType: "sws",
+		Transport: json.RawMessage(`{"server_url":"https://ws.example.com","room":"","password":"p","sws_password":"p"}`),
 		UserID:    "route-12", Enabled: true,
 	}
-	subflow.Type = "raw_ws"
+	subflow.Type = "sws"
 	subflow.Transport = route.Transport
 	client, err := routeplan.ClientSettings(route, subflow, nodes, routeplan.Identity{UserID: "alice", EncryptionPassword: "alice-key"})
 	if err != nil {

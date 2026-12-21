@@ -113,7 +113,7 @@ var (
 
 func init() {
 
-	netdial.InstallDefaultTransport()
+	netdial.InstallDefaultDialers()
 }
 
 type SocketProtector interface {

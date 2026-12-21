@@ -158,7 +158,7 @@ func TestControlPlaneNodeRouteUserCRUD(t *testing.T) {
 	var exit panelstore.Node
 	_ = json.Unmarshal(rec.Body.Bytes(), &exit)
 
-	routeBody := `{"name":"de-fr","entry_node_id":` + itoa(relay.ID) + `,"exit_node_id":` + itoa(exit.ID) + `,"transport_type":"raw_ws","transport":{"server_url":"wss://ws.example.com","endpoint":"wss://ws.example.com","signal_url":"wss://ws.example.com","url":"wss://ws.example.com","password":"ws-test","bucket":"bucket-test"},"enabled":true}`
+	routeBody := `{"name":"de-fr","entry_node_id":` + itoa(relay.ID) + `,"exit_node_id":` + itoa(exit.ID) + `,"transport_type":"sws","transport":{"server_url":"wss://ws.example.com","endpoint":"wss://ws.example.com","signal_url":"wss://ws.example.com","url":"wss://ws.example.com","password":"ws-test","bucket":"bucket-test"},"enabled":true}`
 	rec = perform(h, http.MethodPost, "/api/routes", routeBody, authRequest())
 	if rec.Code != http.StatusCreated {
 		t.Fatalf("create route = %d: %s", rec.Code, rec.Body.String())
@@ -333,7 +333,7 @@ func TestControlPlaneRejectsDuplicateRelayDomain(t *testing.T) {
 		t.Fatal(err)
 	}
 	first := `{"name":"domain-a","relay_node_id":` + itoa(relay.ID) + `,"exit_node_id":` + itoa(exit.ID) +
-		`,"transport_type":"raw_ws","transport":{"server_url":"wss://ws.example.com"},"enabled":true}`
+		`,"transport_type":"sws","transport":{"server_url":"wss://ws.example.com"},"enabled":true}`
 	if rec := perform(h, http.MethodPost, "/api/routes", first, authRequest()); rec.Code != http.StatusCreated {
 		t.Fatalf("first route = %d: %s", rec.Code, rec.Body.String())
 	}
@@ -355,8 +355,8 @@ func TestControlPlaneNodeIsInfrastructureOnly(t *testing.T) {
 
 	createBody := `{
 		"name":"relay-infra","ssh_host":"203.0.113.77","is_relay":true,
-		"transports":[{"type":"raw_ws","domain":"ws.example.com","enabled":true}],
-		"secrets":{"raw_ws_password":"custom-raw"}
+		"transports":[{"type":"sws","domain":"ws.example.com","enabled":true}],
+		"secrets":{"sws_password":"custom-raw"}
 	}`
 	rec := perform(h, http.MethodPost, "/api/nodes", createBody, authRequest())
 	if rec.Code != http.StatusCreated {
@@ -414,7 +414,7 @@ func TestControlPlaneMultiRouteAPI(t *testing.T) {
 	_ = json.Unmarshal(rec.Body.Bytes(), &exit)
 
 	var singles []panelstore.Route
-	for _, kind := range []string{"raw_ws", "silo"} {
+	for _, kind := range []string{"sws", "silo"} {
 		transport := `{"server_url":"wss://ws.example.com"}`
 		if kind == "silo" {
 			transport = `{"endpoint":"s3.example.com"}`
@@ -459,7 +459,7 @@ func TestControlPlaneMultiRouteAPI(t *testing.T) {
 		if view.ID != multi.ID {
 			continue
 		}
-		if !strings.Contains(view.Topology, "Secure WebSocket") || !strings.Contains(view.Topology, "Silo") ||
+		if !strings.Contains(view.Topology, "Shampoore WebSocket (sws)") || !strings.Contains(view.Topology, "Silo") ||
 			!strings.Contains(view.Topology, exit.Name) {
 			t.Fatalf("multi topology = %q, want both child transports and %q", view.Topology, exit.Name)
 		}
@@ -499,7 +499,7 @@ func TestRouteViewExposesEngine(t *testing.T) {
 		t.Fatal(err)
 	}
 	rawBody := `{"name":"engine-raw","relay_node_id":` + itoa(relay.ID) + `,"exit_node_id":` + itoa(exit.ID) +
-		`,"transport_type":"raw_ws","transport":{"server_url":"wss://engine.example.com"},"enabled":true}`
+		`,"transport_type":"sws","transport":{"server_url":"wss://engine.example.com"},"enabled":true}`
 	if rec := perform(h, http.MethodPost, "/api/routes", rawBody, authRequest()); rec.Code != http.StatusCreated {
 		t.Fatalf("create route = %d: %s", rec.Code, rec.Body.String())
 	}
@@ -521,13 +521,13 @@ func TestRouteViewExposesEngine(t *testing.T) {
 		t.Fatalf("routes = %d, want 1", len(views))
 	}
 	view := views[0]
-	if view.TransportType != "raw_ws" {
-		t.Fatalf("transport_type = %q, want raw_ws (the stable identifier)", view.TransportType)
+	if view.TransportType != "sws" {
+		t.Fatalf("transport_type = %q, want sws (the stable identifier)", view.TransportType)
 	}
 	if view.Engine != "sws" {
 		t.Fatalf("engine = %q, want sws", view.Engine)
 	}
-	if view.TransportLabel != "Secure WebSocket" || view.EngineLabel != "Secure WebSocket" {
+	if view.TransportLabel != "Shampoore WebSocket (sws)" || view.EngineLabel != "Shampoore WebSocket (sws)" {
 		t.Fatalf("labels = %q/%q", view.TransportLabel, view.EngineLabel)
 	}
 }

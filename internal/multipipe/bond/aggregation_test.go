@@ -8,7 +8,7 @@ import (
 )
 
 func TestMixedFastAndSlowTubesAreAggregated(t *testing.T) {
-	s := newScheduler([]string{"raw_ws", "jellyfin"}, []tubeLike{newFakeTube(), newFakeTube()})
+	s := newScheduler([]string{"sws", "jellyfin"}, []tubeLike{newFakeTube(), newFakeTube()})
 	now := time.Now()
 
 	fast, slow := s.list()[0], s.list()[1]
@@ -46,8 +46,8 @@ func TestMixedFastAndSlowTubesAreAggregated(t *testing.T) {
 		}
 	}
 
-	if picked["raw_ws"] < rounds/10 {
-		t.Fatalf("fast tube picked %d/%d times", picked["raw_ws"], rounds)
+	if picked["sws"] < rounds/10 {
+		t.Fatalf("fast tube picked %d/%d times", picked["sws"], rounds)
 	}
 	if picked["jellyfin"] < rounds/10 {
 		t.Fatalf("slow tube picked %d/%d times: bond is not aggregating", picked["jellyfin"], rounds)

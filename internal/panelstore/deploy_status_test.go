@@ -66,7 +66,7 @@ func TestRouteCRUDMarksAffectedNodesNeedsDeploy(t *testing.T) {
 	clear()
 	route, err := store.CreateRoute(ctx, Route{
 		Name: "flags-route", RelayNodeID: relay.ID, ExitNodeID: exit.ID,
-		TransportType: TransportRawWS, Transport: rawWSTransport("ws.example.com"), Enabled: true,
+		TransportType: TransportSWS, Transport: swsTransport("ws.example.com"), Enabled: true,
 	})
 	if err != nil {
 		t.Fatal(err)

@@ -35,7 +35,7 @@ func TestTemplateCatalogExposesMultiKind(t *testing.T) {
 func TestFieldRolesSurviveTemplateProjection(t *testing.T) {
 	templates := LoadTemplates()
 	for _, tpl := range templates {
-		if tpl.Kind != "raw_ws" {
+		if tpl.Kind != "sws" {
 			continue
 		}
 		roles := map[app.FieldRole]bool{}
@@ -47,7 +47,7 @@ func TestFieldRolesSurviveTemplateProjection(t *testing.T) {
 		want := map[app.FieldRole]bool{app.RoleDecoyRepo: true}
 		for role := range want {
 			if !roles[role] {
-				t.Fatalf("raw_ws public roles = %v, want %v", roles, role)
+				t.Fatalf("sws public roles = %v, want %v", roles, role)
 			}
 		}
 		for _, role := range []app.FieldRole{app.RoleIdentity, app.RoleMultiuser} {
@@ -57,7 +57,7 @@ func TestFieldRolesSurviveTemplateProjection(t *testing.T) {
 		}
 		return
 	}
-	t.Fatal("raw_ws template is missing")
+	t.Fatal("sws template is missing")
 }
 
 func TestLoadTemplatesExposesCapabilities(t *testing.T) {
@@ -66,23 +66,23 @@ func TestLoadTemplatesExposesCapabilities(t *testing.T) {
 	for _, tpl := range templates {
 		byKind[tpl.Kind] = tpl
 	}
-	rawWS, ok := byKind["raw_ws"]
+	sws, ok := byKind["sws"]
 	if !ok {
-		t.Fatal("raw_ws template is missing")
+		t.Fatal("sws template is missing")
 	}
-	if !rawWS.Capabilities.Deployable || !rawWS.Capabilities.DefaultRelay ||
-		!rawWS.Capabilities.ClientConfig || !rawWS.Capabilities.ServerConfig ||
-		!rawWS.Capabilities.Multiuser || !rawWS.Capabilities.Decoy {
-		t.Fatalf("raw_ws capabilities = %+v", rawWS.Capabilities)
+	if !sws.Capabilities.Deployable || !sws.Capabilities.DefaultRelay ||
+		!sws.Capabilities.ClientConfig || !sws.Capabilities.ServerConfig ||
+		!sws.Capabilities.Multiuser || !sws.Capabilities.Decoy {
+		t.Fatalf("sws capabilities = %+v", sws.Capabilities)
 	}
-	if len(rawWS.Capabilities.Secrets) == 0 {
-		t.Fatal("raw_ws secrets are not exposed")
+	if len(sws.Capabilities.Secrets) == 0 {
+		t.Fatal("sws secrets are not exposed")
 	}
-	if !rawWS.Capabilities.SupportsRelay {
-		t.Fatalf("raw_ws must expose supports_relay: %+v", rawWS.Capabilities)
+	if !sws.Capabilities.SupportsRelay {
+		t.Fatalf("sws must expose supports_relay: %+v", sws.Capabilities)
 	}
-	if rawWS.DomainField != "server_url" || rawWS.DefaultScheme != "wss" {
-		t.Fatalf("raw_ws domain metadata = %q/%q", rawWS.DomainField, rawWS.DefaultScheme)
+	if sws.DomainField != "server_url" || sws.DefaultScheme != "wss" {
+		t.Fatalf("sws domain metadata = %q/%q", sws.DomainField, sws.DefaultScheme)
 	}
 	if yandex, ok := byKind["yandex"]; ok && yandex.Capabilities.SupportsRelay {
 		t.Fatalf("yandex must not expose supports_relay: %+v", yandex.Capabilities)
@@ -117,10 +117,10 @@ func TestLoadTemplatesExposesCapabilities(t *testing.T) {
 
 func TestTemplatesHideInternalFields(t *testing.T) {
 	wantBasic := map[string][]string{
-		"raw_ws":                  {"server_url", "decoy_repo_url", "password"},
+		"sws":                     {"server_url", "decoy_repo_url", "password"},
 		"jellyfin":                {"url", "secret"},
 		"silo":                    {"endpoint", "bucket", "access_key", "secret_key"},
-		"livekit_datachannel":     {"signal_url", "api_key", "api_secret"},
+		"livekit_datachannel":     {"signal_url", "api_key", "api_secret", "decoy_repo_url"},
 		"yandex":                  {"hash"},
 		"yandex_telemost_raw":     {"conference_link"},
 		"yandex_telemost_squares": {"conference_link"},
@@ -178,12 +178,12 @@ func TestTemplatesHideInternalFields(t *testing.T) {
 		}
 	}
 
-	rawRoom, ok := fieldsByKind["raw_ws"]["room"]
+	rawRoom, ok := fieldsByKind["sws"]["room"]
 	if !ok {
-		t.Fatal("raw_ws room field is missing")
+		t.Fatal("sws room field is missing")
 	}
 	if !rawRoom.Advanced || rawRoom.Required || rawRoom.Default != "tunnel-1" {
-		t.Fatalf("raw_ws room metadata = %+v (want advanced, optional, default tunnel-1)", rawRoom)
+		t.Fatalf("sws room metadata = %+v (want advanced, optional, default tunnel-1)", rawRoom)
 	}
 
 	lkRoom, ok := fieldsByKind["livekit_datachannel"]["room"]
@@ -206,7 +206,7 @@ func TestTemplateCatalogExposesEngine(t *testing.T) {
 	}
 
 	want := map[string]string{
-		"raw_ws":                  "sws",
+		"sws":                     "sws",
 		"jellyfin":                "shttps",
 		"silo":                    "sobj",
 		"livekit_datachannel":     "rtc",

@@ -47,6 +47,8 @@ type API struct {
 	nodeLocksMu sync.Mutex
 	nodeLocks   map[int64]*sync.Mutex
 
+	readyWG sync.WaitGroup
+
 	nodeHealthEvery  time.Duration
 	nodeOnlineWindow time.Duration
 	nodeProbeTimeout time.Duration

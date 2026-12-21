@@ -14,11 +14,11 @@ import (
 	"github.com/Esteviredzu/shampoore/internal/auth"
 	"github.com/Esteviredzu/shampoore/internal/multiplexing"
 	"github.com/Esteviredzu/shampoore/internal/multiplexing/tunnel"
-	"github.com/Esteviredzu/shampoore/internal/relay"
 	"github.com/Esteviredzu/shampoore/internal/testutil/s3test"
 	"github.com/Esteviredzu/shampoore/internal/transport"
-	"github.com/Esteviredzu/shampoore/internal/transport/raw_ws"
+	"github.com/Esteviredzu/shampoore/internal/transport/engine/sws/relay"
 	"github.com/Esteviredzu/shampoore/internal/transport/silo"
+	"github.com/Esteviredzu/shampoore/internal/transport/sws"
 )
 
 const (
@@ -131,7 +131,7 @@ func TestBondThreeTubesRoundTripAndIdle(t *testing.T) {
 		PollIntervalMs:     10,
 		EncryptionPassword: tubesPassword,
 	})
-	wsServerJSON := tubesJSON(t, raw_ws.Config{
+	wsServerJSON := tubesJSON(t, sws.Config{
 		ServerURL:       relayHTTP.URL,
 		Room:            tubesTunnelID,
 		Password:        tubesRelayPass,
@@ -139,7 +139,7 @@ func TestBondThreeTubesRoundTripAndIdle(t *testing.T) {
 		Multiuser:       true,
 		Users:           []auth.UserSpec{{UserID: "alice", Enabled: true}},
 	})
-	wsClientJSON := tubesJSON(t, raw_ws.Config{
+	wsClientJSON := tubesJSON(t, sws.Config{
 		ServerURL:       relayHTTP.URL,
 		Room:            tubesTunnelID,
 		Password:        tubesRelayPass,
@@ -149,13 +149,13 @@ func TestBondThreeTubesRoundTripAndIdle(t *testing.T) {
 	})
 
 	siloServerRes := buildSubflow(t, "server", "silo", siloServerJSON, "", "42", tubesPassword, logger)
-	wsServerRes := buildSubflow(t, "server", "raw_ws", wsServerJSON, "", "42", tubesPassword, logger)
+	wsServerRes := buildSubflow(t, "server", "sws", wsServerJSON, "", "42", tubesPassword, logger)
 	siloClientRes := buildSubflow(t, "client", "silo", siloClientJSON, "alice", "42", tubesPassword, logger)
-	wsClientRes := buildSubflow(t, "client", "raw_ws", wsClientJSON, "alice", "42", tubesPassword, logger)
+	wsClientRes := buildSubflow(t, "client", "sws", wsClientJSON, "alice", "42", tubesPassword, logger)
 
 	stubClient, stubServer := newStubPair()
 	stubServerSession := newStubSessionServer("alice", stubServer)
-	names := []string{"0-livekit", "1-silo", "2-raw_ws"}
+	names := []string{"0-livekit", "1-silo", "2-sws"}
 	children := []app.SessionServer{stubServerSession, siloServerRes.SessionServer, wsServerRes.SessionServer}
 
 	aggregator := NewServer(names, children, logger, tunnel.Config{
@@ -254,7 +254,7 @@ func TestBondThreeTubesRoundTripAndIdle(t *testing.T) {
 	for {
 		stats := carried()
 		complete := true
-		for _, kind := range []string{"livekit", "silo", "raw_ws"} {
+		for _, kind := range []string{"livekit", "silo", "sws"} {
 			if stats[kind] <= 0 {
 				complete = false
 			}

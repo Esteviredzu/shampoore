@@ -8,9 +8,14 @@
       - ./{{ .Name }}/config:/config
       - ./{{ .Name }}/cache:/cache
       - ./{{ .Name }}/media:/media:ro
-{{ if .LocalRelay }}    ports:
-      - "127.0.0.1:{{ index .Ports 0 }}:8096"
-{{ end }}
+    ports:
+      # Caddy runs with host networking, so the broker is reached through the host
+      # loopback. The container side stays bound to all interfaces because Docker
+      # forwards a published port to the container address: a listener on
+      # 127.0.0.1 inside the container is unreachable through the mapping and Caddy
+      # answers 502.
+      - "127.0.0.1:{{ .MediaPort }}:8096"
+
   {{ .Name }}-broker:
     image: debian:bookworm-slim
     container_name: shampoore-{{ .Name }}-broker
@@ -19,15 +24,18 @@
       - /opt/shampoore/bin/shampoore-relay
       - "-listen="
       - -{{ .Prefix }}-listen
-      - "{{ .BrokerListen }}"
+      # All interfaces inside the container, for the same reason as above.
+      - ":8097"
       - -{{ .Prefix }}-secret
       - "{{ .Secret }}"
       - -{{ .Prefix }}-upstream
+      # The broker shares the bridge network with the media server, so it dials the
+      # service name; 127.0.0.1 here would be the broker itself.
       - "{{ .SidecarUpstream }}"
     depends_on:
       - {{ .Name }}
     volumes:
       - ./bin/shampoore-relay:/opt/shampoore/bin/shampoore-relay:ro
-{{ if .LocalRelay }}    ports:
-      - "127.0.0.1:{{ index .Ports 1 }}:8097"
-{{ end }}
+    ports:
+      # Caddy reaches the broker on host loopback.
+      - "127.0.0.1:{{ .SignalPort }}:8097"

@@ -11,8 +11,8 @@ func mkSingleRoutes(t *testing.T, store *Store, relay, exit Node) []Route {
 	t.Helper()
 	ctx := context.Background()
 	out := make([]Route, 0, 3)
-	for _, kind := range []string{TransportRawWS, TransportSilo, TransportLiveKit} {
-		transport := rawWSTransport("ws.example.com")
+	for _, kind := range []string{TransportSWS, TransportSilo, TransportLiveKit} {
+		transport := swsTransport("ws.example.com")
 		switch kind {
 		case TransportSilo:
 			transport = siloTransport("s3.example.com")
@@ -165,8 +165,8 @@ func TestMultiRouteRejectsRecursionAndMixedEndpoints(t *testing.T) {
 		Name:          "other-path",
 		RelayNodeID:   relay2.ID,
 		ExitNodeID:    exit2.ID,
-		TransportType: TransportRawWS,
-		Transport:     rawWSTransport("ws.multi-other.example.com"),
+		TransportType: TransportSWS,
+		Transport:     swsTransport("ws.multi-other.example.com"),
 		Enabled:       true,
 	})
 	if err != nil {
@@ -251,7 +251,7 @@ func TestMultiRouteSubRoutesReplaceExplicitTransports(t *testing.T) {
 		TransportType: TransportMulti,
 		MultiStrategy: MultiStrategyBond,
 		SubRouteIDs:   []int64{singles[0].ID, singles[1].ID},
-		Transports:    []RouteSubflow{{Type: TransportRawWS, Transport: rawWSTransport("stale.example.com")}},
+		Transports:    []RouteSubflow{{Type: TransportSWS, Transport: swsTransport("stale.example.com")}},
 		Enabled:       true,
 	})
 	if err != nil {
@@ -297,7 +297,7 @@ func TestChildRouteUpdateMarksParentMultiNodesNeedsDeploy(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	child.Transport = rawWSTransport("ws.example.com")
+	child.Transport = swsTransport("ws.example.com")
 	if _, err := store.UpdateRoute(ctx, child); err != nil {
 		t.Fatalf("update child route: %v", err)
 	}
@@ -399,12 +399,12 @@ func TestMigrationUpgradesLegacyRoutesTable(t *testing.T) {
 		name           TEXT    NOT NULL UNIQUE,
 		entry_node_id  INTEGER NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
 		exit_node_id   INTEGER NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
-		transport_type TEXT    NOT NULL CHECK (transport_type IN ('raw_ws','silo','livekit')),
+		transport_type TEXT    NOT NULL CHECK (transport_type IN ('sws','silo','livekit')),
 		enabled        INTEGER NOT NULL DEFAULT 1
 	);
 	INSERT INTO nodes (id, name) VALUES (1, 'relay'), (2, 'exit');
 	INSERT INTO routes (name, entry_node_id, exit_node_id, transport_type, enabled)
-		VALUES ('legacy-route', 1, 2, 'raw_ws', 1);
+		VALUES ('legacy-route', 1, 2, 'sws', 1);
 	PRAGMA user_version=5;`
 	if _, err := db.ExecContext(ctx, legacy); err != nil {
 		t.Fatalf("create legacy schema: %v", err)

@@ -139,7 +139,7 @@ func TestMuxStartsSubflowsConcurrently(t *testing.T) {
 		newBarrierTransport(nil),
 		newBarrierTransport(nil),
 	}
-	names := []string{"0-livekit", "1-silo", "2-raw_ws"}
+	names := []string{"0-livekit", "1-silo", "2-sws"}
 	mux, err := NewMux(
 		[]transport.Transport{paths[0], paths[1], paths[2]},
 		names,

@@ -23,19 +23,19 @@ func TestPrepareRouteTransportNormalizesBareDomain(t *testing.T) {
 	relay := mkRelay(t, store, "relay-domain", "")
 	exit := mkExit(t, store, "exit-domain")
 
-	rawWS, err := store.CreateRoute(ctx, Route{
+	sws, err := store.CreateRoute(ctx, Route{
 		Name:          "bare-raw-ws",
 		RelayNodeID:   relay.ID,
 		ExitNodeID:    exit.ID,
-		TransportType: TransportRawWS,
+		TransportType: TransportSWS,
 		Transport:     []byte(`{"server_url":"relay.example.com","room":"room-1"}`),
 		Enabled:       true,
 	})
 	if err != nil {
-		t.Fatalf("create raw_ws route: %v", err)
+		t.Fatalf("create sws route: %v", err)
 	}
-	if got := transportDomain(t, rawWS.Transport, "server_url"); got != "wss://relay.example.com" {
-		t.Fatalf("raw_ws server_url = %q", got)
+	if got := transportDomain(t, sws.Transport, "server_url"); got != "wss://relay.example.com" {
+		t.Fatalf("sws server_url = %q", got)
 	}
 
 	exit2 := mkExit(t, store, "exit-domain-2")
@@ -82,7 +82,7 @@ func TestBareAndSchemedDomainConflictOnSameRelay(t *testing.T) {
 		Name:          "bare-domain",
 		RelayNodeID:   relay.ID,
 		ExitNodeID:    exitA.ID,
-		TransportType: TransportRawWS,
+		TransportType: TransportSWS,
 		Transport:     []byte(`{"server_url":"relay.example.com","room":"room-a"}`),
 		Enabled:       true,
 	}); err != nil {
@@ -92,7 +92,7 @@ func TestBareAndSchemedDomainConflictOnSameRelay(t *testing.T) {
 		Name:          "schemed-domain",
 		RelayNodeID:   relay.ID,
 		ExitNodeID:    exitB.ID,
-		TransportType: TransportRawWS,
+		TransportType: TransportSWS,
 		Transport:     []byte(`{"server_url":"wss://relay.example.com","room":"room-b"}`),
 		Enabled:       true,
 	})
@@ -119,8 +119,8 @@ func TestUserEncryptionPasswordsAreGeneratedAndRotated(t *testing.T) {
 		Name:          "user-key-route",
 		RelayNodeID:   relay.ID,
 		ExitNodeID:    exit.ID,
-		TransportType: TransportRawWS,
-		Transport:     rawWSTransport("user-key.example.com"),
+		TransportType: TransportSWS,
+		Transport:     swsTransport("user-key.example.com"),
 		Enabled:       true,
 	})
 	if err != nil {

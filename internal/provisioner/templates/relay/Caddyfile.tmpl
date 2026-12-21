@@ -1,22 +1,40 @@
 {{- range .Sites }}
 {{- $upstream := .Upstream }}
 {{- $guard := .Guard }}
-{{- $shape := .ShapeEndpoint }}
+{{- $stripProxy := .StripProxyHeaders }}
 {{- range .Domains }}
 {{ . }} {
 {{- if $guard }}
 	header {
-		-Server
+		# Keep the upstream banner (a real media server answers as Kestrel); only
+		# vendor-identifying hop headers are stripped.
 		-X-Powered-By
+		-Server
+{{- if $guard.SanitizeIPs }}
+		# A client must not be able to choose the source address the upstream
+		# records: dialing the domain directly would otherwise let a scanner
+		# forge CF-Connecting-IP or X-Real-IP in the media server's logs.
+{{- end }}
 	}
-{{- if $shape }}
-	# The relay owns the shared traffic profile, so the decoy website and the
-	# raw_ws tunnel always read the same ws-shape.json.
-	handle /ws-shape.json {
-		reverse_proxy {{ $upstream }}
+{{- if $stripProxy }}
+	# Strip the reverse-proxy banner: a real terminal does not announce Caddy.
+	header >Via
+{{- end }}
+{{- if $guard.PassPaths }}
+	# Real endpoints of the service stay reachable; everything else is the site.
+	@passthrough path {{ range $i, $p := $guard.PassPaths }}{{ if $i }} {{ end }}{{ $p }}{{ end }}
+	handle @passthrough {
+		reverse_proxy {{ $upstream }} {
+{{- if $guard.SanitizeIPs }}
+			header_up -CF-Connecting-IP
+			header_up -X-Real-IP
+			header_up X-Forwarded-For {remote_host}
+{{- end }}
+		}
 	}
 {{- end }}
-{{- if and $guard.AuthHeader $guard.AuthPattern }}
+{{- if $guard.AuthHeader }}
+{{- if $guard.AuthPattern }}
 	@guarded {
 		header {{ $guard.AuthHeader }} "{{ $guard.AuthPattern }}"
 {{- if $guard.BlockPaths }}
@@ -31,6 +49,35 @@
 		}
 	}
 {{- end }}
+{{- end }}
+{{- if $guard.BlockPaths }}
+	@blocked path {{ range $i, $p := $guard.BlockPaths }}{{ if $i }} {{ end }}{{ $p }}{{ end }}
+	handle @blocked {
+		header {
+			-Server
+			Content-Type "text/plain; charset=utf-8"
+			Cache-Control "no-store"
+		}
+		respond "Not Found" 404
+	}
+{{- end }}
+{{- if $guard.DecoyDir }}
+	# The provisioner uploads the site under /opt/shampoore/decoy; Caddy mounts
+	# that directory read-only, so the domain serves real pages instead of a
+	# generated 404 body.
+	handle {
+		root * /srv/decoy/{{ $guard.DecoyDir }}
+		try_files {path} /index.html
+		file_server {
+			hide .keep
+		}
+		header {
+			-Server
+			-X-Powered-By
+			Cache-Control "public, max-age=300"
+		}
+	}
+{{- else }}
 {{- $etag := $guard.ETag }}
 {{- if not $etag }}{{ $etag = "decoy-v1" }}{{ end }}
 	handle {
@@ -52,13 +99,13 @@
 		</html>
 		HTML 404
 	}
+{{- end }}
 {{- else }}
 	header {
-		-Server
 		-X-Powered-By
 	}
-	# Catch-all proxy: this upstream serves the decoy site, the /ws-shape.json
-	# profile and the tunnel itself.
+	# Catch-all proxy: this upstream serves the decoy site, the market feed and
+	# the tunnel itself.
 	reverse_proxy {{ $upstream }}
 {{- end }}
 }

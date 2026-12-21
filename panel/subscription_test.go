@@ -121,18 +121,18 @@ func TestSubscriptionModularTransports(t *testing.T) {
 	}
 
 	var rawTransport map[string]any
-	_ = json.Unmarshal(byType["raw_ws"].Transport, &rawTransport)
+	_ = json.Unmarshal(byType["sws"].Transport, &rawTransport)
 	if rawTransport["server_url"] != "wss://ws.example.com" {
-		t.Fatalf("raw_ws server_url = %v", rawTransport["server_url"])
+		t.Fatalf("sws server_url = %v", rawTransport["server_url"])
 	}
-	if rawTransport["room"] != "route-"+routeID(TransportRawWS) {
-		t.Fatalf("raw_ws room = %v", rawTransport["room"])
+	if rawTransport["room"] != "route-"+routeID(TransportSWS) {
+		t.Fatalf("sws room = %v", rawTransport["room"])
 	}
-	if rawTransport["password"] != rawTransport["raw_ws_password"] {
-		t.Fatalf("raw_ws password = %v", rawTransport["password"])
+	if rawTransport["password"] != rawTransport["sws_password"] {
+		t.Fatalf("sws password = %v", rawTransport["password"])
 	}
 	if rawTransport["batch"] != true || rawTransport["padding"] != true {
-		t.Fatalf("raw_ws batching = %v/%v", rawTransport["batch"], rawTransport["padding"])
+		t.Fatalf("sws batching = %v/%v", rawTransport["batch"], rawTransport["padding"])
 	}
 
 	var siloTransport map[string]any
@@ -394,7 +394,7 @@ func TestSubscriptionMultiRoutes(t *testing.T) {
 		strategy  string
 		wantTypes []string
 	}{
-		{"bond-route", MultiStrategyBond, []string{"raw_ws", "silo"}},
+		{"bond-route", MultiStrategyBond, []string{"sws", "silo"}},
 		{"flowmux-route", MultiStrategyFlowMux, []string{"silo", "livekit_datachannel"}},
 	}
 	for _, tc := range cases {
@@ -431,12 +431,12 @@ func TestSubscriptionMultiRoutes(t *testing.T) {
 			if err := json.Unmarshal(cfg.Transports[0].Transport, &raw); err != nil {
 				t.Fatal(err)
 			}
-			if raw["password"] != raw["raw_ws_password"] {
-				t.Fatalf("bond raw_ws password = %v", raw["password"])
+			if raw["password"] != raw["sws_password"] {
+				t.Fatalf("bond sws password = %v", raw["password"])
 			}
 
 			if want := "route-" + itoa(bond.ID) + "-" + itoa(topo.routes[0].ID); raw["room"] != want {
-				t.Fatalf("bond raw_ws room = %v, want %s", raw["room"], want)
+				t.Fatalf("bond sws room = %v, want %s", raw["room"], want)
 			}
 		}
 		if tc.strategy == MultiStrategyFlowMux {

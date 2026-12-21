@@ -292,8 +292,8 @@ func exitFixture() (panelstore.Node, panelstore.Node, panelstore.Route) {
 		Name:          "route-7",
 		RelayNodeID:   relay.ID,
 		ExitNodeID:    exit.ID,
-		TransportType: TransportRawWS,
-		Transport:     testTransport(TransportRawWS, "ws.example.com"),
+		TransportType: TransportSWS,
+		Transport:     testTransport(TransportSWS, "ws.example.com"),
 		Enabled:       true,
 	}
 	return relay, exit, route

@@ -460,7 +460,7 @@ func TestSlowFirstChunkKeepsSessionAlive(t *testing.T) {
 	logger := &captureLogger{}
 	bc := newBondConn(
 		ctx,
-		[]string{"2-raw_ws", "1-silo"},
+		[]string{"2-sws", "1-silo"},
 		[]tubeLike{fast, slow},
 		logger,
 		defaultConnOptions(),
@@ -508,7 +508,7 @@ func TestFirstChunkFansOutAcrossAllSubflows(t *testing.T) {
 	warm := newFakeTube()
 	bc := newBondConn(
 		context.Background(),
-		[]string{"1-silo", "2-raw_ws"},
+		[]string{"1-silo", "2-sws"},
 		[]tubeLike{cold, warm},
 		testLogger{},
 		defaultConnOptions(),
@@ -521,7 +521,7 @@ func TestFirstChunkFansOutAcrossAllSubflows(t *testing.T) {
 	waitFor(t, 2*time.Second, "seq=0 on both tubes", func() bool {
 		return countSeq(cold.sentFrames(), 0) == 1 && countSeq(warm.sentFrames(), 0) == 1
 	})
-	for name, path := range map[string]*fakeTube{"1-silo": cold, "2-raw_ws": warm} {
+	for name, path := range map[string]*fakeTube{"1-silo": cold, "2-sws": warm} {
 		for _, frame := range path.sentFrames() {
 			decoded, err := decodeFrame(frame)
 			if err != nil {
@@ -566,7 +566,7 @@ func TestNackRetransmitsLostChunk(t *testing.T) {
 	senderA.dropSeq = 2
 
 	logger := &captureLogger{}
-	sender := newBondConn(ctx, []string{"0-silo", "1-raw_ws"},
+	sender := newBondConn(ctx, []string{"0-silo", "1-sws"},
 		[]tubeLike{senderA, senderB}, logger, defaultConnOptions())
 	defer func() { _ = sender.Close() }()
 
@@ -576,7 +576,7 @@ func TestNackRetransmitsLostChunk(t *testing.T) {
 	sender.sched.RecordRTT(subs[0], 10*time.Millisecond)
 	sender.sched.RecordRTT(subs[1], 900*time.Millisecond)
 
-	receiver := newBondConn(ctx, []string{"0-silo", "1-raw_ws"},
+	receiver := newBondConn(ctx, []string{"0-silo", "1-sws"},
 		[]tubeLike{receiverA, receiverB}, logger,
 		connOptions{maxReorder: 256, gapTimeout: 2 * time.Second})
 	defer func() { _ = receiver.Close() }()
@@ -692,7 +692,7 @@ func TestPeerSessionChangeAcceptsFreshStream(t *testing.T) {
 }
 
 func TestSchedulerPrefersConfirmedSubflow(t *testing.T) {
-	s := newScheduler([]string{"1-silo", "2-raw_ws"}, []tubeLike{newFakeTube(), newFakeTube()})
+	s := newScheduler([]string{"1-silo", "2-sws"}, []tubeLike{newFakeTube(), newFakeTube()})
 	cold, warm := s.subflows[0], s.subflows[1]
 
 	used := map[string]bool{}
@@ -821,11 +821,11 @@ func TestLargeDownloadSurvivesDelayedNack(t *testing.T) {
 	receiverB.nackGate = nackGate
 
 	logger := &captureLogger{}
-	sender := newBondConn(ctx, []string{"0-silo", "1-raw_ws"},
+	sender := newBondConn(ctx, []string{"0-silo", "1-sws"},
 		[]tubeLike{senderA, senderB}, logger, defaultConnOptions())
 	defer func() { _ = sender.Close() }()
 
-	receiver := newBondConn(ctx, []string{"0-silo", "1-raw_ws"},
+	receiver := newBondConn(ctx, []string{"0-silo", "1-sws"},
 		[]tubeLike{receiverA, receiverB}, logger,
 		connOptions{maxReorder: 4096, gapTimeout: 5 * time.Second})
 	defer func() { _ = receiver.Close() }()
@@ -906,7 +906,7 @@ func TestPeerSessionResetRestartsBothStreams(t *testing.T) {
 	tubeB.peer = receiverB.recvCh
 	receiverB.peer = tubeB.recvCh
 
-	names := []string{"0-silo", "1-raw_ws"}
+	names := []string{"0-silo", "1-sws"}
 	sender := newBondConn(ctx, names, []tubeLike{tubeA, tubeB}, testLogger{}, defaultConnOptions())
 
 	logger := &captureLogger{}

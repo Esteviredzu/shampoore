@@ -1,6 +1,18 @@
   {{ .Name }}:
     image: livekit/livekit-server:latest
     restart: unless-stopped
+    # Host networking is what makes embedded TURN work. The SFU advertises a host
+    # candidate and the TURN relay dials it from inside the same stack: if the two
+    # live in different network namespaces (Docker bridge) the advertised address
+    # is not one this stack owns, and a /32 alias on lo does not help because the
+    # kernel routes loopback-destined packets with a loopback source address. The
+    # peer then holds a TURN permission for the public address while the relayed
+    # packet arrives from another one, and pion drops it without a response.
+    #
+    # With host networking the advertised address is a real interface address, the
+    # relay reaches it over that interface, and source and destination match. Ports
+    # are no longer published: the process binds the host stack directly.
+    network_mode: host
     # Resolve the TURN certificate from the Caddy data volume before starting the
     # server. pion verifies TURN/TLS against the system roots, so the cert must be
     # the real ACME one; when it is not there yet we start without TURN rather
@@ -39,14 +51,6 @@
           export LIVEKIT_TURN_ENABLED=false
         fi
         exec /livekit-server --config /etc/livekit.yaml
-    ports:
-{{ if .LocalRelay }}      - "127.0.0.1:{{ index .Ports 0 }}:7880"
-{{ end }}      - "{{ index .Ports 1 }}:{{ index .Ports 1 }}"
-      - "{{ index .Ports 2 }}:{{ index .Ports 2 }}/udp"
-      # TURN/TLS. Published on all interfaces: TURNS is terminated by LiveKit
-      # itself, not by Caddy, so it must be reachable directly and must not be
-      # sent through the Cloudflare proxy.
-      - "{{ index .Ports 3 }}:{{ index .Ports 3 }}"
     volumes:
       - ./{{ .ConfigFile }}:/etc/livekit.yaml:ro
       - caddy_data:/turn-certs:ro

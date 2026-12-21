@@ -11,6 +11,8 @@ import (
 	"github.com/Esteviredzu/shampoore/internal/app"
 	"github.com/Esteviredzu/shampoore/internal/panelstore"
 	"github.com/Esteviredzu/shampoore/internal/panelstore/apppolicy"
+	"github.com/Esteviredzu/shampoore/internal/transport/engine/shttps"
+	swsengine "github.com/Esteviredzu/shampoore/internal/transport/engine/sws"
 
 	_ "github.com/Esteviredzu/shampoore/internal/transport/all"
 )
@@ -53,6 +55,8 @@ func TestCorePackagesDoNotImportConcreteTransports(t *testing.T) {
 		modulePath + "/internal/transport/all/server":   {},
 		modulePath + "/internal/transport/all/metadata": {},
 		modulePath + "/internal/transport/all/relay":    {},
+
+		modulePath + "/internal/transport/engine/sws/relay": {},
 	}
 	for _, pkg := range direct {
 		for _, dep := range listDeps(t, pkg, false) {
@@ -108,7 +112,7 @@ func TestNoConcreteTransportLiteralsOutsideTransportPackages(t *testing.T) {
 	skipNames := map[string]struct{}{
 		".git": {}, "bin": {}, "dist": {}, "vendor": {}, "docs": {},
 		"configs": {}, "examples": {}, "pic": {}, "transport": {},
-		"provider": {}, "architecture": {},
+		"provider": {}, "architecture": {}, "decoys": {},
 	}
 	ext := map[string]struct{}{
 		".go": {}, ".js": {}, ".html": {}, ".tmpl": {},
@@ -254,9 +258,8 @@ func TestCompositionRootCoversEveryTransport(t *testing.T) {
 	all := string(allSource)
 
 	sharedHosts := map[string]struct{}{
-		"httpstream":  {},
-		"mimic":       {},
 		"muserserver": {},
+		"netpolicy":   {},
 
 		"engine": {},
 	}
@@ -298,7 +301,7 @@ func TestNoVendorNamesInCore(t *testing.T) {
 	}
 	allowedDirs := map[string]struct{}{
 		"transport": {}, "provider": {}, "docs": {}, "examples": {}, "configs": {},
-		"testutil": {}, "relay": {}, "architecture": {},
+		"testutil": {}, "relay": {}, "architecture": {}, "decoys": {},
 	}
 	ext := map[string]struct{}{".go": {}, ".tmpl": {}, ".js": {}, ".json": {}, ".yaml": {}, ".yml": {}}
 	walkErr := filepath.Walk(root, func(path string, info os.FileInfo, err error) error {
@@ -397,24 +400,35 @@ func TestEveryTransportDeclaresAKnownEngine(t *testing.T) {
 }
 
 func TestEveryEngineHasAPackage(t *testing.T) {
+
+	reusable := map[string]struct{}{
+		shttps.Kind:    {},
+		swsengine.Kind: {},
+		"meet":         {},
+	}
+
 	entries, err := os.ReadDir("../transport/engine")
 	if err != nil {
 		t.Fatal(err)
 	}
 	packages := make(map[string]struct{}, len(entries))
 	for _, entry := range entries {
-		if entry.IsDir() {
-			packages[entry.Name()] = struct{}{}
+		if !entry.IsDir() {
+			continue
 		}
+		packages[entry.Name()] = struct{}{}
 	}
-	for _, e := range app.AllEngines() {
-		if _, ok := packages[e.Kind]; !ok {
-			t.Errorf("engine %q has no internal/transport/engine/%s package", e.Kind, e.Kind)
+	for kind := range reusable {
+		if _, ok := packages[kind]; !ok {
+			t.Errorf("engine %q has no internal/transport/engine/%s package", kind, kind)
+		}
+		if _, ok := app.EngineFor(kind); !ok {
+			t.Errorf("engine %q has a package but is not registered", kind)
 		}
 	}
 	for name := range packages {
-		if _, ok := app.EngineFor(name); !ok {
-			t.Errorf("internal/transport/engine/%s is not a registered engine", name)
+		if _, ok := reusable[name]; !ok {
+			t.Errorf("internal/transport/engine/%s is not a reusable engine; keep the code in its transport package", name)
 		}
 	}
 }

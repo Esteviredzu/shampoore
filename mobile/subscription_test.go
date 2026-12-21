@@ -11,7 +11,7 @@ import (
 const subscriptionFixture = `[
   {
     "name": "raw-relay",
-    "type": "raw_ws",
+    "type": "sws",
     "user_id": "alice",
     "exit_node_id": "2",
     "encryption_password": "alice-key",
@@ -19,7 +19,7 @@ const subscriptionFixture = `[
       "server_url": "wss://ws.example.com",
       "room": "tunnel-1",
       "password": "room-pass",
-      "raw_ws_password": "room-pass"
+      "sws_password": "room-pass"
     }
   }
 ]`
@@ -68,10 +68,10 @@ func TestStartClientFromSubscriptionRejectsIndex(t *testing.T) {
 
 func TestConfigLinksCarryReadableRouteNames(t *testing.T) {
 	payload := `[
-	  {"name":"Home WS","type":"raw_ws","user_id":"alice","exit_node_id":"2",
+	  {"name":"Home WS","type":"sws","user_id":"alice","exit_node_id":"2",
 	   "encryption_password":"k",
 	   "transport":{"server_url":"wss://ws.example.com","room":"tunnel-1","password":"p"}},
-	  {"name":"Bond fast","type":"raw_ws","user_id":"alice","exit_node_id":"2",
+	  {"name":"Bond fast","type":"sws","user_id":"alice","exit_node_id":"2",
 	   "encryption_password":"k",
 	   "transport":{"server_url":"wss://ws2.example.com","room":"tunnel-2","password":"p"}}
 	]`
@@ -100,7 +100,7 @@ func TestConfigLinksCarryReadableRouteNames(t *testing.T) {
 }
 
 func TestConfigLinksWithoutNamesStayParseable(t *testing.T) {
-	payload := `[{"type":"raw_ws","user_id":"alice","exit_node_id":"2",
+	payload := `[{"type":"sws","user_id":"alice","exit_node_id":"2",
 	  "encryption_password":"k",
 	  "transport":{"server_url":"wss://ws.example.com","room":"r","password":"p"}}]`
 	links, err := ConfigLinks(payload)

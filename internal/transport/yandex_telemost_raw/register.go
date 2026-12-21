@@ -9,11 +9,11 @@ import (
 	"github.com/Esteviredzu/shampoore/internal/auth"
 	"github.com/Esteviredzu/shampoore/internal/core/channel"
 	"github.com/Esteviredzu/shampoore/internal/logging"
-	"github.com/Esteviredzu/shampoore/internal/mode/raw"
 	"github.com/Esteviredzu/shampoore/internal/net/utlsdial"
 	"github.com/Esteviredzu/shampoore/internal/provider/telemost"
 	"github.com/Esteviredzu/shampoore/internal/transport"
 	"github.com/Esteviredzu/shampoore/internal/transport/engine/meet"
+	"github.com/Esteviredzu/shampoore/internal/transport/yandex_telemost_raw/raw"
 )
 
 var defaults = app.Values{

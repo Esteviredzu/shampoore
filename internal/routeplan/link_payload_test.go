@@ -32,7 +32,7 @@ func TestClientLinksCarryNoTransportPayloadNoise(t *testing.T) {
 	}
 	relay := panelstore.Node{
 		ID: 1, Name: "relay", IsRelay: true,
-		GeneratedSecrets: map[string]string{"encryption_password": "relay-key", "raw_ws_password": "ws-pass"},
+		GeneratedSecrets: map[string]string{"encryption_password": "relay-key", "sws_password": "ws-pass"},
 	}
 	nodes := routeplan.NodeSet{exit.ID: exit, relay.ID: relay}
 
@@ -108,10 +108,10 @@ func TestClientLinksCarryNoTransportPayloadNoise(t *testing.T) {
 		}
 	})
 
-	t.Run("raw_ws", func(t *testing.T) {
+	t.Run("sws", func(t *testing.T) {
 		route := panelstore.Route{
-			ID: 33, Name: "ws", RelayNodeID: relay.ID, ExitNodeID: exit.ID, TransportType: "raw_ws",
-			Transport: json.RawMessage(`{"server_url":"wss://ws.example.com","room":"tunnel-1","password":"ws-pass","raw_ws_password":"ws-pass",` +
+			ID: 33, Name: "ws", RelayNodeID: relay.ID, ExitNodeID: exit.ID, TransportType: "sws",
+			Transport: json.RawMessage(`{"server_url":"wss://ws.example.com","room":"tunnel-1","password":"ws-pass","sws_password":"ws-pass",` +
 				`"decoy_repo_url":"https://github.com/o/r","shape":{"batch":{"window_ms":5}},"multiuser":true,` +
 				`"users":[{"user_id":"route-33","encryption_password":"service-key"}]}`),
 			UserID: "route-33", Enabled: true,
@@ -123,10 +123,10 @@ func TestClientLinksCarryNoTransportPayloadNoise(t *testing.T) {
 		}
 		_, q := encodeLink(t, settings)
 		if got := q.Get("t64"); got != "" {
-			t.Fatalf("raw_ws link has t64 noise: %s", got)
+			t.Fatalf("sws link has t64 noise: %s", got)
 		}
 		if q.Get("room") != "tunnel-1" || q.Get("password") != "ws-pass" || q.Get("server_url") != "wss://ws.example.com" {
-			t.Fatalf("raw_ws query = %v", q)
+			t.Fatalf("sws query = %v", q)
 		}
 	})
 
@@ -188,11 +188,11 @@ func TestClientLinksCarryNoTransportPayloadNoise(t *testing.T) {
 
 	t.Run("multi", func(t *testing.T) {
 		child := func(id int64, raw string) panelstore.Route {
-			return panelstore.Route{ID: id, Name: "raw_ws", RelayNodeID: relay.ID, ExitNodeID: exit.ID,
-				TransportType: "raw_ws", Transport: json.RawMessage(raw), Enabled: true}
+			return panelstore.Route{ID: id, Name: "sws", RelayNodeID: relay.ID, ExitNodeID: exit.ID,
+				TransportType: "sws", Transport: json.RawMessage(raw), Enabled: true}
 		}
-		first := child(35, `{"server_url":"wss://a.example.com","room":"a","password":"ws-pass","raw_ws_password":"ws-pass"}`)
-		second := child(36, `{"server_url":"wss://b.example.com","room":"b","password":"ws-pass","raw_ws_password":"ws-pass"}`)
+		first := child(35, `{"server_url":"wss://a.example.com","room":"a","password":"ws-pass","sws_password":"ws-pass"}`)
+		second := child(36, `{"server_url":"wss://b.example.com","room":"b","password":"ws-pass","sws_password":"ws-pass"}`)
 		multi := panelstore.Route{
 			ID: 37, Name: "bond", ExitNodeID: exit.ID, TransportType: "multi", MultiStrategy: "bond",
 			SubRouteIDs: []int64{first.ID, second.ID}, UserID: "route-37", Enabled: true,
@@ -207,7 +207,7 @@ func TestClientLinksCarryNoTransportPayloadNoise(t *testing.T) {
 		if got := q.Get("t64"); got != "" {
 			t.Fatalf("multi link has duplicate t64 payload: %s", got)
 		}
-		if !strings.Contains(q.Get("t0.type"), "raw_ws") || !strings.Contains(q.Get("t1.type"), "raw_ws") {
+		if !strings.Contains(q.Get("t0.type"), "sws") || !strings.Contains(q.Get("t1.type"), "sws") {
 			t.Fatalf("multi subflows missing from query: %v", q)
 		}
 	})

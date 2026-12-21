@@ -19,11 +19,11 @@ import (
 	"github.com/Esteviredzu/shampoore/internal/logging"
 	"github.com/Esteviredzu/shampoore/internal/panelstore"
 	"github.com/Esteviredzu/shampoore/internal/provider/telemost"
-	"github.com/Esteviredzu/shampoore/internal/relay"
 	"github.com/Esteviredzu/shampoore/internal/testutil/livekitdocker"
 	"github.com/Esteviredzu/shampoore/internal/testutil/mediachannel"
 	"github.com/Esteviredzu/shampoore/internal/testutil/socks5test"
 	"github.com/Esteviredzu/shampoore/internal/testutil/yandexboard"
+	"github.com/Esteviredzu/shampoore/internal/transport/engine/sws/relay"
 	"github.com/Esteviredzu/shampoore/internal/transport/yandex"
 	telemostraw "github.com/Esteviredzu/shampoore/internal/transport/yandex_telemost_raw"
 	telemostsquares "github.com/Esteviredzu/shampoore/internal/transport/yandex_telemost_squares"
@@ -151,7 +151,7 @@ func mobileEcho(t *testing.T, link, label string) {
 
 func startRouteExit(t *testing.T, ctx context.Context, dir string, routeID int64, logger logging.ContextLogger) func() {
 	t.Helper()
-	_, stop := startRawWSExit(t, ctx, dir, routeID, logger)
+	_, stop := startSWSExit(t, ctx, dir, routeID, logger)
 	return stop
 }
 
@@ -168,7 +168,7 @@ func enableMobileSubscriptions(t *testing.T, store *panelstore.Store) {
 	}
 }
 
-func TestMobileSubscriptionRawWS(t *testing.T) {
+func TestMobileSubscriptionSWS(t *testing.T) {
 	api, store, _, _ := newControlTestAPI(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
 	defer cancel()
@@ -183,8 +183,8 @@ func TestMobileSubscriptionRawWS(t *testing.T) {
 	}
 	route, err := store.CreateRoute(ctx, panelstore.Route{
 		Name: "mobile-raw", RelayNodeID: relayNode.ID, ExitNodeID: exitNode.ID,
-		TransportType: TransportRawWS,
-		Transport:     json.RawMessage(`{"server_url":"http://127.0.0.1:1","room":"tunnel-1","password":"ws-pass","raw_ws_password":"ws-pass","allow_insecure_ws":true}`),
+		TransportType: TransportSWS,
+		Transport:     json.RawMessage(`{"server_url":"http://127.0.0.1:1","room":"tunnel-1","password":"ws-pass","sws_password":"ws-pass","allow_insecure_ws":true}`),
 		Enabled:       true,
 	})
 	if err != nil {
@@ -196,7 +196,7 @@ func TestMobileSubscriptionRawWS(t *testing.T) {
 	httpSrv.Start()
 	defer httpSrv.Close()
 	route.Transport = json.RawMessage(fmt.Sprintf(
-		`{"server_url":%q,"room":"tunnel-1","password":%q,"raw_ws_password":%q,"allow_insecure_ws":true}`,
+		`{"server_url":%q,"room":"tunnel-1","password":%q,"sws_password":%q,"allow_insecure_ws":true}`,
 		httpSrv.URL, password, password))
 	if _, err := store.UpdateRoute(ctx, route); err != nil {
 		t.Fatal(err)
@@ -212,7 +212,7 @@ func TestMobileSubscriptionRawWS(t *testing.T) {
 	stop := startRouteExit(t, ctx, exitDir, route.ID, logger)
 	defer stop()
 
-	mobileEcho(t, mobileLinkFor(t, api, user, TransportRawWS, ""), "raw_ws")
+	mobileEcho(t, mobileLinkFor(t, api, user, TransportSWS, ""), "sws")
 }
 
 func TestMobileSubscriptionMulti(t *testing.T) {
@@ -250,8 +250,8 @@ func testMobileMulti(t *testing.T, label, strategy string) {
 	passwordB := "mobile-multi-pass-b"
 	routeA, err := store.CreateRoute(ctx, panelstore.Route{
 		Name: "mobile-multi-a", RelayNodeID: relayA.ID, ExitNodeID: exitNode.ID,
-		TransportType: TransportRawWS,
-		Transport:     json.RawMessage(fmt.Sprintf(`{"server_url":"http://127.0.0.1:1","room":"tunnel-a","password":%q,"raw_ws_password":%q,"allow_insecure_ws":true}`, passwordA, passwordA)),
+		TransportType: TransportSWS,
+		Transport:     json.RawMessage(fmt.Sprintf(`{"server_url":"http://127.0.0.1:1","room":"tunnel-a","password":%q,"sws_password":%q,"allow_insecure_ws":true}`, passwordA, passwordA)),
 		Enabled:       true,
 	})
 	if err != nil {
@@ -259,8 +259,8 @@ func testMobileMulti(t *testing.T, label, strategy string) {
 	}
 	routeB, err := store.CreateRoute(ctx, panelstore.Route{
 		Name: "mobile-multi-b", RelayNodeID: relayB.ID, ExitNodeID: exitNode.ID,
-		TransportType: TransportRawWS,
-		Transport:     json.RawMessage(fmt.Sprintf(`{"server_url":"http://localhost:2","room":"tunnel-b","password":%q,"raw_ws_password":%q,"allow_insecure_ws":true}`, passwordB, passwordB)),
+		TransportType: TransportSWS,
+		Transport:     json.RawMessage(fmt.Sprintf(`{"server_url":"http://localhost:2","room":"tunnel-b","password":%q,"sws_password":%q,"allow_insecure_ws":true}`, passwordB, passwordB)),
 		Enabled:       true,
 	})
 	if err != nil {
@@ -289,7 +289,7 @@ func testMobileMulti(t *testing.T, label, strategy string) {
 	defer httpSrvB.Close()
 	withRelay := func(route panelstore.Route, serverURL, room, password string) panelstore.Route {
 		route.Transport = json.RawMessage(fmt.Sprintf(
-			`{"server_url":%q,"room":%q,"password":%q,"raw_ws_password":%q,"allow_insecure_ws":true}`,
+			`{"server_url":%q,"room":%q,"password":%q,"sws_password":%q,"allow_insecure_ws":true}`,
 			serverURL, room, password, password))
 		return route
 	}

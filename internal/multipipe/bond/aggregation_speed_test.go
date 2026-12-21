@@ -7,7 +7,7 @@ import (
 )
 
 func TestStarvedTubeGetsAFirstChunk(t *testing.T) {
-	s := newScheduler([]string{"raw_ws", "jellyfin", "silo"}, []tubeLike{
+	s := newScheduler([]string{"sws", "jellyfin", "silo"}, []tubeLike{
 		newFakeTube(), newFakeTube(), newFakeTube(),
 	})
 	now := time.Now()
@@ -46,7 +46,7 @@ func TestStarvedTubeGetsAFirstChunk(t *testing.T) {
 }
 
 func TestInteractiveChunkIsNotFedToAnIdleSlowTube(t *testing.T) {
-	s := newScheduler([]string{"raw_ws", "jellyfin"}, []tubeLike{newFakeTube(), newFakeTube()})
+	s := newScheduler([]string{"sws", "jellyfin"}, []tubeLike{newFakeTube(), newFakeTube()})
 	now := time.Now()
 	fast, slow := s.list()[0], s.list()[1]
 	for _, sf := range []*subflow{fast, slow} {
@@ -77,7 +77,7 @@ func TestInteractiveChunkIsNotFedToAnIdleSlowTube(t *testing.T) {
 }
 
 func TestStragglerStillLeavesRotationWithIdleEscape(t *testing.T) {
-	s := newScheduler([]string{"raw_ws", "silo"}, []tubeLike{newFakeTube(), newFakeTube()})
+	s := newScheduler([]string{"sws", "silo"}, []tubeLike{newFakeTube(), newFakeTube()})
 	now := time.Now()
 	fast, slow := s.list()[0], s.list()[1]
 	for _, sf := range []*subflow{fast, slow} {
@@ -111,18 +111,18 @@ func TestBondingAggregatesHeterogeneousThroughput(t *testing.T) {
 	res := runHeterogeneousSim(t, 250*time.Millisecond, 2*time.Second, 3*time.Second)
 
 	t.Logf("aggregated pool: goodput=%.2f/%.2f Mbps (%.1f%%), retransmit=%.2f%%, "+
-		"tubes=[raw_ws=%dKB, livekit=%dKB, silo=%dKB]",
+		"tubes=[sws=%dKB, livekit=%dKB, silo=%dKB]",
 		res.goodputMbps, res.theoreticalMbps, res.efficiencyPct, res.retransmitPct,
 		res.perTubeBytes[0]/1024, res.perTubeBytes[1]/1024, res.perTubeBytes[2]/1024)
 
-	for i, name := range []string{"raw_ws", "livekit", "silo"} {
+	for i, name := range []string{"sws", "livekit", "silo"} {
 		if res.perTubeBytes[i] == 0 {
 			t.Fatalf("subflow %s carried no bytes: bond is not aggregating", name)
 		}
 	}
 
 	if res.perTubeBytes[1]*4 < res.perTubeBytes[0] {
-		t.Fatalf("livekit carried %d KB vs raw_ws %d KB: a usable tube was starved",
+		t.Fatalf("livekit carried %d KB vs sws %d KB: a usable tube was starved",
 			res.perTubeBytes[1]/1024, res.perTubeBytes[0]/1024)
 	}
 }

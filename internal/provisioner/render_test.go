@@ -21,7 +21,7 @@ import (
 func secretsFor(name string) map[string]string {
 	return map[string]string{
 		"encryption_password": "enc-" + name,
-		"raw_ws_password":     "ws-" + name,
+		"sws_password":        "ws-" + name,
 		"livekit_api_key":     "key-" + name,
 		"livekit_api_secret":  "secret-" + name,
 		"minio_root_user":     "minio-" + name,
@@ -36,8 +36,8 @@ func secretsFor(name string) map[string]string {
 
 func testTransport(kind, domain string) []byte {
 	switch kind {
-	case TransportRawWS:
-		return []byte(`{"server_url":"wss://` + domain + `","password":"ws-test","raw_ws_password":"ws-test"}`)
+	case TransportSWS:
+		return []byte(`{"server_url":"wss://` + domain + `","password":"ws-test","sws_password":"ws-test"}`)
 	case TransportSilo:
 		return []byte(`{"endpoint":"` + domain + `","access_key":"minio-test","secret_key":"minio-pass-test","bucket":"bucket-test","s3_bucket":"bucket-test"}`)
 	case TransportLiveKit:
@@ -100,7 +100,7 @@ func TestRenderRelay(t *testing.T) {
 	}
 	exit := panelstore.Node{ID: 2, Name: "exit", IsExit: true, NodeSecret: "exit-secret"}
 	routes := []panelstore.Route{
-		{ID: 10, Name: "raw", RelayNodeID: node.ID, ExitNodeID: exit.ID, TransportType: TransportRawWS, Transport: testTransport(TransportRawWS, "ws.example.com"), Enabled: true},
+		{ID: 10, Name: "raw", RelayNodeID: node.ID, ExitNodeID: exit.ID, TransportType: TransportSWS, Transport: testTransport(TransportSWS, "ws.example.com"), Enabled: true},
 		{ID: 11, Name: "silo", RelayNodeID: node.ID, ExitNodeID: exit.ID, TransportType: TransportSilo, Transport: testTransport(TransportSilo, "s3.example.com"), Enabled: true},
 		{ID: 12, Name: "livekit", RelayNodeID: node.ID, ExitNodeID: exit.ID, TransportType: TransportLiveKit, Transport: testTransport(TransportLiveKit, "lk.example.com"), Enabled: true},
 	}
@@ -120,7 +120,7 @@ func TestRenderRelay(t *testing.T) {
 			t.Fatalf("Caddyfile missing %s:\n%s", domain, caddy)
 		}
 	}
-	for _, proxy := range []string{"reverse_proxy relay-route-10:8787", "reverse_proxy relay-route-11:9000", "reverse_proxy relay-route-12:7880"} {
+	for _, proxy := range []string{"reverse_proxy 127.0.0.1:8787", "reverse_proxy 127.0.0.1:9000", "reverse_proxy 127.0.0.1:7880"} {
 		if !strings.Contains(caddy, proxy) {
 			t.Fatalf("Caddyfile missing %q:\n%s", proxy, caddy)
 		}
@@ -224,7 +224,7 @@ func TestRenderRelayLiveKitOnly(t *testing.T) {
 		t.Fatalf("caddy depends_on = %v, want [relay-route-22]", deps)
 	}
 	caddy := string(m["Caddyfile"].Data)
-	if !strings.Contains(caddy, "reverse_proxy relay-route-22:7880") {
+	if !strings.Contains(caddy, "reverse_proxy 127.0.0.1:7880") {
 		t.Fatalf("Caddyfile missing livekit upstream:\n%s", caddy)
 	}
 	if strings.Contains(caddy, "relay-route-10:8787") || strings.Contains(caddy, "relay-route-11:9000") {
@@ -272,7 +272,7 @@ func TestRenderRelaySiloOnly(t *testing.T) {
 		t.Fatalf("silo image = %v", siloService["image"])
 	}
 	caddy := string(m["Caddyfile"].Data)
-	if !strings.Contains(caddy, "reverse_proxy relay-route-23:9000") {
+	if !strings.Contains(caddy, "reverse_proxy 127.0.0.1:9000") {
 		t.Fatalf("Caddyfile missing silo upstream:\n%s", caddy)
 	}
 	if !strings.Contains(caddy, "<!doctype html>") || !strings.Contains(caddy, "Cache-Control \"public, max-age=300\"") || !strings.Contains(caddy, "ETag") {
@@ -303,8 +303,8 @@ func TestMergeRoleFilesForDirectNode(t *testing.T) {
 		Name:          "direct-route",
 		RelayNodeID:   node.ID,
 		ExitNodeID:    node.ID,
-		TransportType: TransportRawWS,
-		Transport:     testTransport(TransportRawWS, "ws.example.com"),
+		TransportType: TransportSWS,
+		Transport:     testTransport(TransportSWS, "ws.example.com"),
 		Enabled:       true,
 	}
 	relayFiles, err := RenderRelay(node, RenderOptions{Routes: []panelstore.Route{route}, Nodes: []panelstore.Node{node}})
@@ -361,8 +361,8 @@ func TestRenderExit(t *testing.T) {
 		Name:          "route-7",
 		RelayNodeID:   relay.ID,
 		ExitNodeID:    exit.ID,
-		TransportType: TransportRawWS,
-		Transport:     testTransport(TransportRawWS, "ws.example.com"),
+		TransportType: TransportSWS,
+		Transport:     testTransport(TransportSWS, "ws.example.com"),
 		Enabled:       true,
 	}}
 	files, err := RenderExit(exit, routes, []panelstore.Node{relay, exit, otherExit}, RenderOptions{PanelURL: "https://panel.example.com"})
@@ -402,7 +402,7 @@ func TestRenderExit(t *testing.T) {
 	if err := json.Unmarshal(cfgFile.Data, &settings); err != nil {
 		t.Fatalf("config json: %v\n%s", err, cfgFile.Data)
 	}
-	if settings.Type != "raw_ws" {
+	if settings.Type != "sws" {
 		t.Fatalf("type = %q", settings.Type)
 	}
 	var tr map[string]any
@@ -442,8 +442,8 @@ func TestExitComposeDoesNotExposeSOCKS5(t *testing.T) {
 		Name:          "route-7",
 		RelayNodeID:   relay.ID,
 		ExitNodeID:    exit.ID,
-		TransportType: TransportRawWS,
-		Transport:     testTransport(TransportRawWS, "ws.example.com"),
+		TransportType: TransportSWS,
+		Transport:     testTransport(TransportSWS, "ws.example.com"),
 		Enabled:       true,
 	}
 
@@ -497,7 +497,7 @@ func TestRenderExitMultiBondAggregatesSubflows(t *testing.T) {
 	}
 	childWS := panelstore.Route{
 		ID: 7, Name: "route-raw", RelayNodeID: relay.ID, ExitNodeID: exit.ID,
-		TransportType: TransportRawWS, Transport: testTransport(TransportRawWS, "ws.example.com"), Enabled: true,
+		TransportType: TransportSWS, Transport: testTransport(TransportSWS, "ws.example.com"), Enabled: true,
 	}
 	childSilo := panelstore.Route{
 		ID: 8, Name: "route-silo", RelayNodeID: relay.ID, ExitNodeID: exit.ID,
@@ -548,19 +548,19 @@ func TestRenderExitMultiBondAggregatesSubflows(t *testing.T) {
 		t.Fatalf("subflows = %d, want 2", len(payload.Transports))
 	}
 	types := []string{payload.Transports[0].Type, payload.Transports[1].Type}
-	if types[0] != TransportRawWS || types[1] != TransportSilo {
+	if types[0] != TransportSWS || types[1] != TransportSilo {
 		t.Fatalf("subflow types = %v", types)
 	}
 
 	var rawCfg map[string]any
 	if err := json.Unmarshal(payload.Transports[0].Transport, &rawCfg); err != nil {
-		t.Fatalf("decode raw_ws options: %v", err)
+		t.Fatalf("decode sws options: %v", err)
 	}
 	if want := "route-9-" + strconv.FormatInt(childWS.ID, 10); rawCfg["room"] != want {
-		t.Fatalf("raw_ws room = %v, want %s", rawCfg["room"], want)
+		t.Fatalf("sws room = %v, want %s", rawCfg["room"], want)
 	}
 	if rawCfg["multiuser"] != true {
-		t.Fatalf("raw_ws server config is not multiuser: %v", rawCfg["multiuser"])
+		t.Fatalf("sws server config is not multiuser: %v", rawCfg["multiuser"])
 	}
 
 	var siloCfg map[string]any
@@ -642,7 +642,7 @@ func TestRenderRelayLocalOmitsCaddyAndUsesLoopbackPorts(t *testing.T) {
 	}
 	exit := panelstore.Node{ID: 31, Name: "exit", IsExit: true}
 	routes := []panelstore.Route{
-		{ID: 32, Name: "raw", RelayNodeID: node.ID, ExitNodeID: exit.ID, TransportType: TransportRawWS, Transport: testTransport(TransportRawWS, "ws.example.com"), Enabled: true},
+		{ID: 32, Name: "raw", RelayNodeID: node.ID, ExitNodeID: exit.ID, TransportType: TransportSWS, Transport: testTransport(TransportSWS, "ws.example.com"), Enabled: true},
 		{ID: 33, Name: "silo", RelayNodeID: node.ID, ExitNodeID: exit.ID, TransportType: TransportSilo, Transport: testTransport(TransportSilo, "s3.example.com"), Enabled: true},
 		{ID: 34, Name: "livekit", RelayNodeID: node.ID, ExitNodeID: exit.ID, TransportType: TransportLiveKit, Transport: testTransport(TransportLiveKit, "lk.example.com"), Enabled: true},
 	}
@@ -665,10 +665,14 @@ func TestRenderRelayLocalOmitsCaddyAndUsesLoopbackPorts(t *testing.T) {
 		}
 	}
 	raw := string(m["docker-compose.yml"].Data)
-	for _, port := range []string{"127.0.0.1:8787:8787", "127.0.0.1:7880:7880", "127.0.0.1:9000:9000"} {
+
+	for _, port := range []string{"127.0.0.1:8787:8787", "127.0.0.1:9000:9000"} {
 		if !strings.Contains(raw, port) {
 			t.Fatalf("local compose missing loopback port %q:\n%s", port, raw)
 		}
+	}
+	if !strings.Contains(raw, "network_mode: host") {
+		t.Fatalf("local LiveKit does not use host networking:\n%s", raw)
 	}
 	if strings.Contains(raw, "80:80") || strings.Contains(raw, "443:443") {
 		t.Fatalf("local compose must not bind 80/443:\n%s", raw)
@@ -756,7 +760,7 @@ func TestRenderExitSiloNamespacesStayIsolated(t *testing.T) {
 	}
 	childWS := panelstore.Route{
 		ID: 7, Name: "route-raw", RelayNodeID: relay.ID, ExitNodeID: exit.ID,
-		TransportType: TransportRawWS, Transport: testTransport(TransportRawWS, "ws.example.com"), Enabled: true,
+		TransportType: TransportSWS, Transport: testTransport(TransportSWS, "ws.example.com"), Enabled: true,
 	}
 	singleSilo := panelstore.Route{
 		ID: 8, Name: "s3", RelayNodeID: relay.ID, ExitNodeID: exit.ID,
@@ -877,7 +881,7 @@ func TestRenderRelayJellyfinOnly(t *testing.T) {
 	}
 	caddy := string(m["Caddyfile"].Data)
 	if !strings.Contains(caddy, "media.example.com") ||
-		!strings.Contains(caddy, "reverse_proxy relay-route-45-broker:8097") {
+		!strings.Contains(caddy, "reverse_proxy 127.0.0.1:8097") {
 		t.Fatalf("Caddyfile missing jellyfin broker upstream:\n%s", caddy)
 	}
 
@@ -971,7 +975,7 @@ func TestRenderRelayIncludesNodeAgentHeartbeat(t *testing.T) {
 	exit := panelstore.Node{ID: 12, Name: "exit", IsExit: true, NodeSecret: "exit-secret"}
 	route := panelstore.Route{
 		ID: 13, Name: "agent-route", RelayNodeID: node.ID, ExitNodeID: exit.ID,
-		TransportType: TransportRawWS, Transport: testTransport(TransportRawWS, "ws.example.com"), Enabled: true,
+		TransportType: TransportSWS, Transport: testTransport(TransportSWS, "ws.example.com"), Enabled: true,
 	}
 	opts := RenderOptions{PanelURL: "https://panel.example.com", Routes: []panelstore.Route{route}, Nodes: []panelstore.Node{node, exit}}
 	files, err := RenderRelay(node, opts)
@@ -1045,7 +1049,7 @@ func TestRenderExitMultiWithRelayAndSaaSChildren(t *testing.T) {
 	}
 	childWS := panelstore.Route{
 		ID: 7, Name: "route-raw", RelayNodeID: relay.ID, ExitNodeID: exit.ID,
-		TransportType: TransportRawWS, Transport: testTransport(TransportRawWS, "ws.example.com"), Enabled: true,
+		TransportType: TransportSWS, Transport: testTransport(TransportSWS, "ws.example.com"), Enabled: true,
 	}
 	childYandex := panelstore.Route{
 		ID: 8, Name: "route-yandex", ExitNodeID: exit.ID,
@@ -1085,7 +1089,7 @@ func TestRenderExitMultiWithRelayAndSaaSChildren(t *testing.T) {
 	if payload.Strategy != MultiStrategyBond || len(payload.Transports) != 2 {
 		t.Fatalf("multi payload = %+v", payload)
 	}
-	if payload.Transports[0].Type != TransportRawWS || payload.Transports[1].Type != "yandex" {
-		t.Fatalf("subflow types = %q/%q, want raw_ws/yandex", payload.Transports[0].Type, payload.Transports[1].Type)
+	if payload.Transports[0].Type != TransportSWS || payload.Transports[1].Type != "yandex" {
+		t.Fatalf("subflow types = %q/%q, want sws/yandex", payload.Transports[0].Type, payload.Transports[1].Type)
 	}
 }

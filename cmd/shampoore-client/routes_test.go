@@ -58,7 +58,7 @@ func TestRoutesOfDecodesEveryRoute(t *testing.T) {
 	if entries[0].Ref.Index != 1 || entries[1].Ref.Index != 2 {
 		t.Fatalf("indexes = %d/%d", entries[0].Ref.Index, entries[1].Ref.Index)
 	}
-	if entries[0].Type != "raw_ws" || entries[1].Type != "silo" {
+	if entries[0].Type != "sws" || entries[1].Type != "silo" {
 		t.Fatalf("types = %q/%q", entries[0].Type, entries[1].Type)
 	}
 	if entries[0].Engine == "" {
@@ -85,14 +85,14 @@ func TestResolveRouteRefSingleRouteWithoutIndex(t *testing.T) {
 	if err != nil {
 		t.Fatalf("resolveRouteRef: %v", err)
 	}
-	if settings.Type != "raw_ws" {
+	if settings.Type != "sws" {
 		t.Fatalf("type = %q", settings.Type)
 	}
 }
 
 func TestResolveRouteRefSingleRouteSubscription(t *testing.T) {
 	withStore(t)
-	link, err := normalizeRawSubscriptionJSON(`[{"name":"solo","type":"raw_ws","user_id":"alice",
+	link, err := normalizeRawSubscriptionJSON(`[{"name":"solo","type":"sws","user_id":"alice",
 		"exit_node_id":"2","encryption_password":"k",
 		"transport":{"server_url":"wss://example.test","room":"r","password":"p"}}]`)
 	if err != nil {
@@ -107,7 +107,7 @@ func TestResolveRouteRefSingleRouteSubscription(t *testing.T) {
 	if err != nil {
 		t.Fatalf("resolveRouteRef without an index: %v", err)
 	}
-	if settings.Type != "raw_ws" {
+	if settings.Type != "sws" {
 		t.Fatalf("type = %q", settings.Type)
 	}
 }
@@ -130,7 +130,7 @@ func TestCmdBundleComposesChosenRoutes(t *testing.T) {
 	if len(settings) != 2 {
 		t.Fatalf("configs = %d, want 2", len(settings))
 	}
-	if settings[0].Type != "raw_ws" || settings[1].Type != "silo" {
+	if settings[0].Type != "sws" || settings[1].Type != "silo" {
 		t.Fatalf("types = %q/%q", settings[0].Type, settings[1].Type)
 	}
 }
@@ -275,8 +275,8 @@ func TestTransportsList(t *testing.T) {
 			}
 		}
 	}
-	if !kinds["raw_ws"] {
-		t.Fatalf("raw_ws is missing from the list: %v", kinds)
+	if !kinds["sws"] {
+		t.Fatalf("sws is missing from the list: %v", kinds)
 	}
 }
 
@@ -344,7 +344,7 @@ func TestAddFromStdin(t *testing.T) {
 func TestUseAndDefaultSelection(t *testing.T) {
 	st := seedStore(t, "work")
 
-	link, err := normalizeRawSubscriptionJSON(`[{"name":"solo","type":"raw_ws","user_id":"a",
+	link, err := normalizeRawSubscriptionJSON(`[{"name":"solo","type":"sws","user_id":"a",
 		"exit_node_id":"1","encryption_password":"k",
 		"transport":{"server_url":"wss://e.test","room":"r","password":"p"}}]`)
 	if err != nil {

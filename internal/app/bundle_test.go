@@ -105,7 +105,7 @@ func TestDecodeBundleRejectsBrokenPayloads(t *testing.T) {
 		t.Fatal("an empty payload was accepted")
 	}
 
-	if _, err := DecodeBundle(URLScheme + "://?type=raw_ws"); err == nil {
+	if _, err := DecodeBundle(URLScheme + "://?type=sws"); err == nil {
 		t.Fatal("a legacy link was decoded as a bundle")
 	}
 }

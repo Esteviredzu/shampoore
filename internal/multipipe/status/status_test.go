@@ -8,12 +8,12 @@ import (
 
 func TestCleanNameStripsIndexPrefix(t *testing.T) {
 	cases := map[string]string{
-		"0-raw_ws":               "raw_ws",
+		"0-sws":                  "sws",
 		"12-transport_b_channel": "transport_b_channel",
-		"raw_ws":                 "raw_ws",
+		"sws":                    "sws",
 		"silo":                   "silo",
 		"0-":                     "0-",
-		"-raw_ws":                "-raw_ws",
+		"-sws":                   "-sws",
 		"a-b":                    "a-b",
 		"":                       "",
 	}
@@ -28,7 +28,7 @@ func TestCleanNameStripsIndexPrefix(t *testing.T) {
 }
 
 func TestLabelAndCanonicalRoundTrip(t *testing.T) {
-	kinds := []string{"raw_ws", "jellyfin", "livekit", "silo", "yandex_telemost_raw"}
+	kinds := []string{"sws", "jellyfin", "livekit", "silo", "yandex_telemost_raw"}
 	for i, kind := range kinds {
 		label := Label(i, kind)
 		if !strings.HasPrefix(label, fmt.Sprintf("%d-", i)) {
@@ -46,13 +46,13 @@ func TestLabelAndCanonicalRoundTrip(t *testing.T) {
 
 func TestCanonicalNeverInventsAName(t *testing.T) {
 	cases := map[string]string{
-		"0-raw_ws":  "raw_ws",
-		"raw_ws":    "raw_ws",
+		"0-sws":     "sws",
+		"sws":       "sws",
 		"silo":      "silo",
 		"ws":        "ws",
 		"livekit":   "livekit",
 		"0-":        "0-",
-		"-raw_ws":   "-raw_ws",
+		"-sws":      "-sws",
 		"a-b":       "a-b",
 		"0-9-silo":  "9-silo",
 		"":          "",
@@ -67,14 +67,14 @@ func TestCanonicalNeverInventsAName(t *testing.T) {
 }
 
 func TestDisplayNamesKeepsDistinctKinds(t *testing.T) {
-	got := DisplayNames([]string{"0-raw_ws", "1-silo", "2-livekit", "3-jellyfin"})
-	want := []string{"raw_ws", "silo", "livekit", "jellyfin"}
+	got := DisplayNames([]string{"0-sws", "1-silo", "2-livekit", "3-jellyfin"})
+	want := []string{"sws", "silo", "livekit", "jellyfin"}
 	if strings.Join(got, ",") != strings.Join(want, ",") {
 		t.Fatalf("DisplayNames = %v, want %v", got, want)
 	}
 
-	dup := DisplayNames([]string{"0-raw_ws", "1-raw_ws", "2-silo", "3-raw_ws"})
-	if dup[0] != "raw_ws" || dup[1] != "raw_ws#2" || dup[2] != "silo" || dup[3] != "raw_ws#3" {
+	dup := DisplayNames([]string{"0-sws", "1-sws", "2-silo", "3-sws"})
+	if dup[0] != "sws" || dup[1] != "sws#2" || dup[2] != "silo" || dup[3] != "sws#3" {
 		t.Fatalf("duplicate kinds = %v", dup)
 	}
 	for _, name := range dup {

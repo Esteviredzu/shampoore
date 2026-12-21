@@ -15,7 +15,7 @@ import (
 	_ "github.com/Esteviredzu/shampoore/internal/transport/all"
 	_ "github.com/Esteviredzu/shampoore/internal/transport/all/relay"
 
-	"github.com/Esteviredzu/shampoore/internal/transport/mimic"
+	"github.com/Esteviredzu/shampoore/internal/transport/engine/shttps/mimic"
 )
 
 func TestRelaySidecarsAreDeclaredByTransportPackage(t *testing.T) {
@@ -46,8 +46,8 @@ func TestRelayAssetHTTPGuardIsGeneric(t *testing.T) {
 	if assetType.HTTP != nil {
 		t.Fatal("zero RelayAsset must not carry an HTTP guard")
 	}
-	if assetType.ShapeEndpoint {
-		t.Fatal("zero RelayAsset must not advertise the shape endpoint")
+	if assetType.StripProxyHeaders {
+		t.Fatal("zero RelayAsset must not strip proxy headers")
 	}
 	d, ok := app.DescriptorFor("silo")
 	if !ok {
@@ -78,23 +78,26 @@ func TestRelayAssetHTTPGuardIsGeneric(t *testing.T) {
 	}
 }
 
-func TestRawWSRelayAdvertisesShapeEndpoint(t *testing.T) {
-	d, ok := app.DescriptorFor("raw_ws")
+func TestSWSRelayStripsTheProxyBanner(t *testing.T) {
+	d, ok := app.DescriptorFor("sws")
 	if !ok || d.Caps.Relay == nil {
-		t.Fatal("raw_ws must expose Relay capabilities")
+		t.Fatal("sws must expose Relay capabilities")
 	}
 	asset, err := d.Caps.Relay.RelayAsset(capability.RelayContext{
 		ServiceName: "relay-test",
-		Secrets:     map[string]string{"raw_ws_password": "secret"},
+		Secrets:     map[string]string{"sws_password": "secret"},
 	})
 	if err != nil {
 		t.Fatalf("relay asset: %v", err)
 	}
-	if !asset.ShapeEndpoint {
-		t.Fatal("raw_ws relay asset must advertise /ws-shape.json")
+	if !asset.StripProxyHeaders {
+		t.Fatal("sws relay asset must strip the reverse-proxy banner")
+	}
+	if asset.Upstream == "" {
+		t.Fatal("sws relay asset has no upstream")
 	}
 	if asset.HTTP != nil {
-		t.Fatalf("raw_ws must not install an HTTP guard: %+v", asset.HTTP)
+		t.Fatalf("sws must not install an HTTP guard: %+v", asset.HTTP)
 	}
 }
 
@@ -191,14 +194,14 @@ func TestMimicIsNotImportedByTheCompositionRoot(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(string(data), "transport/mimic") {
+	if strings.Contains(string(data), "engine/shttps/mimic") {
 		t.Fatal("the composition root must import profiles, never the mimic host")
 	}
 }
 
 func TestTelemetryLayersCarryTheirEngine(t *testing.T) {
 	want := map[string]string{
-		"raw_ws":              "sws",
+		"sws":                 "sws",
 		"jellyfin":            "shttps",
 		"silo":                "sobj",
 		"livekit_datachannel": "rtc",

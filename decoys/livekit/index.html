@@ -1,0 +1,115 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex,nofollow">
+<title>KakaoCalls — Enterprise Video Conferencing</title>
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<header class="topbar">
+  <a class="brand" href="/" aria-label="KakaoCalls home">
+    <span class="brand__mark" aria-hidden="true">
+      <svg viewBox="0 0 32 32" width="26" height="26" role="presentation">
+        <rect x="2" y="7" width="19" height="18" rx="5" fill="currentColor" opacity=".9"></rect>
+        <path d="M23 13.2l5.2-3a1.2 1.2 0 0 1 1.8 1v9.6a1.2 1.2 0 0 1-1.8 1l-5.2-3z" fill="currentColor" opacity=".55"></path>
+      </svg>
+    </span>
+    <span class="brand__name">KakaoCalls</span>
+  </a>
+  <nav class="topnav">
+    <a href="#product">Product</a>
+    <a href="#solutions">Solutions</a>
+    <a href="#security">Security</a>
+    <a href="#support">Support</a>
+  </nav>
+  <div class="topbar__actions">
+    <span class="pill">Enterprise</span>
+  </div>
+</header>
+
+<main>
+  <section class="hero">
+    <div class="hero__copy">
+      <p class="eyebrow">Enterprise video conferencing</p>
+      <h1>Meetings that stay inside your organisation.</h1>
+      <p class="lede">
+        KakaoCalls connects teams across offices, clients and remote sites with
+        end-to-end encrypted rooms, regional media relays and policy controls
+        managed from a single console.
+      </p>
+      <ul class="facts">
+        <li><strong>99.98%</strong><span>Regional media availability</span></li>
+        <li><strong>42</strong><span>Edge locations</span></li>
+        <li><strong>SOC 2</strong><span>Type II audited</span></li>
+      </ul>
+    </div>
+
+    <div class="card" id="join">
+      <div class="tabs" role="tablist">
+        <button class="tab is-active" type="button" role="tab" aria-selected="true" data-panel="meeting">Join a meeting</button>
+        <button class="tab" type="button" role="tab" aria-selected="false" data-panel="signin">Sign in</button>
+      </div>
+
+      <form class="form" id="join-form" data-panel="meeting" novalidate>
+        <label class="field">
+          <span>Meeting ID</span>
+          <input type="text" name="meeting" autocomplete="off" inputmode="numeric" placeholder="123 456 7890">
+        </label>
+        <label class="field">
+          <span>Access PIN</span>
+          <input type="password" name="pin" autocomplete="off" inputmode="numeric" placeholder="Required for scheduled rooms" maxlength="12">
+        </label>
+        <button class="primary" type="submit">Join meeting</button>
+      </form>
+
+      <form class="form is-hidden" id="signin-form" data-panel="signin" novalidate>
+        <label class="field">
+          <span>Work email</span>
+          <input type="email" name="email" autocomplete="username" placeholder="name@company.com">
+        </label>
+        <label class="field">
+          <span>Password</span>
+          <input type="password" name="password" autocomplete="current-password" placeholder="Password">
+        </label>
+        <button class="primary" type="submit">Sign in</button>
+      </form>
+
+      <p class="alert" id="form-error" role="alert" hidden>Invalid meeting ID or access credentials</p>
+
+      <p class="legal">
+        Access is limited to accounts provisioned by your organisation
+        administrator. Sessions are recorded only where policy requires it.
+      </p>
+    </div>
+  </section>
+
+  <section class="grid" id="product">
+    <article class="tile">
+      <h2>Rooms built for policy</h2>
+      <p>Per-room retention, watermarking and guest admission are enforced at the media edge, not in the client.</p>
+    </article>
+    <article class="tile" id="solutions">
+      <h2>Deploy on your network</h2>
+      <p>Regional relays keep media inside a chosen jurisdiction while the control plane stays centralised.</p>
+    </article>
+    <article class="tile" id="security">
+      <h2>Encrypted by default</h2>
+      <p>DTLS-SRTP for media, TLS 1.3 for signalling, short-lived join credentials and per-room TURN allocation limits.</p>
+    </article>
+  </section>
+</main>
+
+<footer class="footer" id="support">
+  <span>&copy; <span id="year">2026</span> KakaoCalls Inc.</span>
+  <nav>
+    <a href="#privacy">Privacy</a>
+    <a href="#terms">Terms</a>
+    <a href="#status">Status</a>
+  </nav>
+</footer>
+
+<script src="app.js"></script>
+</body>
+</html>

@@ -3,8 +3,9 @@ package jellyfin
 import (
 	"github.com/Esteviredzu/shampoore/internal/app"
 	"github.com/Esteviredzu/shampoore/internal/capability"
-	"github.com/Esteviredzu/shampoore/internal/transport/httpstream"
-	"github.com/Esteviredzu/shampoore/internal/transport/mimic"
+	"github.com/Esteviredzu/shampoore/internal/transport/engine/shttps"
+	"github.com/Esteviredzu/shampoore/internal/transport/engine/shttps/httpstream"
+	"github.com/Esteviredzu/shampoore/internal/transport/engine/shttps/mimic"
 )
 
 const (
@@ -15,13 +16,6 @@ const (
 )
 
 func init() {
-	if err := app.RegisterEngine(app.EngineDescriptor{
-		Kind:        "shttps",
-		DisplayName: "Secure HTTPS stream",
-		Description: "Long-lived HTTP request pair (downlink stream + uplink POST) mimicking web traffic",
-	}); err != nil {
-		panic(err)
-	}
 	if err := mimic.Register(spec()); err != nil {
 		panic(err)
 	}
@@ -32,7 +26,7 @@ func spec() mimic.Spec {
 		Kind:        "jellyfin",
 		DisplayName: "Jellyfin",
 		Description: "Jellyfin-shaped HTTP/2 media stream transport",
-		Engine:      "shttps",
+		Engine:      shttps.Kind,
 
 		SecretKey:   secretKey,
 		SecretField: "secret",

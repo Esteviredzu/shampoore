@@ -8,14 +8,74 @@
 имён транспортов**. Они работают только через `app.Descriptor`, `app.Capabilities`
 и поля `Descriptor.Fields`.
 
+Два уровня, которые нельзя смешивать:
+
+| Уровень | Что описывает | Где живёт |
+| :--- | :--- | :--- |
+| **Движок (engine)** | механику канала: framing, паддинг, батчинг, backpressure, реконнект, ротацию, восстановление потерянных кадров | `internal/transport/engine/<id>` + реализующий пакет (`httpstream`, `sws`, `meet`) |
+| **Транспорт** | профиль трафика (размеры, тайминги, `ws-shape`/`MimicProfile`), decoy-сайт, секреты, поля формы, линк-кодек | `internal/transport/<kind>` + `decoys/<kind>` |
+
+Движок никогда не знает, как выглядит конкретный сервис. Транспорт никогда не
+переписывает механику канала. Поэтому:
+
+- `shttps` / `Shampoore HTTPS` (`engine: "shttps"`) - механика пары
+  "долгий GET + серия POST"; профиль Jellyfin (пути, заголовки, Range-план,
+  `204`-ответ, паддинг POST) живёт в `internal/transport/jellyfin`, а
+  decoy-поведение - в стабах того же пакета.
+- `sws` / `Shampoore WebSocket` (`engine: "sws"`) - механика WebSocket:
+  кадры `SWFT`, паддинг, батчинг, ротация сессии. Профиль трафика
+  (`ws-shape.json`: размеры кадров, каденция, пиковый rate) и decoy-сайт
+  `decoys/sws` принадлежат транспорту `internal/transport/sws`.
+- `meet` (`engine: "meet"`) - механика конференц-медиа; два telemost-профиля
+  различаются только `Carrier` и `KCPDefaults`.
+
+Практическое следствие: если два транспорта делят канал, они делят движок, но
+**не** делят профиль трафика и **не** делят decoy-сайт. Менять размеры,
+тайминги и форму потока должен только тот транспорт, чей сайт с этим потоком
+соседствует.
+
+---
+
+## Карта протоколов
+
+Что именно едет по проводу на каждом уровне. Подробности - в README рядом с
+кодом.
+
+### Универсальные слои
+
+| Слой | Формат | Документ |
+| :--- | :--- | :--- |
+| Мультиплексор потоков | `TUN1`, заголовок 30 B, 9 типов кадров | [../multiplexing/README.md](../multiplexing/README.md) |
+| Шифрование | `SPV2` data + `SPV3` prelude, XChaCha20-Poly1305 | [../core/security/README.md](../core/security/README.md) |
+| Надёжная доставка | `RSB2` (свой) и KCP (`xtaci/kcp-go`) | [../core/reliability/README.md](../core/reliability/README.md) |
+| Агрегация каналов | `bond` (`BP01`) и `flowmux` (без своего формата) | [../multipipe/README.md](../multipipe/README.md) |
+
+### Движки и транспорты
+
+| kind | Движок | Свой формат доставки | Документ |
+| :--- | :--- | :--- | :--- |
+| `sws` | `sws` - Shampoore WebSocket | `SWFT` (12 B) в JSON-конверте; серверная половина - релей | [engine/sws/README.md](engine/sws/README.md) + [sws/README.md](sws/README.md) |
+| `jellyfin` | `shttps` - Shampoore HTTPS | `HST1` (52 B) | [jellyfin/README.md](jellyfin/README.md) |
+| `livekit_datachannel` | `rtc` - WebRTC datachannel | нет своего: SCTP `_reliable` | [livekit_datachannel/README.md](livekit_datachannel/README.md) |
+| `silo` | `sobj` - Secure object storage | записи `len u32 || payload` в объекте S3 | [silo/README.md](silo/README.md) |
+| `yandex` | `board` - Collaborative board | `RSB2` в `_attributes_.value` | [yandex/README.md](yandex/README.md) |
+| `yandex_telemost_raw` | `meet` - Conference media | pseudo-VP8 + KCP | [yandex_telemost_raw/README.md](yandex_telemost_raw/README.md) |
+| `yandex_telemost_squares` | `meet` | пиксельная сетка + KCP | [yandex_telemost_squares/README.md](yandex_telemost_squares/README.md) |
+| `multi` | - | `bond`/`flowmux` | [../multipipe/README.md](../multipipe/README.md) |
+
+Движок `shttps` (механика пары "долгий GET + POST") описан в
+[engine/shttps/README.md](engine/shttps/README.md); сам `jellyfin` - только
+профиль над ним. Движок `sws` (SWFT, конверт, релей) - в
+[engine/sws/README.md](engine/sws/README.md); профиль - в [sws/README.md](sws/README.md).
+
 ---
 
 ## 0. Быстрый путь: HTTPS-мимикрия
 
-Если ваш транспорт — это «HTTPS-трафик, который выглядит как чужой сервис»
+Если ваш транспорт - это "HTTPS-трафик, который выглядит как чужой сервис"
 (Jellyfin сегодня, Navidrome/Nextcloud завтра), вам **не** нужен собственный
 клиент, exit, multiuser-сервер, broker, sidecar и link codec. Всё это уже есть в
-`internal/transport/mimic`; профиль — это один `mimic.Spec`:
+`internal/transport/engine/shttps/mimic`; профиль - это один `mimic.Spec`:
 
 ```go
 // internal/transport/navidrome/register.go
@@ -26,8 +86,9 @@ import (
 
 	"github.com/Esteviredzu/shampoore/internal/app"
 	"github.com/Esteviredzu/shampoore/internal/logging"
-	"github.com/Esteviredzu/shampoore/internal/transport/httpstream"
-	"github.com/Esteviredzu/shampoore/internal/transport/mimic"
+	"github.com/Esteviredzu/shampoore/internal/transport/engine/shttps"
+	"github.com/Esteviredzu/shampoore/internal/transport/engine/shttps/httpstream"
+	"github.com/Esteviredzu/shampoore/internal/transport/engine/shttps/mimic"
 )
 
 //go:embed relay_compose.yml.tmpl
@@ -37,7 +98,7 @@ func init() {
 	if err := mimic.Register(mimic.Spec{
 		Kind:        "navidrome",
 		DisplayName: "Navidrome",
-		Engine:      "shttps",
+		Engine:      shttps.Kind,
 		SecretKey:   "navidrome_secret", // ключ в панели/relay
 		SecretField: "secret",           // ключ в transport JSON и ссылке
 		SecretLabel: "Navidrome Session Secret",
@@ -65,42 +126,73 @@ func init() {
 }
 ```
 
-Плюс одна blank-import строка в `internal/transport/all/all.go`. Всё остальное
-(подпись секретов, `shampoore://`, t64, relay-композа, sidecar-флаги, поля формы,
+Плюс регистрация в composition roots (см. "Шаг 2"). Всё остальное (подпись
+секретов, `shampoore://`, t64, relay-композа, sidecar-флаги, поля формы,
 multiuser, bond/flowmux) появляется само.
+
+Если профилю нужен свой decoy-сайт, положите файлы в `decoys/<kind>/`,
+добавьте каталог в `//go:embed` внутри `decoys/embed.go` и верните
+`decoys.Site("<kind>")` из `DefaultDecoy()` relay-провайдера (см. раздел
+"Decoy-сайт").
 
 Правила, которые стоит помнить:
 
 - `Kind` никогда не переименовывается: он в БД, ссылках и `t64`.
-- `SecretKey` — ключ в хранилище/panel/relay; `SecretField` — ключ в transport
+- `SecretKey` - ключ в хранилище/panel/relay; `SecretField` - ключ в transport
   JSON и ссылке. Они могут совпадать, но для совместимости со старыми
   конфигами `jellyfin` держит `jellyfin_secret` / `secret`.
 - `RelayUpstream` обязан быть `host:port` (из него выводится базовый порт
-  инстанса), а шаблон имени инстанса — в `RelayUpstreamPattern`.
+  инстанса), а шаблон имени инстанса - в `RelayUpstreamPattern`.
 - Ничего из `internal/app`, `panel`, `panelstore`, `routeplan`, `provisioner`
   править не нужно.
 
 ## 0.05. Движки: где лежит низкий уровень
 
-`internal/transport/engine/<id>` — дом низкоуровневого канала (`sws`,
-`shttps`, `sobj`, `rtc`, `board`, `meet`). Правила:
+`internal/transport/engine/<id>` - дом низкоуровневого канала. Каталог здесь
+есть только у движка с переиспользуемым кодом:
 
-- движок **не** регистрирует `app.Descriptor` и не попадает в
-  `internal/transport/all`;
+| каталог | движок | код |
+| :--- | :--- | :--- |
+| `engine/shttps` | `shttps` | `httpstream` (кадры HST1) + `mimic` (host профилей) |
+| `engine/sws` | `sws` | транспорт `SWFT` + `relay` (серверная половина) |
+| `engine/meet` | `meet` | конференц-медиа, KCP, сигнализация |
+
+Движки `sobj`, `board`, `rtc` - это метки канала для панели и статусов. Их
+канал используется одним транспортом, поэтому отдельного пакета нет: код
+живёт в `silo`, `yandex` и `livekit_datachannel` соответственно. Пустой
+каталог-заглушка в `engine/` запрещён: `TestEveryEngineHasAPackage` требует,
+чтобы любой каталог там был настоящим движком с кодом.
+
+Правила:
+
+- движок **не** регистрирует `app.Descriptor` (транспорт) и не попадает в
+  `internal/transport/all`; он регистрирует только `EngineDescriptor`
+  (`app.RegisterEngine`) - метку канала для панели и статусов;
 - метаданные движка объявляет транспорт через `Descriptor.Engine`, а сам
-  пакет `engine/<id>` — стабильная точка импорта его кода;
-- `TestEveryEngineHasAPackage` в `internal/architecture` держит соответствие
-  «зарегистрированный engine ↔ каталог», поэтому новый движок без пакета не
-  пройдёт сборку тестов.
+  пакет `engine/<id>` - стабильная точка импорта его кода.
 
-Готовый пример мультипрофильного движка — `engine/meet`: два telemost-транспорта
-различаются только `Carrier` и `KCPDefaults`, а signaling, KCP-обёртка,
-телеметрия и серверный `SingleSessionServer` живут в движке.
+Готовые примеры:
+
+- `engine/meet` - полноценный мультипрофильный движок: два telemost-транспорта
+  различаются только `Carrier` и `KCPDefaults`, а signaling, KCP-обёртка,
+  телеметрия и серверный `SingleSessionServer` живут в движке.
+- `engine/shttps` - движок HTTPS-мимикрии: импорт пакета регистрирует
+  дескриптор `shttps` / `Shampoore HTTPS (shttps)`, а `shttps.Kind` - строковая
+  константа, которой пользуются профили. Сам код пары запросов лежит в
+  `internal/transport/engine/shttps/httpstream`, host - в `engine/shttps/mimic`, профили - в `jellyfin`.
+- `engine/sws` - движок WebSocket (`sws` / `Shampoore WebSocket (sws)`):
+  транспорт `SWFT`, конверт, батчинг, паддинг, ротация и `relay` с комнатами
+  и hello. Профиль (дескриптор, `ws-shape.json`, decoy-сайт) - в
+  `internal/transport/sws`.
+
+Правило разделения: если ваш профиль меняет **размеры, тайминги или форму
+потока**, это транспорт, а не движок. Если он меняет **как именно байты едут
+по каналу** (framing, окно, восстановление потерь), это движок.
 
 ## 0.1. Мультиюзер-режим: ничего не пишите сами
 
-Если единица работы вашего транспорта — «одна сессия на активного
-пользователя» (`raw_ws`, `silo`, любой профиль `mimic`), не копируйте
+Если единица работы вашего транспорта - "одна сессия на активного
+пользователя" (`sws`, `silo`, любой профиль `mimic`), не копируйте
 reconcile-цикл. `internal/transport/muserserver` уже умеет:
 
 - подписку на `auth.UserRegistry` (старт/стоп/рестарт при смене ключа);
@@ -130,36 +222,62 @@ srv := muserserver.New(muserserver.Spec{
 }, logger)
 ```
 
-Исключение — WebRTC: у таких транспортов единица работы это комната с
+Исключение - WebRTC: у таких транспортов единица работы это комната с
 remote-участниками, поэтому `livekit` держит собственный `MultiServer`.
 
-## 1. Plug-and-Play: ровно два шага
+## 1. Plug-and-Play: пакет плюс composition roots
 
 ### Шаг 1. Создайте пакет
 
 ```
 internal/transport/my_transport/
-├── register.go        # init() + app.RegisterDescriptor
-├── transport.go       # реализация transport.Transport / transport.Pipe
-├── config.go          # JSON-конфиг и валидация
-├── url.go             # LinkCodec для shampoore://
-├── relay.go           # только если Caps.Relay != nil
-└── relay_compose.yml.tmpl
+|-- register.go        # init() + app.RegisterDescriptor (метаданные, поля, Caps)
+|-- build.go           # RegisterClientBuilders / RegisterServerBuilders
+|-- transport.go       # реализация transport.Transport / transport.Pipe
+|-- config.go          # JSON-конфиг и валидация
+|-- url.go             # LinkCodec для shampoore://
+|-- relay.go           # только если Caps.Relay != nil
+|-- sidecar.go         # только если нужен демон рядом с relay
+`-- relay_compose.yml.tmpl
 ```
 
 Пакет импортирует `internal/app`, `internal/capability`, `internal/transport`,
 `internal/logging`, `internal/auth` и, при необходимости,
-`internal/core/security`, `internal/multiplexing/tunnel`.
+`internal/core/security`, `internal/multiplexing/tunnel`. Если механика уже
+есть, импортируйте движок (`engine/shttps`, `engine/meet`) или готовый хост
+(`mimic`, `muserserver`), а не копируйте её.
 
-### Шаг 2. Добавьте blank-import в composition root
+### Шаг 2. Подключите транспорт в composition roots
 
-`internal/transport/all/all.go`:
+Сборка разделена по ролям, чтобы панель и relay не линковали реализации.
+Нужны до четырёх правок - по одной на роль, которую транспорт поддерживает:
 
 ```go
-import (
-    _ "github.com/Esteviredzu/shampoore/internal/transport/my_transport"
-)
+// internal/transport/all/metadata/metadata.go - дескрипторы (панель, CLI, mobile)
+import _ "github.com/Esteviredzu/shampoore/internal/transport/my_transport"
+
+// internal/transport/all/client/client.go - клиентские билдеры
+import "github.com/Esteviredzu/shampoore/internal/transport/my_transport"
+func init() { my_transport.RegisterClientBuilders() }
+
+// internal/transport/all/server/server.go - серверные билдеры (exit)
+import "github.com/Esteviredzu/shampoore/internal/transport/my_transport"
+func init() { my_transport.RegisterServerBuilders() }
+
+// internal/transport/all/relay/relay.go - sidecar-демоны relay (если есть)
+import "github.com/Esteviredzu/shampoore/internal/transport/my_transport"
+func init() { my_transport.RegisterRelaySidecars() }
 ```
+
+`internal/transport/all/all.go` (оба набора сразу) импортирует `all/client` и
+`all/server` и используется только тестами; blank-import туда ничего не
+добавляет.
+
+Почему билдеры, а не `Descriptor.Build`: реестр `app.RegisterBuilder(kind, role,
+fn)` позволяет линкеру выбросить реализацию из бинаря, которому она не нужна.
+`Descriptor.Build` остаётся escape hatch для тестов и внешних плагинов; у
+in-tree транспортов он **всегда** `nil`, а `TestRegisteredDescriptorsHaveConsistentCapabilities`
+требует зарегистрированный билдер для обеих ролей.
 
 После этого:
 
@@ -291,16 +409,17 @@ type Descriptor struct {
     ChannelKey func(raw json.RawMessage) string
 
     Defaults Values
-    Build    Builder
 
     Aliases      []string
     DefaultRelay bool
 
     // Legacy fields, kept for compatibility; prefer Caps.
-    BuildSubscriptionConfig RouteConfigBuilder
-    BuildServerConfig       RouteConfigBuilder
-    RelayUpstream           string
-    RelaySecrets            []string
+    RelayUpstream string
+    RelaySecrets  []string
+
+    // Build is an escape hatch for tests and external plugins. In-tree
+    // transports leave it nil and register a per-role builder instead.
+    Build Builder
 }
 ```
 
@@ -311,16 +430,18 @@ type Descriptor struct {
 - `panelstore.Route.TransportType`;
 - `transports[].type` в `multi`.
 
-`Build` вызывается на клиенте и на Exit с ролью `"client"` или `"server"`.
-Не хардкодьте роль по имени транспорта - используйте аргумент `role`.
+Сборка вызывается на клиенте и на Exit с ролью `"client"` или `"server"`. Не
+хардкодьте роль по имени транспорта - используйте аргумент `role`. В in-tree
+транспортах сборку регистрирует `RegisterClientBuilders`/`RegisterServerBuilders`
+через `app.RegisterBuilder`, а не поле `Build` (см. "Шаг 2").
 
 Ключевые хуки, которые легко пропустить:
 
 - `DomainField` обязателен для транспорта с `Caps.Relay`: панель и `routeplan`
-  берут из него домен маршрута и без него падают с «has no domain».
+  берут из него домен маршрута и без него падают с "has no domain".
 - `FinalizeRoute` вызывается и для клиента, и для Exit (персональные
-  room/namespace/схема). `NormalizeRouteTransport` — только при сохранении
-  маршрута. `ClientTransport` — только при выдаче ссылки/`t64`.
+  room/namespace/схема). `NormalizeRouteTransport` - только при сохранении
+  маршрута. `ClientTransport` - только при выдаче ссылки/`t64`.
 - `ChannelKey` нужен транспортам, где несколько subflow могут попасть в один
   внешний канал (конференция, доска, бакет): `panelstore` отвергает дубликаты.
 
@@ -410,6 +531,39 @@ type RelayProvider interface {
   (`provisioner` падает, если хотя бы одного нет).
 - `SupportsDecoy()` - можно ли включить сайт-приманку (`Caddy`).
 
+#### Decoy-сайт: отдельный модуль, а не часть движка
+
+Сайт-приманка принадлежит транспорту, потому что он задаёт профиль трафика:
+decoy-фид должен рисовать тот же поток, что и туннель. Ядро ничего не знает ни
+об одном сайте; провижинер просто копирует файлы.
+
+1. Положите статику в `decoys/<kind>/` (`index.html` + ассеты). Никаких
+   `README.md`, `ws-shape.json` и метаданных репозитория: каталог монтируется в
+   веб-корень как есть, и всё, что в нём лежит, публично.
+2. Добавьте каталог в `//go:embed` в `decoys/embed.go`:
+   `//go:embed all:livekit all:sws all:<kind>`.
+3. Реализуйте `capability.DecoyProvider` на relay-провайдере:
+
+```go
+func (relayProvider) DefaultDecoy() fs.FS { return decoys.Site("my_transport") }
+```
+
+4. Отдайте в маршруте необязательное поле с `Role: app.RoleDecoyRepo`. Если
+   админ задал свой репозиторий, `provisioner.decoyFiles` скачает его вместо
+   встроенного сайта; пустой репозиторий = встроенный сайт.
+
+Что происходит дальше: `provisioner.builtinDecoyFiles` обходит `fs.FS` и
+кладёт файлы в `decoy/<service>/`, Caddy монтирует каталог, а relay (если
+транспорт использует `internal/transport/engine/sws/relay`) отдаёт их на любой неизвестный путь.
+Сайт не должен обращаться к внутренним файлам профиля: он рисует поток
+`/ws/stream` и не скачивает `ws-shape.json` (этот путь отдаётся как обычный
+404).
+
+Профиль трафика живёт рядом с сайтом и туннелем, а не в движке: для `sws` это
+`internal/transport/engine/sws/ws-shape.json` (размеры кадров, паддинг, каденция, rate), для
+`shttps` - `httpstream.MimicProfile` в пакете профиля (пути, заголовки, Range,
+пады, тайминги). Движок обязан соблюдать любой профиль, но не выбирать его.
+
 `RelayAsset`:
 
 ```go
@@ -489,7 +643,7 @@ Node-agent вызывает `PatchUsers` каждые 2 секунды, поэт
 
 #### Обязательные подсистемы: `SecurePipe`, `idle`, `stealth`
 
-Это не `Caps`, но транспорт обязан их соблюдать, иначе он «тихо» не работает.
+Это не `Caps`, но транспорт обязан их соблюдать, иначе он "тихо" не работает.
 
 **`SecurePipe` / SPV3.** Транспорт шифрует канал ровно один раз:
 
@@ -533,7 +687,7 @@ dialer := sess.WSDialer(stealth.WSOptions{HandshakeTimeout: 10 * time.Second})
 tr := sess.SDKTransport(base, stealth.SDKTransportOptions{UserAgent: sess.Meta().UserAgent})
 ```
 
-Для серверных HTTP-фасадов (active probing) — `stealth.NewServerGuard`:
+Для серверных HTTP-фасадов (active probing) - `stealth.NewServerGuard`:
 decoy HTML/JSON, `ETag`/`Last-Modified`, allow-list upgrade-путей.
 
 #### `Caps.Link` - `shampoore://`
@@ -661,7 +815,7 @@ const (
 Схема:
 
 ```
-Клиент → Relay (ваш сервис) → Exit (shampoore-server) → Интернет
+Клиент -> Relay (ваш сервис) -> Exit (shampoore-server) -> Интернет
 ```
 
 В этом варианте транспорт имеет `Caps.Relay`, поэтому панель требует Relay.
@@ -670,10 +824,10 @@ const (
 
 Поля `app.Field` определяют, что видит оператор в форме маршрута:
 
-- без флагов — основные поля, которые видны сразу (обычно домен/URL и автогенерируемые секреты);
-- `Advanced: true` — убираются под спойлер «Расширенные параметры» (тюнинг, тайминги, пути);
-- `Internal: true` — полностью скрыты: панель управляет ими сама (`user_id`, `multiuser`), в `/api/templates` они не попадают;
-- `Default` — значение, которым заполняется только что созданный транспорт (например `room: "tunnel-1"`); уже сохранённые маршруты не переписываются.
+- без флагов - основные поля, которые видны сразу (обычно домен/URL и автогенерируемые секреты);
+- `Advanced: true` - убираются под спойлер "Расширенные параметры" (тюнинг, тайминги, пути);
+- `Internal: true` - полностью скрыты: панель управляет ими сама (`user_id`, `multiuser`), в `/api/templates` они не попадают;
+- `Default` - значение, которым заполняется только что созданный транспорт (например `room: "tunnel-1"`); уже сохранённые маршруты не переписываются.
 
 
 ### 3.2. Конфиг и дескриптор
@@ -712,15 +866,21 @@ func init() {
         DecodeURL: decodeURL,
         EncodeURL: encodeURL,
         Validate:  validate,
-        Build:     build,
 
-        BuildSubscriptionConfig: buildClientConfig,
-        BuildServerConfig:       buildServerConfig,
-        RelayUpstream:           "my-relay:9000",
-        RelaySecrets:            []string{"my_secret"},
+        RelayUpstream: "my-relay:9000",
+        RelaySecrets:  []string{"my_secret"},
     }); err != nil {
         panic(err)
     }
+}
+
+// build.go - сборка регистрируется по роли, а не через Descriptor.Build.
+func RegisterClientBuilders() {
+    app.MustRegisterBuilder("my_relay_transport", app.RoleClient, build)
+}
+
+func RegisterServerBuilders() {
+    app.MustRegisterBuilder("my_relay_transport", app.RoleServer, build)
 }
 ```
 
@@ -836,7 +996,7 @@ func build(ctx context.Context, s *app.Settings, role string,
 ```
 
 Для транспорта с отдельными комнатами на пользователя можно реализовать
-собственный `SessionServer` (как `raw_ws`) и поддержать `AggregableSession`.
+собственный `SessionServer` (как `sws`) и поддержать `AggregableSession`.
 
 ---
 
@@ -845,7 +1005,7 @@ func build(ctx context.Context, s *app.Settings, role string,
 Схема:
 
 ```
-Клиент → Внешний сервис ← Exit
+Клиент -> Внешний сервис <- Exit
 ```
 
 В этом варианте:
@@ -874,11 +1034,16 @@ func init() {
         DecodeURL: decodeURL,
         EncodeURL: encodeURL,
         Validate:  validate,
-        Build:     build,
-
-        BuildSubscriptionConfig: buildClientConfig,
-        BuildServerConfig:       buildServerConfig,
     })
+}
+
+// build.go - та же сигнатура Builder для обеих ролей.
+func RegisterClientBuilders() {
+    app.MustRegisterBuilder("my_saas_transport", app.RoleClient, build)
+}
+
+func RegisterServerBuilders() {
+    app.MustRegisterBuilder("my_saas_transport", app.RoleServer, build)
 }
 ```
 
@@ -978,7 +1143,7 @@ go vet ./...
 go test -count=1 ./internal/transport/... ./internal/architecture ./internal/app \
   ./internal/panelstore ./internal/panelstore/apppolicy \
   ./internal/routeplan ./internal/provisioner ./panel
-# bond/flowmux тесты долгие — всегда с увеличенным таймаутом:
+# bond/flowmux тесты долгие - всегда с увеличенным таймаутом:
 go test -timeout 180s -count=1 ./internal/multipipe/...
 # если менялся клиент/мобильный слой:
 PATH="$HOME/go/bin:$PATH" ./build_aar.sh
@@ -1005,20 +1170,27 @@ python3 -m json.tool panel/static/locales/ru.json > /dev/null
      (если есть `Caps.Client`);
    - `supports_relay` соответствует наличию `Caps.Relay`;
    - поля `Advanced`/`Options`/`Internal` отрисовались верно;
-   - изменения маршрута помечают Exit/Relay баннером «Требуется деплой» —
+   - изменения маршрута помечают Exit/Relay баннером "Требуется деплой" -
      деплой запускается кнопкой, а не автоматически.
 5. **Relay (если есть `Caps.Relay`)**
    - `RelayUpstream()` содержит порт, `RelaySecrets()` реально есть в секретах
      ноды, `RelayPortSpan`/`RelaySignalPortIndex` не пересекаются между
      инстансами;
-   - если нужен sidecar — объявлен через `RelaySidecars()` и `-h`
+   - если нужен sidecar - объявлен через `RelaySidecars()` и `-h`
      `shampoore-relay` показывает его флаги.
-6. **Архитектура**
+6. **Decoy-сайт (если `SupportsDecoy()`)**
+   - `decoys/<kind>/` содержит `index.html` и ассеты, но не `README.md`
+     и не внутренний профиль (`ws-shape.json`);
+   - `DefaultDecoy()` возвращает `decoys.Site("<kind>")`, каталог добавлен в
+     `//go:embed` в `decoys/embed.go`;
+   - страница читает поток и не скачивает служебный профиль.
+7. **Архитектура**
    - в `panel/`, `panelstore/`, `routeplan/`, `provisioner/`, `cmd/`, `mobile/`
      и фронтенде нет literals вашего `Kind`;
    - `internal/architecture` проходит: concrete-импортов нет, composition root
      содержит `register.go` вашего пакета, в non-transport коде нет
-     vendor-специфичных слов (`minio`/`jellyfin`/`livekit`).
+     vendor-специфичных слов (`minio`/`jellyfin`/`livekit`);
+   - профиль трафика и сайт лежат в транспорте, а не в движке.
 
 Если всё зелёное - транспорт готов: панель, провижинер и `multi` уже умеют с
 ним работать без единой правки в их коде.

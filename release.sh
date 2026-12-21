@@ -265,7 +265,9 @@ fi
 
 print_banner
 
+for d in /usr/local/go/bin "$HOME/.local/go/bin" "$HOME/go/bin"; do [ -d "$d" ] && case ":$PATH:" in *":$d:"*) ;; *) export PATH="$PATH:$d" ;; esac; done
 command -v go  >/dev/null || die "go is required"
+gb="$(go env GOPATH 2>/dev/null)/bin"; [ -d "$gb" ] && case ":$PATH:" in *":$gb:"*) ;; *) export PATH="$PATH:$gb" ;; esac
 command -v tar >/dev/null || die "tar is required"
 [ -f go.mod ] || die "run from repo root (go.mod not found)"
 [ -f deploy/systemd/install.sh ]        || die "deploy/systemd/install.sh is missing"
@@ -365,6 +367,7 @@ cp -p deploy/systemd/uninstall.sh "$DIST/uninstall.sh"
 chmod +x "$DIST/install.sh" "$DIST/uninstall.sh"
 
 AAR_BUILT=0
+if [ -z "${ANDROID_NDK_HOME:-}" ]; then for d in "${ANDROID_HOME:-}" "${ANDROID_SDK_ROOT:-}" "$HOME/Android/Sdk" "$HOME/Android/sdk" "$HOME/android-sdk" /opt/android-sdk /usr/lib/android-sdk; do [ -n "$d" ] && [ -d "$d/ndk" ] || continue; nl="$(ls -1 "$d/ndk" 2>/dev/null | sort -V | tail -n1 || true)"; [ -n "$nl" ] && export ANDROID_HOME="$d" ANDROID_NDK_HOME="$d/ndk/$nl" && break; done; fi
 if [ -z "${ANDROID_HOME:-}" ] && [ -z "${ANDROID_SDK_ROOT:-}" ]; then
     for d in "$HOME/Android/Sdk" "$HOME/Android/sdk" "$HOME/android-sdk" "/opt/android-sdk" "/usr/lib/android-sdk"; do
         if [ -d "$d/cmdline-tools" ] || [ -d "$d/platform-tools" ]; then

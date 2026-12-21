@@ -97,8 +97,6 @@ func (s *Session) WSHeaders(rawURL string, extra http.Header) http.Header {
 		h.Set("Sec-CH-UA-Mobile", meta.SecCHUAMobile)
 		h.Set("Sec-CH-UA-Platform", meta.SecCHUAPlatform)
 	}
-	h.Set("Cache-Control", "no-cache")
-	h.Set("Pragma", "no-cache")
 	h.Set("Sec-Fetch-Site", "same-origin")
 	h.Set("Sec-Fetch-Mode", "websocket")
 	h.Set("Sec-Fetch-Dest", "websocket")

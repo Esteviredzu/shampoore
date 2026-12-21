@@ -23,7 +23,7 @@ func newPolicyStore(t *testing.T) *panelstore.Store {
 	return store
 }
 
-func rawWSRoute(domain string) []byte {
+func swsRoute(domain string) []byte {
 	return []byte(`{"server_url":"wss://` + domain + `","room":"room-1"}`)
 }
 
@@ -49,15 +49,15 @@ func TestPolicyStrictRelayBinding(t *testing.T) {
 	relay, exit := policyNodes(t, store)
 
 	if _, err := store.CreateRoute(ctx, panelstore.Route{
-		Name: "raw-no-relay", ExitNodeID: exit.ID, TransportType: "raw_ws", Enabled: true,
+		Name: "raw-no-relay", ExitNodeID: exit.ID, TransportType: "sws", Enabled: true,
 	}); !errors.Is(err, panelstore.ErrInvalid) {
-		t.Fatalf("raw_ws without relay error = %v, want invalid", err)
+		t.Fatalf("sws without relay error = %v, want invalid", err)
 	}
 	if _, err := store.CreateRoute(ctx, panelstore.Route{
-		Name: "raw-ok", RelayNodeID: relay.ID, ExitNodeID: exit.ID, TransportType: "raw_ws",
-		Transport: rawWSRoute("ws.example.com"), Enabled: true,
+		Name: "raw-ok", RelayNodeID: relay.ID, ExitNodeID: exit.ID, TransportType: "sws",
+		Transport: swsRoute("ws.example.com"), Enabled: true,
 	}); err != nil {
-		t.Fatalf("raw_ws with relay: %v", err)
+		t.Fatalf("sws with relay: %v", err)
 	}
 	if _, err := store.CreateRoute(ctx, panelstore.Route{
 		Name: "yandex-with-relay", RelayNodeID: relay.ID, ExitNodeID: exit.ID, TransportType: "yandex",
@@ -91,7 +91,7 @@ func TestDeletingRelayRemovesMultiStandaloneRoute(t *testing.T) {
 		Name: "multi-relay-delete", ExitNodeID: exit.ID, TransportType: "multi",
 		MultiStrategy: "bond", Enabled: true,
 		Transports: []panelstore.RouteSubflow{
-			{Type: "raw_ws", RelayNodeID: relay.ID, Transport: rawWSRoute("ws.example.com")},
+			{Type: "sws", RelayNodeID: relay.ID, Transport: swsRoute("ws.example.com")},
 			{Type: "yandex", Transport: []byte(`{"hash":"0123456789abcdef0123456789abcdef"}`)},
 		},
 	})

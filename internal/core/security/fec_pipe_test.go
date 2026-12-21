@@ -15,6 +15,8 @@ type testPipe struct {
 	recvCh   chan []byte
 	sent     [][]byte
 	received int
+
+	onSend func([]byte)
 }
 
 func newTestPipe() *testPipe {
@@ -28,7 +30,11 @@ func (p *testPipe) SendMessage(_ context.Context, data []byte, _ string) error {
 	copied := append([]byte(nil), data...)
 	p.mu.Lock()
 	p.sent = append(p.sent, copied)
+	hook := p.onSend
 	p.mu.Unlock()
+	if hook != nil {
+		hook(copied)
+	}
 	return nil
 }
 

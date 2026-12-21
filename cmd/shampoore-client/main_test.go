@@ -16,7 +16,7 @@ import (
 const testSubscriptionJSON = `[
   {
     "name": "raw-relay",
-    "type": "raw_ws",
+    "type": "sws",
     "user_id": "alice",
     "exit_node_id": "2",
     "encryption_password": "alice-key",

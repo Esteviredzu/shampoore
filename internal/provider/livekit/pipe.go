@@ -68,7 +68,7 @@ func currentPublishFunc() func(*lksdk.LocalParticipant, []byte, ...lksdk.DataPub
 }
 
 var (
-	heartbeatPayload = []byte("LKHB\x00\x01\x02\x03")
+	heartbeatPayload = []byte(`{"t":"presence"}`)
 
 	pipeHeartbeatInterval = 3 * time.Second
 	pipeHeartbeatTimeout  = 20 * time.Second
@@ -81,19 +81,19 @@ var (
 	deepIdleHeartbeatInterval = 60 * time.Second
 )
 
+func isHeartbeatPayload(data []byte) bool {
+	if bytes.HasPrefix(data, []byte(`{"t":"presence"`)) {
+		return true
+	}
+	return bytes.HasPrefix(data, []byte("LKHB"))
+}
+
 type outboundItem struct {
 	data      []byte
 	heartbeat bool
 
 	warm bool
 	gen  uint64
-}
-
-func isHeartbeatPayload(data []byte) bool {
-	if bytes.HasPrefix(data, []byte("LKHB")) {
-		return true
-	}
-	return len(data) == len(heartbeatPayload) && bytes.Equal(data, heartbeatPayload)
 }
 
 type Pipe struct {
@@ -679,6 +679,13 @@ func (p *Pipe) roomIsConnected() bool {
 	return fn()
 }
 
+func (p *Pipe) publishBudget() time.Duration {
+	if p.GetRemoteID() == "" {
+		return noPeerPublishBudget
+	}
+	return publishRetryWindow
+}
+
 func retryablePublishError(err error) bool {
 	if err == nil {
 		return false
@@ -817,13 +824,7 @@ func (p *Pipe) publishItem(ctx context.Context, item outboundItem) {
 	}
 	payload := item.data
 
-	remotePresent := p.peerPresent.Load()
-	budget := publishRetryWindow
-	if !remotePresent || p.GetRemoteID() == "" {
-		budget = noPeerPublishBudget
-	}
-
-	deadline := time.Now().Add(budget)
+	deadline := time.Now().Add(p.publishBudget())
 	delay := publishRetryBackoff
 	for {
 		p.localMu.RLock()

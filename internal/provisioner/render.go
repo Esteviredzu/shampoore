@@ -35,7 +35,7 @@ type relaySite struct {
 	Upstream string
 	Domains  []string
 
-	ShapeEndpoint bool
+	StripProxyHeaders bool
 
 	Guard *capability.RelayHTTPGuard
 }
@@ -152,8 +152,8 @@ func RenderRelayPlan(node panelstore.Node, opts RenderOptions) (RenderResult, er
 			data.Sites = append(data.Sites, relaySite{Upstream: upstream})
 		}
 		data.Sites[idx].Domains = append(data.Sites[idx].Domains, instance.Domain)
-		if asset.ShapeEndpoint {
-			data.Sites[idx].ShapeEndpoint = true
+		if asset.StripProxyHeaders {
+			data.Sites[idx].StripProxyHeaders = true
 		}
 		if asset.HTTP != nil {
 			data.Sites[idx].Guard = asset.HTTP
