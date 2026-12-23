@@ -11,6 +11,7 @@ import (
 	"github.com/Esteviredzu/shampoore/internal/auth"
 	"github.com/Esteviredzu/shampoore/internal/logging"
 	"github.com/Esteviredzu/shampoore/internal/multiplexing/tunnel"
+	"github.com/Esteviredzu/shampoore/internal/provider/s3"
 	"github.com/Esteviredzu/shampoore/internal/transport"
 	"github.com/Esteviredzu/shampoore/internal/transport/muserserver"
 )
@@ -20,7 +21,7 @@ func newMultiServer(
 	logger logging.ContextLogger,
 	registry *auth.UserRegistry,
 	password string,
-	store objectStore,
+	store s3.Store,
 	eff app.Values,
 ) *muserserver.Server {
 

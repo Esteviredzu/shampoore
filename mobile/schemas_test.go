@@ -46,6 +46,7 @@ func TestGetTransportSchemasCarriesEngineAndDomain(t *testing.T) {
 		{"sws", "sws", "server_url", "wss"},
 		{"jellyfin", "shttps", "url", "https"},
 		{"silo", "sobj", "endpoint", "https"},
+		{"vks3", "sobj", "endpoint", "https"},
 		{"livekit_datachannel", "rtc", "signal_url", "https"},
 	}
 	for _, c := range cases {

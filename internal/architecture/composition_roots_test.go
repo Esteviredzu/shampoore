@@ -54,11 +54,13 @@ func TestMetadataBinariesDropBuildImplementations(t *testing.T) {
 			"httpstream.(*Handler)",
 			"muserserver.BuildUserRegistry",
 			"transport/silo.NewPipe",
+			"transport/vks3.NewPipe",
 		},
 		"./cmd/shampoore-relay": {
 			"livekit/server-sdk-go/v2.(*RoomService)",
 			"muserserver.BuildUserRegistry",
 			"transport/silo.NewPipe",
+			"transport/vks3.NewPipe",
 		},
 	}
 	for dir, banned := range cmds {
@@ -73,7 +75,8 @@ func TestMetadataBinariesDropBuildImplementations(t *testing.T) {
 
 func TestClientAndServerBinariesKeepTheirOwnImplementations(t *testing.T) {
 	clientSyms := buildSymbols(t, "./cmd/shampoore-client")
-	for _, want := range []string{"provider/livekit.NewProvider", "transport/silo.NewPipe"} {
+
+	for _, want := range []string{"provider/livekit.NewProvider", "transport/silo.NewPipe", "transport/vks3.newPipeWithStore"} {
 		if !hasCodeSymbol(clientSyms, want) {
 			t.Errorf("client binary is missing %s", want)
 		}

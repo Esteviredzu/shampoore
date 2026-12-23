@@ -6,18 +6,13 @@ import (
 	"strings"
 
 	"github.com/Esteviredzu/shampoore/internal/auth"
+	"github.com/Esteviredzu/shampoore/internal/provider/s3"
 )
 
 const (
-	maxAllowedFileSizeKB = 8192
+	maxAllowedFileSizeKB = s3.MaxAllowedFileSizeKB
 
 	kind = "silo"
-
-	minAllowedPollIntervalMs = 100
-
-	defaultPollIntervalMs = 250
-
-	maxPollIntervalMs = 1000
 )
 
 type Config struct {
@@ -41,19 +36,28 @@ type Config struct {
 	MaxFileSizeKB  int `json:"max_file_size_kb"`
 	FlushMs        int `json:"flush_ms"`
 	PollIntervalMs int `json:"poll_interval_ms"`
+
+	BatchWindowMs    int   `json:"batch_window_ms,omitempty"`
+	UploadWorkers    int   `json:"upload_workers,omitempty"`
+	FetchWorkers     int   `json:"fetch_workers,omitempty"`
+	FetchWindow      int   `json:"fetch_window,omitempty"`
+	DeleteBatch      int   `json:"delete_batch,omitempty"`
+	DeleteFlushMs    int   `json:"delete_flush_ms,omitempty"`
+	DeleteOnRead     *bool `json:"delete_on_read,omitempty"`
+	ObjectTTLSeconds int   `json:"object_ttl_s,omitempty"`
+	MaxBucketMB      int   `json:"max_bucket_mb,omitempty"`
+	SweepIntervalMs  int   `json:"sweep_interval_ms,omitempty"`
+	BundleMessages   *bool `json:"bundle_messages,omitempty"`
+
+	HeaderMode       string `json:"header_mode,omitempty"`
+	Region           string `json:"region,omitempty"`
+	BucketLookup     string `json:"bucket_lookup,omitempty"`
+	HTTP2            bool   `json:"http2,omitempty"`
+	RequestTimeoutMs int    `json:"request_timeout_ms,omitempty"`
 }
 
 func DefaultConfig() Config {
-	return Config{
-		Endpoint:       "s3.example.com",
-		Bucket:         "shampoore-tunnel",
-		UseSSL:         true,
-		TunnelID:       "default",
-		MinFileSizeKB:  256,
-		MaxFileSizeKB:  512,
-		FlushMs:        50,
-		PollIntervalMs: defaultPollIntervalMs,
-	}
+	return configFromEngine(s3.DefaultConfig())
 }
 
 func (c *Config) Validate() error {
@@ -77,20 +81,15 @@ func (c *Config) Validate() error {
 	if c.EncryptionPassword != "" && strings.TrimSpace(c.EncryptionPassword) == "" {
 		return errors.New("silo: encryption_password must not be blank")
 	}
-	if c.MinFileSizeKB <= 0 || c.MaxFileSizeKB < c.MinFileSizeKB {
-		return fmt.Errorf("silo: invalid file size bounds (min=%d KB, max=%d KB)", c.MinFileSizeKB, c.MaxFileSizeKB)
-	}
-	if c.MaxFileSizeKB > maxAllowedFileSizeKB {
-		return fmt.Errorf("silo: max_file_size_kb %d exceeds the %d KB limit", c.MaxFileSizeKB, maxAllowedFileSizeKB)
-	}
-	if c.FlushMs <= 0 {
-		c.FlushMs = 50
-	}
-	if c.PollIntervalMs <= 0 {
-		c.PollIntervalMs = defaultPollIntervalMs
-	} else if c.PollIntervalMs < minAllowedPollIntervalMs {
 
-		c.PollIntervalMs = minAllowedPollIntervalMs
+	engineCfg := engineConfig(c)
+	if err := engineCfg.ValidateWith(Profile()); err != nil {
+		return fmt.Errorf("silo: %v", strings.TrimPrefix(err.Error(), "silo: "))
 	}
+
+	c.MinFileSizeKB = engineCfg.MinFileSizeKB
+	c.MaxFileSizeKB = engineCfg.MaxFileSizeKB
+	c.FlushMs = engineCfg.FlushMs
+	c.PollIntervalMs = engineCfg.PollIntervalMs
 	return nil
 }

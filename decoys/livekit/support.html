@@ -1,0 +1,170 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex,nofollow">
+<title>Support — KakaoCalls</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+
+<header class="topbar">
+  <div class="wrap topbar__inner">
+    <a class="brand" href="index.html" aria-label="KakaoCalls home">
+      <svg class="brand__mark" viewBox="0 0 24 24" width="24" height="24" aria-hidden="true">
+        <rect class="bm__bg" width="24" height="24" rx="6"/>
+        <path class="bm__fg" d="M7 9.6A1.6 1.6 0 0 1 8.6 8h4.3A1.6 1.6 0 0 1 14.5 9.6v4.8a1.6 1.6 0 0 1-1.6 1.6H8.6A1.6 1.6 0 0 1 7 14.4V9.6Z"/>
+        <path class="bm__fg" d="M15.5 10.9l2.3-1.4a.7.7 0 0 1 1.1.6v4a.7.7 0 0 1-1.1.6l-2.3-1.4v-2.4Z"/>
+      </svg>
+      <span class="brand__name">KakaoCalls</span>
+    </a>
+    <nav class="topnav" aria-label="Primary">
+      <a href="docs.html">Docs</a>
+      <a href="status.html">Status</a>
+      <a href="support.html" aria-current="page">Support</a>
+    </nav>
+    <div class="topbar__actions">
+      <button class="btn btn--ghost btn--sm" type="button" data-open-signin>Sign in</button>
+      <a class="btn btn--primary btn--sm" href="index.html#join">Join meeting</a>
+    </div>
+  </div>
+</header>
+
+<main>
+  <div class="wrap support-page">
+
+    <div class="page-head">
+      <h1>Support</h1>
+      <p>Most issues have a quick answer below. If not, contact the helpdesk.</p>
+    </div>
+
+    <div class="support-grid">
+      <div class="support-card">
+        <h3>IT helpdesk</h3>
+        <p>For account, device and access issues. Mon–Fri, 08:00–18:00 CET.</p>
+        <a href="mailto:helpdesk@company.com">helpdesk@company.com</a>
+      </div>
+      <div class="support-card">
+        <h3>KakaoCalls support</h3>
+        <p>For platform issues, escalations and outages. 24/7 for Enterprise.</p>
+        <a href="mailto:support@kakaocalls.com">support@kakaocalls.com</a>
+      </div>
+      <div class="support-card">
+        <h3>Service status</h3>
+        <p>Live availability for media relays and the control plane.</p>
+        <a href="status.html">View status →</a>
+      </div>
+    </div>
+
+    <section class="faq">
+      <h2>Common questions</h2>
+
+      <details>
+        <summary>I don't have a meeting ID</summary>
+        <p>The meeting ID is in the calendar invitation. If you can't find it, ask the meeting host to resend the invite or share the ID directly. Meeting IDs are 10 digits, usually written as <code>123 456 7890</code>.</p>
+      </details>
+
+      <details>
+        <summary>I can't join — the PIN is rejected</summary>
+        <p>PINs are 6 digits and change for recurring meetings. If you're copying from an old invite, check whether the host has rotated the PIN. If the PIN is correct and the join still fails, the host may not have started the meeting yet.</p>
+      </details>
+
+      <details>
+        <summary>My audio isn't working</summary>
+        <p>Check that your browser has microphone permission for kakaocalls.com. In Chrome: Settings → Privacy and security → Site settings → Microphone. On macOS, also check System Settings → Privacy & Security → Microphone.</p>
+      </details>
+
+      <details>
+        <summary>I need an account</summary>
+        <p>Accounts are provisioned by IT through Okta. Ask your manager to add you to the <code>kakaocalls</code> group, or contact <a href="mailto:helpdesk@company.com">helpdesk@company.com</a>. Guests don't need an account — use the meeting ID and PIN.</p>
+      </details>
+
+      <details>
+        <summary>The host hasn't started the meeting</summary>
+        <p>If you join before the host, you'll be held in the lobby until they arrive. If the host is late, the meeting ID remains valid for 15 minutes after the scheduled start time, then expires.</p>
+      </details>
+
+      <details>
+        <summary>Can I record a meeting?</summary>
+        <p>Recording is controlled by the room policy. If recording is enabled, all participants see a consent prompt before it starts. Recordings are retained for 90 days and can be exported by the host from the admin console.</p>
+      </details>
+
+      <details>
+        <summary>Which regions is media relayed through?</summary>
+        <p>This deployment pins media to <code>eu-central-1</code> (Frankfurt). Signalling is global, but no media leaves the EU. See <a href="status.html">status</a> for per-relay availability.</p>
+      </details>
+
+    </section>
+
+  </div>
+</main>
+
+<footer class="footer">
+  <div class="wrap">
+    <div class="footer__grid">
+      <div class="footer__brand">
+        <a class="brand" href="index.html" aria-label="KakaoCalls home">
+          <svg class="brand__mark" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true">
+            <rect class="bm__bg" width="24" height="24" rx="6"/>
+            <path class="bm__fg" d="M7 9.6A1.6 1.6 0 0 1 8.6 8h4.3A1.6 1.6 0 0 1 14.5 9.6v4.8a1.6 1.6 0 0 1-1.6 1.6H8.6A1.6 1.6 0 0 1 7 14.4V9.6Z"/>
+            <path class="bm__fg" d="M15.5 10.9l2.3-1.4a.7.7 0 0 1 1.1.6v4a.7.7 0 0 1-1.1.6l-2.3-1.4v-2.4Z"/>
+          </svg>
+          <span class="brand__name">KakaoCalls</span>
+        </a>
+        <p>v4.2.1 · eu-central-1 · 500 seats · Managed by IT</p>
+      </div>
+      <div class="fcol">
+        <h4>Product</h4>
+        <a href="docs.html">Docs</a>
+        <a href="status.html">Status</a>
+        <a href="support.html">Support</a>
+      </div>
+      <div class="fcol">
+        <h4>Company</h4>
+        <a href="#">About</a>
+        <a href="#">Careers</a>
+        <a href="#">Contact</a>
+      </div>
+      <div class="fcol">
+        <h4>Legal</h4>
+        <a href="#">Privacy</a>
+        <a href="#">Terms</a>
+        <a href="#">Acceptable use</a>
+      </div>
+    </div>
+    <div class="footer__bottom">
+      <span>&copy; <span id="year">2026</span> KakaoCalls Inc.</span>
+      <span>Global · EN</span>
+    </div>
+  </div>
+</footer>
+
+<div class="modal" id="signin-modal" hidden>
+  <div class="modal__backdrop" data-close></div>
+  <div class="modal__dialog" role="dialog" aria-modal="true" aria-labelledby="signin-title">
+    <div class="modal__head">
+      <h2 id="signin-title">Sign in</h2>
+      <button class="modal__close" type="button" data-close aria-label="Close">
+        <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true"><path d="M3.5 3.5l9 9M12.5 3.5l-9 9"/></svg>
+      </button>
+    </div>
+    <p class="modal__lede">For account holders and administrators. Guests can join with a meeting ID.</p>
+    <form id="signin-form" class="form" novalidate>
+      <label class="field"><span>Work email</span><input type="email" name="email" autocomplete="username" placeholder="name@company.com"></label>
+      <label class="field"><span>Password</span><input type="password" name="password" autocomplete="current-password" placeholder="••••••••"></label>
+      <button class="btn btn--primary btn--full" type="submit"><span class="spinner" aria-hidden="true"></span><span class="btn-label">Sign in</span></button>
+    </form>
+    <div class="alert" id="signin-error" hidden role="alert">
+      <p id="signin-error-text"></p>
+      <p class="alert__ref" id="signin-error-ref"></p>
+    </div>
+  </div>
+</div>
+
+<script src="app.js"></script>
+</body>
+</html>

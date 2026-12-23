@@ -57,7 +57,8 @@
 | `sws` | `sws` - Shampoore WebSocket | `SWFT` (12 B) в JSON-конверте; серверная половина - релей | [engine/sws/README.md](engine/sws/README.md) + [sws/README.md](sws/README.md) |
 | `jellyfin` | `shttps` - Shampoore HTTPS | `HST1` (52 B) | [jellyfin/README.md](jellyfin/README.md) |
 | `livekit_datachannel` | `rtc` - WebRTC datachannel | нет своего: SCTP `_reliable` | [livekit_datachannel/README.md](livekit_datachannel/README.md) |
-| `silo` | `sobj` - Secure object storage | записи `len u32 || payload` в объекте S3 | [silo/README.md](silo/README.md) |
+| `silo` | `sobj` - Secure object storage | записи `len u32 || payload` в объекте S3 | [silo/README.md](silo/README.md) + [../provider/s3/README.md](../provider/s3/README.md) |
+| `vks3` | `sobj` - Secure object storage | то же (SaaS: бакет VK Cloud, без Relay) | [vks3/README.md](vks3/README.md) + [../provider/s3/README.md](../provider/s3/README.md) |
 | `yandex` | `board` - Collaborative board | `RSB2` в `_attributes_.value` | [yandex/README.md](yandex/README.md) |
 | `yandex_telemost_raw` | `meet` - Conference media | pseudo-VP8 + KCP | [yandex_telemost_raw/README.md](yandex_telemost_raw/README.md) |
 | `yandex_telemost_squares` | `meet` | пиксельная сетка + KCP | [yandex_telemost_squares/README.md](yandex_telemost_squares/README.md) |
@@ -156,12 +157,15 @@ multiuser, bond/flowmux) появляется само.
 | `engine/shttps` | `shttps` | `httpstream` (кадры HST1) + `mimic` (host профилей) |
 | `engine/sws` | `sws` | транспорт `SWFT` + `relay` (серверная половина) |
 | `engine/meet` | `meet` | конференц-медиа, KCP, сигнализация |
+| `engine/sobj` | `sobj` | метка движка; механика — `internal/provider/s3` |
 
-Движки `sobj`, `board`, `rtc` - это метки канала для панели и статусов. Их
-канал используется одним транспортом, поэтому отдельного пакета нет: код
-живёт в `silo`, `yandex` и `livekit_datachannel` соответственно. Пустой
-каталог-заглушка в `engine/` запрещён: `TestEveryEngineHasAPackage` требует,
-чтобы любой каталог там был настоящим движком с кодом.
+Движки `board` и `rtc` - это метки канала для панели и статусов: их канал
+используется одним транспортом, поэтому отдельного пакета нет, код живёт в
+`yandex` и `livekit_datachannel`. `sobj` вынесен в `engine/sobj`, потому что
+механику делят несколько S3-транспортов: метка и регистрация движка лежат там,
+а реализация - в `internal/provider/s3`. Пустой каталог-заглушка в `engine/`
+запрещён: `TestEveryEngineHasAPackage` требует, чтобы любой каталог там был
+настоящим движком с кодом.
 
 Правила:
 
@@ -184,6 +188,13 @@ multiuser, bond/flowmux) появляется само.
   транспорт `SWFT`, конверт, батчинг, паддинг, ротация и `relay` с комнатами
   и hello. Профиль (дескриптор, `ws-shape.json`, decoy-сайт) - в
   `internal/transport/sws`.
+- `engine/sobj` - движок объектного канала: `Kind` и регистрация движка, а
+  сама механика (батчинг в объекты, параллельные PUT/GET с reorder-буфером,
+  batch-удаление с TTL/квотой, AIMD-поллинг, uTLS-отпечаток) - в
+  `internal/provider/s3`. `silo` и будущие S3-транспорты (`vks3`, `begets3`,
+  `s3`) задают только layout ключей, размеры/тайминги и дефолты формы трафика,
+  поэтому два транспорта на одном движке не навязывают друг другу одну форму
+  потока. См. [../provider/s3/README.md](../provider/s3/README.md).
 
 Правило разделения: если ваш профиль меняет **размеры, тайминги или форму
 потока**, это транспорт, а не движок. Если он меняет **как именно байты едут

@@ -115,6 +115,87 @@ func TestLoadTemplatesExposesCapabilities(t *testing.T) {
 	}
 }
 
+func TestVKCloudS3Template(t *testing.T) {
+	templates := LoadTemplates()
+	var tpl *Template
+	for i := range templates {
+		if templates[i].Kind == "vks3" {
+			tpl = &templates[i]
+			break
+		}
+	}
+	if tpl == nil {
+		t.Fatal("vks3 template is missing")
+	}
+	if tpl.Engine != "sobj" {
+		t.Fatalf("engine = %q", tpl.Engine)
+	}
+	if tpl.Capabilities.SupportsRelay {
+		t.Fatal("vks3 must not offer a relay node")
+	}
+	if !tpl.Capabilities.Multiuser {
+		t.Fatal("vks3 must default to a multiuser exit")
+	}
+	if tpl.DomainField != "endpoint" || tpl.DefaultScheme != "https" {
+		t.Fatalf("domain = %q/%q", tpl.DomainField, tpl.DefaultScheme)
+	}
+
+	fields := make(map[string]app.Field, len(tpl.Fields))
+	for _, f := range tpl.Fields {
+		fields[f.Key] = f
+	}
+	endpoint, ok := fields["endpoint"]
+	if !ok || endpoint.Default != "hb.ru-msk.vkcloud-storage.ru" {
+		t.Fatalf("endpoint default = %+v", endpoint)
+	}
+	if endpoint.Required {
+		t.Fatal("endpoint must be optional: it has a default")
+	}
+	bucket, ok := fields["bucket"]
+	if !ok {
+		t.Fatal("bucket field is missing")
+	}
+	if bucket.Required || bucket.Advanced {
+		t.Fatalf("bucket must be a visible optional field: %+v", bucket)
+	}
+	for _, key := range []string{"access_key", "secret_key"} {
+		f, ok := fields[key]
+		if !ok || !f.Required {
+			t.Fatalf("%s must be required: %+v", key, f)
+		}
+	}
+	region, ok := fields["region"]
+	if !ok || !region.Advanced || region.Required || region.Default != "ru-msk" {
+		t.Fatalf("region = %+v", region)
+	}
+
+	for _, key := range []string{"user_id", "multiuser", "tunnel_id", "use_ssl"} {
+		if _, leaked := fields[key]; leaked {
+			t.Fatalf("internal field %q leaked into the panel template", key)
+		}
+	}
+	descriptor, ok := app.DescriptorFor("vks3")
+	if !ok {
+		t.Fatal("vks3 descriptor is missing")
+	}
+	if !descriptor.HasField("tunnel_id") {
+		t.Fatal("tunnel_id must be declared on the descriptor")
+	}
+	if field, pinned := descriptor.FieldByRole(app.RoleNamespace); pinned {
+		t.Fatalf("vks3 provisions its own tunnel_id; %q must not be pinned to route-<id>", field.Key)
+	}
+	if tpl.Capabilities.Secrets == nil {
+		t.Fatal("vks3 must declare provisioned secrets")
+	}
+	secrets := make(map[string]bool, len(tpl.Capabilities.Secrets))
+	for _, spec := range tpl.Capabilities.Secrets {
+		secrets[spec.Key] = true
+	}
+	if !secrets["bucket"] || !secrets["tunnel_id"] {
+		t.Fatalf("secrets = %v", secrets)
+	}
+}
+
 func TestTemplatesHideInternalFields(t *testing.T) {
 	wantBasic := map[string][]string{
 		"sws":                     {"server_url", "decoy_repo_url", "password"},
@@ -209,6 +290,7 @@ func TestTemplateCatalogExposesEngine(t *testing.T) {
 		"sws":                     "sws",
 		"jellyfin":                "shttps",
 		"silo":                    "sobj",
+		"vks3":                    "sobj",
 		"livekit_datachannel":     "rtc",
 		"yandex":                  "board",
 		"yandex_telemost_raw":     "meet",

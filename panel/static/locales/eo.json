@@ -171,6 +171,8 @@
     "name": "Nomo",
     "path": "Relay → Exit",
     "transport": "Transporto",
+    "vkCloudS3": "VK Cloud S3",
+    "vkCloudS3Hint": "Tunelo tra ujo en VK Cloud Object Storage: petoj estas senpagaj, do la kanalo ofte kontrolas la konservejon kaj la ujo mem kreiĝas kaj puriĝas. Bezoniĝas nur la alirklaĉiloj de la konto.",
     "enabled": "Aktiva",
     "enabledToast": "Itinero aktiviĝis",
     "disabledToast": "Itinero malaktiviĝis",

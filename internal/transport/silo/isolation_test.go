@@ -9,6 +9,7 @@ import (
 
 	"github.com/Esteviredzu/shampoore/internal/app"
 	"github.com/Esteviredzu/shampoore/internal/auth"
+	"github.com/Esteviredzu/shampoore/internal/provider/s3"
 )
 
 func TestSubscriptionAndServerConfigShareRoutePrefix(t *testing.T) {
@@ -157,7 +158,7 @@ func TestMultiServerIgnoresForeignRouteNamespace(t *testing.T) {
 		return server.HasSession("alice")
 	})
 
-	batch := appendBatchMessage(nil, []byte("frame"))
+	batch := s3.AppendBatchFrame(nil, []byte("frame"))
 	ownKey := C2SPrefix("route-33", "alice") + "msg_own"
 	foreignKey := C2SPrefix("route-22", "alice") + "msg_foreign"
 	store.putObject(ownKey, batch, time.Now())

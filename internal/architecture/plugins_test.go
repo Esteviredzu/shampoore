@@ -204,6 +204,7 @@ func TestTelemetryLayersCarryTheirEngine(t *testing.T) {
 		"sws":                 "sws",
 		"jellyfin":            "shttps",
 		"silo":                "sobj",
+		"vks3":                "sobj",
 		"livekit_datachannel": "rtc",
 		"yandex":              "board",
 		"yandex_telemost_raw": "meet",

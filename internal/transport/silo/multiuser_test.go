@@ -3,16 +3,11 @@ package silo
 import (
 	"bytes"
 	"context"
-	"errors"
 	"fmt"
-	"io"
-	"sort"
 	"strings"
 	"sync"
 	"testing"
 	"time"
-
-	"github.com/minio/minio-go/v7"
 
 	"github.com/Esteviredzu/shampoore/internal/app"
 	"github.com/Esteviredzu/shampoore/internal/auth"
@@ -20,157 +15,11 @@ import (
 	"github.com/Esteviredzu/shampoore/internal/transport"
 )
 
-type fakeStore struct {
-	mu       sync.Mutex
-	bucket   string
-	objects  map[string][]byte
-	modified map[string]time.Time
-	history  []string
-}
-
-func newFakeStore(bucket string) *fakeStore {
-	return &fakeStore{
-		bucket:   bucket,
-		objects:  make(map[string][]byte),
-		modified: make(map[string]time.Time),
-	}
-}
-
-func (s *fakeStore) BucketExists(_ context.Context, bucket string) (bool, error) {
-	return bucket == s.bucket, nil
-}
-
-func (s *fakeStore) MakeBucket(_ context.Context, bucket string, _ minio.MakeBucketOptions) error {
-	if bucket != s.bucket {
-		return errors.New("access denied")
-	}
-	return nil
-}
-
-func (s *fakeStore) PutObject(_ context.Context, bucket, object string, reader io.Reader, _ int64, _ minio.PutObjectOptions) (minio.UploadInfo, error) {
-	if bucket != s.bucket {
-		return minio.UploadInfo{}, errors.New("no such bucket")
-	}
-	data, err := io.ReadAll(reader)
-	if err != nil {
-		return minio.UploadInfo{}, err
-	}
-	s.mu.Lock()
-	s.objects[object] = append([]byte(nil), data...)
-	s.modified[object] = time.Now()
-	s.history = append(s.history, object)
-	s.mu.Unlock()
-	return minio.UploadInfo{Key: object, Size: int64(len(data))}, nil
-}
-
-func (s *fakeStore) GetObject(_ context.Context, bucket, object string, _ minio.GetObjectOptions) (io.ReadCloser, error) {
-	if bucket != s.bucket {
-		return nil, errors.New("no such bucket")
-	}
-	s.mu.Lock()
-	data, ok := s.objects[object]
-	s.mu.Unlock()
-	if !ok {
-		return nil, minio.ErrorResponse{Code: "NoSuchKey", StatusCode: 404}
-	}
-	return io.NopCloser(bytes.NewReader(append([]byte(nil), data...))), nil
-}
-
-func (s *fakeStore) RemoveObject(_ context.Context, bucket, object string, _ minio.RemoveObjectOptions) error {
-	if bucket != s.bucket {
-		return errors.New("no such bucket")
-	}
-	s.mu.Lock()
-	delete(s.objects, object)
-	delete(s.modified, object)
-	s.mu.Unlock()
-	return nil
-}
-
-func (s *fakeStore) putObject(key string, data []byte, modified time.Time) {
-	s.mu.Lock()
-	s.objects[key] = append([]byte(nil), data...)
-	s.modified[key] = modified
-	s.mu.Unlock()
-}
-
-func (s *fakeStore) hasObject(key string) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	_, ok := s.objects[key]
-	return ok
-}
-
-func (s *fakeStore) object(key string) ([]byte, bool) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	data, ok := s.objects[key]
-	if !ok {
-		return nil, false
-	}
-	return append([]byte(nil), data...), true
-}
-
-func (s *fakeStore) ListObjects(_ context.Context, bucket string, opts minio.ListObjectsOptions) <-chan minio.ObjectInfo {
-	ch := make(chan minio.ObjectInfo, 16)
-	if bucket != s.bucket {
-		close(ch)
-		return ch
-	}
-	s.mu.Lock()
-	var keys []string
-	for key := range s.objects {
-		if opts.Prefix != "" && !strings.HasPrefix(key, opts.Prefix) {
-			continue
-		}
-		if opts.StartAfter != "" && key <= opts.StartAfter {
-			continue
-		}
-		keys = append(keys, key)
-	}
-	sort.Strings(keys)
-	infos := make([]minio.ObjectInfo, 0, len(keys))
-	for _, key := range keys {
-		infos = append(infos, minio.ObjectInfo{
-			Key:          key,
-			Size:         int64(len(s.objects[key])),
-			LastModified: s.modified[key],
-		})
-	}
-	s.mu.Unlock()
-	go func() {
-		for _, info := range infos {
-			ch <- info
-		}
-		close(ch)
-	}()
-	return ch
-}
-
-func (s *fakeStore) hasPrefix(prefix string) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	for key := range s.objects {
-		if strings.HasPrefix(key, prefix) {
-			return true
-		}
-	}
-	return false
-}
-
-func (s *fakeStore) recorded(prefix string) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	for _, key := range s.history {
-		if strings.HasPrefix(key, prefix) {
-			return true
-		}
-	}
-	return false
-}
-
 func testSiloConfig(bucket, userID string) Config {
 	cfg := DefaultConfig()
+	cfg.Endpoint = "s3.test"
+	cfg.AccessKey = "access"
+	cfg.SecretKey = "secret"
 	cfg.Bucket = bucket
 	cfg.UserID = userID
 	cfg.MinFileSizeKB = 1

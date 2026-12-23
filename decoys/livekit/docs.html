@@ -1,0 +1,223 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex,nofollow">
+<title>Documentation — KakaoCalls</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+
+<header class="topbar">
+  <div class="wrap topbar__inner">
+    <a class="brand" href="index.html" aria-label="KakaoCalls home">
+      <svg class="brand__mark" viewBox="0 0 24 24" width="24" height="24" aria-hidden="true">
+        <rect class="bm__bg" width="24" height="24" rx="6"/>
+        <path class="bm__fg" d="M7 9.6A1.6 1.6 0 0 1 8.6 8h4.3A1.6 1.6 0 0 1 14.5 9.6v4.8a1.6 1.6 0 0 1-1.6 1.6H8.6A1.6 1.6 0 0 1 7 14.4V9.6Z"/>
+        <path class="bm__fg" d="M15.5 10.9l2.3-1.4a.7.7 0 0 1 1.1.6v4a.7.7 0 0 1-1.1.6l-2.3-1.4v-2.4Z"/>
+      </svg>
+      <span class="brand__name">KakaoCalls</span>
+    </a>
+
+    <nav class="topnav" aria-label="Primary">
+      <a href="docs.html" aria-current="page">Docs</a>
+      <a href="status.html">Status</a>
+      <a href="support.html">Support</a>
+    </nav>
+
+    <div class="topbar__actions">
+      <button class="btn btn--ghost btn--sm" type="button" data-open-signin>Sign in</button>
+      <a class="btn btn--primary btn--sm" href="index.html#join">Join meeting</a>
+    </div>
+  </div>
+</header>
+
+<main>
+  <div class="wrap docs-layout">
+
+    <aside class="docs-nav" aria-label="Documentation navigation">
+      <div class="docs-nav__group">
+        <h3>Getting started</h3>
+        <a href="#joining">Joining a meeting</a>
+        <a href="#hosting">Hosting a meeting</a>
+        <a href="#client">Browser &amp; desktop client</a>
+      </div>
+      <div class="docs-nav__group">
+        <h3>Administration</h3>
+        <a href="#admin">Overview</a>
+        <a href="#users">Managing users</a>
+        <a href="#policies">Room policies</a>
+        <a href="#audit">Audit log</a>
+      </div>
+      <div class="docs-nav__group">
+        <h3>API</h3>
+        <a href="#api">Authentication</a>
+        <a href="#rooms">Rooms</a>
+        <a href="#errors">Errors</a>
+      </div>
+    </aside>
+
+    <article class="docs-content">
+      <h1>Documentation</h1>
+      <p>Everything you need to join, host and administer meetings on this deployment. No sign-in required to read.</p>
+
+      <section id="joining">
+        <h2>Joining a meeting</h2>
+        <p>Calendar invitations include a meeting ID and an access PIN. Open KakaoCalls in your browser, enter both, and click <strong>Join meeting</strong>. Guests don't need an account.</p>
+        <p>If the host enabled the lobby, you'll wait on a holding screen until they admit you. Account holders can also join from the meeting link in their inbox without typing the ID.</p>
+      </section>
+
+      <section id="hosting">
+        <h2>Hosting a meeting</h2>
+        <p>Any account holder can schedule a meeting from the calendar plugin or the admin console. Each meeting gets a 10-digit ID and a 6-digit PIN, valid until the meeting ends.</p>
+        <ul>
+          <li>Rooms are scheduled with a start time and duration; the room opens five minutes before.</li>
+          <li>Recurring rooms keep the same ID across occurrences.</li>
+          <li>Guests are held in the lobby unless <code>guest_admission</code> is set to <code>auto</code> in the room policy.</li>
+        </ul>
+      </section>
+
+      <section id="client">
+        <h2>Browser &amp; desktop client</h2>
+        <p>KakaoCalls works in any modern browser — Chrome, Edge, Firefox, Safari. A desktop client is available for macOS and Windows and is distributed through your organisation's software portal.</p>
+        <p>There is no mobile app in this deployment. Mobile users join through the browser.</p>
+      </section>
+
+      <section id="admin">
+        <h2>Administration</h2>
+        <p>Your workspace is managed by IT. Administrators can provision users via SCIM, configure room policies and pull audit events from the admin console at <code>admin.kakaocalls.com</code>.</p>
+        <p>The console is restricted to accounts in the <code>kakaocalls-admins</code> group. Sign in with your SSO account to access it.</p>
+      </section>
+
+      <section id="users">
+        <h2>Managing users</h2>
+        <p>Users are provisioned automatically through Okta SCIM. When someone is added to the <code>kakaocalls</code> group, their account is created within five minutes.</p>
+        <p>To remove access, remove the user from the group. Their recordings are retained for 90 days and then deleted.</p>
+      </section>
+
+      <section id="policies">
+        <h2>Room policies</h2>
+        <p>A room policy controls what happens to media in a room. Policies are attached to the room, not to the user, and are enforced at the media relay.</p>
+        <ul>
+          <li><strong>Retention</strong> — how long recordings are kept. Default: 90 days.</li>
+          <li><strong>Watermarking</strong> — overlays the participant email on shared content.</li>
+          <li><strong>Guest admission</strong> — <code>lobby</code>, <code>auto</code>, or <code>deny</code>.</li>
+          <li><strong>Recording consent</strong> — requires explicit acknowledgement before recording starts.</li>
+        </ul>
+      </section>
+
+      <section id="audit">
+        <h2>Audit log</h2>
+        <p>Every policy change, join, export and admin action is written to an append-only log. Events are retained for 12 months and can be exported from the admin console or via the API.</p>
+        <pre>{
+  "event": "meeting.joined",
+  "room": "842 019 3371",
+  "user": "m.rossi@company.com",
+  "relay": "fra1",
+  "at": "2026-12-23T10:14:02Z"
+}</pre>
+      </section>
+
+      <section id="api">
+        <h2>API authentication</h2>
+        <p>The API uses OAuth 2.0 client credentials. Create a client in the admin console and exchange the credentials for a short-lived token:</p>
+        <pre>curl -X POST https://api.kakaocalls.com/oauth/token \
+  -d grant_type=client_credentials \
+  -d client_id=... \
+  -d client_secret=...</pre>
+        <p>Tokens expire after one hour. Requests must include <code>Authorization: Bearer &lt;token&gt;</code>.</p>
+      </section>
+
+      <section id="rooms">
+        <h2>Rooms</h2>
+        <p><code>POST /v1/rooms</code> creates a room. The response includes the room ID and PIN.</p>
+        <pre>curl -X POST https://api.kakaocalls.com/v1/rooms \
+  -H "Authorization: Bearer $TOKEN" \
+  -d '{"title":"Board — Q3 review","start":"2026-12-23T10:00:00Z"}'</pre>
+        <p>Room IDs are 10 digits. PINs are 6 digits and are generated server-side.</p>
+      </section>
+
+      <section id="errors">
+        <h2>Errors</h2>
+        <p>All errors return JSON with a stable <code>code</code> and a human-readable <code>message</code>.</p>
+        <pre>{
+  "code": "room_not_found",
+  "message": "No active room matches that ID.",
+  "reference": "KC-7A3F-19B2"
+}</pre>
+        <p>Include the <code>reference</code> value when contacting support.</p>
+      </section>
+
+    </article>
+  </div>
+</main>
+
+<footer class="footer">
+  <div class="wrap">
+    <div class="footer__grid">
+      <div class="footer__brand">
+        <a class="brand" href="index.html" aria-label="KakaoCalls home">
+          <svg class="brand__mark" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true">
+            <rect class="bm__bg" width="24" height="24" rx="6"/>
+            <path class="bm__fg" d="M7 9.6A1.6 1.6 0 0 1 8.6 8h4.3A1.6 1.6 0 0 1 14.5 9.6v4.8a1.6 1.6 0 0 1-1.6 1.6H8.6A1.6 1.6 0 0 1 7 14.4V9.6Z"/>
+            <path class="bm__fg" d="M15.5 10.9l2.3-1.4a.7.7 0 0 1 1.1.6v4a.7.7 0 0 1-1.1.6l-2.3-1.4v-2.4Z"/>
+          </svg>
+          <span class="brand__name">KakaoCalls</span>
+        </a>
+        <p>v4.2.1 · eu-central-1 · 500 seats · Managed by IT</p>
+      </div>
+      <div class="fcol">
+        <h4>Product</h4>
+        <a href="docs.html">Docs</a>
+        <a href="status.html">Status</a>
+        <a href="support.html">Support</a>
+      </div>
+      <div class="fcol">
+        <h4>Company</h4>
+        <a href="#">About</a>
+        <a href="#">Careers</a>
+        <a href="#">Contact</a>
+      </div>
+      <div class="fcol">
+        <h4>Legal</h4>
+        <a href="#">Privacy</a>
+        <a href="#">Terms</a>
+        <a href="#">Acceptable use</a>
+      </div>
+    </div>
+    <div class="footer__bottom">
+      <span>&copy; <span id="year">2026</span> KakaoCalls Inc.</span>
+      <span>Global · EN</span>
+    </div>
+  </div>
+</footer>
+
+<div class="modal" id="signin-modal" hidden>
+  <div class="modal__backdrop" data-close></div>
+  <div class="modal__dialog" role="dialog" aria-modal="true" aria-labelledby="signin-title">
+    <div class="modal__head">
+      <h2 id="signin-title">Sign in</h2>
+      <button class="modal__close" type="button" data-close aria-label="Close">
+        <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true"><path d="M3.5 3.5l9 9M12.5 3.5l-9 9"/></svg>
+      </button>
+    </div>
+    <p class="modal__lede">For account holders and administrators. Guests can join with a meeting ID.</p>
+    <form id="signin-form" class="form" novalidate>
+      <label class="field"><span>Work email</span><input type="email" name="email" autocomplete="username" placeholder="name@company.com"></label>
+      <label class="field"><span>Password</span><input type="password" name="password" autocomplete="current-password" placeholder="••••••••"></label>
+      <button class="btn btn--primary btn--full" type="submit"><span class="spinner" aria-hidden="true"></span><span class="btn-label">Sign in</span></button>
+    </form>
+    <div class="alert" id="signin-error" hidden role="alert">
+      <p id="signin-error-text"></p>
+      <p class="alert__ref" id="signin-error-ref"></p>
+    </div>
+  </div>
+</div>
+
+<script src="app.js"></script>
+</body>
+</html>

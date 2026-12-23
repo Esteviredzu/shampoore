@@ -1,0 +1,204 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex,nofollow">
+<title>Service status — KakaoCalls</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+
+<header class="topbar">
+  <div class="wrap topbar__inner">
+    <a class="brand" href="index.html" aria-label="KakaoCalls home">
+      <svg class="brand__mark" viewBox="0 0 24 24" width="24" height="24" aria-hidden="true">
+        <rect class="bm__bg" width="24" height="24" rx="6"/>
+        <path class="bm__fg" d="M7 9.6A1.6 1.6 0 0 1 8.6 8h4.3A1.6 1.6 0 0 1 14.5 9.6v4.8a1.6 1.6 0 0 1-1.6 1.6H8.6A1.6 1.6 0 0 1 7 14.4V9.6Z"/>
+        <path class="bm__fg" d="M15.5 10.9l2.3-1.4a.7.7 0 0 1 1.1.6v4a.7.7 0 0 1-1.1.6l-2.3-1.4v-2.4Z"/>
+      </svg>
+      <span class="brand__name">KakaoCalls</span>
+    </a>
+    <nav class="topnav" aria-label="Primary">
+      <a href="docs.html">Docs</a>
+      <a href="status.html" aria-current="page">Status</a>
+      <a href="support.html">Support</a>
+    </nav>
+    <div class="topbar__actions">
+      <button class="btn btn--ghost btn--sm" type="button" data-open-signin>Sign in</button>
+      <a class="btn btn--primary btn--sm" href="index.html#join">Join meeting</a>
+    </div>
+  </div>
+</header>
+
+<main>
+  <div class="wrap">
+
+    <div class="status-hero">
+      <div class="status-hero__badge">
+        <span class="status-hero__dot"></span>
+        All systems operational
+      </div>
+      <h1>Service status</h1>
+      <p>Live availability for KakaoCalls services. Updated automatically.</p>
+    </div>
+
+    <section class="status-section">
+      <h2>Control plane</h2>
+      <div class="component">
+        <span class="component__name">API</span>
+        <span class="component__status component__status--ok">Operational</span>
+      </div>
+      <div class="component">
+        <span class="component__name">Admin console</span>
+        <span class="component__status component__status--ok">Operational</span>
+      </div>
+      <div class="component">
+        <span class="component__name">Authentication (SSO)</span>
+        <span class="component__status component__status--ok">Operational</span>
+      </div>
+    </section>
+
+    <section class="status-section">
+      <h2>Media relays</h2>
+      <div class="component">
+        <span class="component__name">eu-central-1 · Frankfurt</span>
+        <span class="component__status component__status--ok">Operational</span>
+      </div>
+      <div class="component">
+        <span class="component__name">eu-west-1 · London</span>
+        <span class="component__status component__status--ok">Operational</span>
+      </div>
+      <div class="component">
+        <span class="component__name">us-east-1 · Virginia</span>
+        <span class="component__status component__status--ok">Operational</span>
+      </div>
+      <div class="component">
+        <span class="component__name">ap-southeast-1 · Singapore</span>
+        <span class="component__status component__status--ok">Operational</span>
+      </div>
+    </section>
+
+    <section class="status-section">
+      <h2>Clients</h2>
+      <div class="component">
+        <span class="component__name">Web client</span>
+        <span class="component__status component__status--ok">Operational</span>
+      </div>
+      <div class="component">
+        <span class="component__name">Desktop client (macOS, Windows)</span>
+        <span class="component__status component__status--ok">Operational</span>
+      </div>
+    </section>
+
+    <section class="status-section">
+      <h2>Recent incidents</h2>
+
+      <div class="incident">
+        <span class="incident__date">2026-11-14</span>
+        <div>
+          <h3>Elevated latency in ap-southeast-1</h3>
+          <p>Some participants in Singapore experienced 200–400 ms join times for 23 minutes. Cause: a routing change at the upstream provider. Resolved by rolling back the change.</p>
+        </div>
+      </div>
+
+      <div class="incident">
+        <span class="incident__date">2026-10-02</span>
+        <div>
+          <h3>Scheduled maintenance — control plane</h3>
+          <p>The admin console was read-only for 15 minutes during a database migration. No user-facing impact to calls.</p>
+        </div>
+      </div>
+
+      <div class="incident">
+        <span class="incident__date">2026-09-18</span>
+        <div>
+          <h3>Brief authentication outage</h3>
+          <p>SSO sign-in failed for 6 minutes due to an expired certificate. Resolved by rotating the certificate. No calls were interrupted.</p>
+        </div>
+      </div>
+    </section>
+
+    <section class="status-section status-section--last">
+      <h2>Uptime</h2>
+      <div class="component">
+        <span class="component__name">Last 90 days</span>
+        <span class="component__name">99.98%</span>
+      </div>
+      <div class="component">
+        <span class="component__name">Last 12 months</span>
+        <span class="component__name">99.97%</span>
+      </div>
+    </section>
+
+  </div>
+</main>
+
+<footer class="footer">
+  <div class="wrap">
+    <div class="footer__grid">
+      <div class="footer__brand">
+        <a class="brand" href="index.html" aria-label="KakaoCalls home">
+          <svg class="brand__mark" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true">
+            <rect class="bm__bg" width="24" height="24" rx="6"/>
+            <path class="bm__fg" d="M7 9.6A1.6 1.6 0 0 1 8.6 8h4.3A1.6 1.6 0 0 1 14.5 9.6v4.8a1.6 1.6 0 0 1-1.6 1.6H8.6A1.6 1.6 0 0 1 7 14.4V9.6Z"/>
+            <path class="bm__fg" d="M15.5 10.9l2.3-1.4a.7.7 0 0 1 1.1.6v4a.7.7 0 0 1-1.1.6l-2.3-1.4v-2.4Z"/>
+          </svg>
+          <span class="brand__name">KakaoCalls</span>
+        </a>
+        <p>v4.2.1 · eu-central-1 · 500 seats · Managed by IT</p>
+      </div>
+      <div class="fcol">
+        <h4>Product</h4>
+        <a href="docs.html">Docs</a>
+        <a href="status.html">Status</a>
+        <a href="support.html">Support</a>
+      </div>
+      <div class="fcol">
+        <h4>Company</h4>
+        <a href="#">About</a>
+        <a href="#">Careers</a>
+        <a href="#">Contact</a>
+      </div>
+      <div class="fcol">
+        <h4>Legal</h4>
+        <a href="#">Privacy</a>
+        <a href="#">Terms</a>
+        <a href="#">Acceptable use</a>
+      </div>
+    </div>
+    <div class="footer__bottom">
+      <span>&copy; <span id="year">2026</span> KakaoCalls Inc.</span>
+      <span>Global · EN</span>
+    </div>
+  </div>
+</footer>
+
+<div class="modal" id="signin-modal" hidden>
+  <div class="modal__backdrop" data-close></div>
+  <div class="modal__dialog" role="dialog" aria-modal="true" aria-labelledby="signin-title">
+    <div class="modal__head">
+      <h2 id="signin-title">Sign in</h2>
+      <button class="modal__close" type="button" data-close aria-label="Close">
+        <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true"><path d="M3.5 3.5l9 9M12.5 3.5l-9 9"/></svg>
+      </button>
+    </div>
+    <p class="modal__lede">For account holders and administrators. Guests can join with a meeting ID.</p>
+    <form id="signin-form" class="form" novalidate>
+      <label class="field"><span>Work email</span><input type="email" name="email" autocomplete="username" placeholder="name@company.com"></label>
+      <label class="field"><span>Password</span><input type="password" name="password" autocomplete="current-password" placeholder="••••••••"></label>
+      <button class="btn btn--primary btn--full" type="submit"><span class="spinner" aria-hidden="true"></span><span class="btn-label">Sign in</span></button>
+    </form>
+    <div class="alert" id="signin-error" hidden role="alert">
+      <p id="signin-error-text"></p>
+      <p class="alert__ref" id="signin-error-ref"></p>
+    </div>
+  </div>
+</div>
+
+<script src="app.js"></script>
+</body>
+</html>

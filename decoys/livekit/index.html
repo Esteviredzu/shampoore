@@ -4,111 +4,216 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="robots" content="noindex,nofollow">
-<title>KakaoCalls — Enterprise Video Conferencing</title>
+<title>KakaoCalls — Video conferencing</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&display=swap" rel="stylesheet">
 <link rel="stylesheet" href="styles.css">
 </head>
 <body>
+
 <header class="topbar">
-  <a class="brand" href="/" aria-label="KakaoCalls home">
-    <span class="brand__mark" aria-hidden="true">
-      <svg viewBox="0 0 32 32" width="26" height="26" role="presentation">
-        <rect x="2" y="7" width="19" height="18" rx="5" fill="currentColor" opacity=".9"></rect>
-        <path d="M23 13.2l5.2-3a1.2 1.2 0 0 1 1.8 1v9.6a1.2 1.2 0 0 1-1.8 1l-5.2-3z" fill="currentColor" opacity=".55"></path>
+  <div class="wrap topbar__inner">
+    <a class="brand" href="index.html" aria-label="KakaoCalls home">
+      <svg class="brand__mark" viewBox="0 0 24 24" width="24" height="24" aria-hidden="true">
+        <rect class="bm__bg" width="24" height="24" rx="6"/>
+        <path class="bm__fg" d="M7 9.6A1.6 1.6 0 0 1 8.6 8h4.3A1.6 1.6 0 0 1 14.5 9.6v4.8a1.6 1.6 0 0 1-1.6 1.6H8.6A1.6 1.6 0 0 1 7 14.4V9.6Z"/>
+        <path class="bm__fg" d="M15.5 10.9l2.3-1.4a.7.7 0 0 1 1.1.6v4a.7.7 0 0 1-1.1.6l-2.3-1.4v-2.4Z"/>
       </svg>
-    </span>
-    <span class="brand__name">KakaoCalls</span>
-  </a>
-  <nav class="topnav">
-    <a href="#product">Product</a>
-    <a href="#solutions">Solutions</a>
-    <a href="#security">Security</a>
-    <a href="#support">Support</a>
-  </nav>
-  <div class="topbar__actions">
-    <span class="pill">Enterprise</span>
+      <span class="brand__name">KakaoCalls</span>
+    </a>
+
+    <nav class="topnav" aria-label="Primary">
+      <a href="docs.html">Docs</a>
+      <a href="status.html">Status</a>
+      <a href="support.html">Support</a>
+    </nav>
+
+    <div class="topbar__actions">
+      <button class="btn btn--ghost btn--sm" type="button" data-open-signin>Sign in</button>
+      <a class="btn btn--primary btn--sm" href="index.html#join">Join meeting</a>
+    </div>
   </div>
 </header>
 
 <main>
-  <section class="hero">
-    <div class="hero__copy">
-      <p class="eyebrow">Enterprise video conferencing</p>
-      <h1>Meetings that stay inside your organisation.</h1>
-      <p class="lede">
-        KakaoCalls connects teams across offices, clients and remote sites with
-        end-to-end encrypted rooms, regional media relays and policy controls
-        managed from a single console.
-      </p>
-      <ul class="facts">
-        <li><strong>99.98%</strong><span>Regional media availability</span></li>
-        <li><strong>42</strong><span>Edge locations</span></li>
-        <li><strong>SOC 2</strong><span>Type II audited</span></li>
-      </ul>
-    </div>
 
-    <div class="card" id="join">
-      <div class="tabs" role="tablist">
-        <button class="tab is-active" type="button" role="tab" aria-selected="true" data-panel="meeting">Join a meeting</button>
-        <button class="tab" type="button" role="tab" aria-selected="false" data-panel="signin">Sign in</button>
+  <section class="hero" id="join">
+    <div class="wrap hero__grid">
+      <div class="hero__copy">
+        <h1>Join a meeting.</h1>
+        <p class="lede">
+          KakaoCalls is the video conferencing service for our company.
+          Enter the meeting ID from your calendar invitation to join.
+        </p>
+        <p class="help">
+          No account needed to join. Need help?
+          <a href="mailto:helpdesk@company.com">helpdesk@company.com</a>
+        </p>
       </div>
 
-      <form class="form" id="join-form" data-panel="meeting" novalidate>
-        <label class="field">
-          <span>Meeting ID</span>
-          <input type="text" name="meeting" autocomplete="off" inputmode="numeric" placeholder="123 456 7890">
-        </label>
-        <label class="field">
-          <span>Access PIN</span>
-          <input type="password" name="pin" autocomplete="off" inputmode="numeric" placeholder="Required for scheduled rooms" maxlength="12">
-        </label>
-        <button class="primary" type="submit">Join meeting</button>
-      </form>
-
-      <form class="form is-hidden" id="signin-form" data-panel="signin" novalidate>
-        <label class="field">
-          <span>Work email</span>
-          <input type="email" name="email" autocomplete="username" placeholder="name@company.com">
-        </label>
-        <label class="field">
-          <span>Password</span>
-          <input type="password" name="password" autocomplete="current-password" placeholder="Password">
-        </label>
-        <button class="primary" type="submit">Sign in</button>
-      </form>
-
-      <p class="alert" id="form-error" role="alert" hidden>Invalid meeting ID or access credentials</p>
-
-      <p class="legal">
-        Access is limited to accounts provisioned by your organisation
-        administrator. Sessions are recorded only where policy requires it.
-      </p>
+      <div class="join-card">
+        <form id="join-form" class="form" novalidate>
+          <label class="field">
+            <span>Meeting ID</span>
+            <input type="text" name="meeting" autocomplete="off" inputmode="numeric" placeholder="123 456 7890">
+          </label>
+          <label class="field">
+            <span>Access PIN</span>
+            <input type="password" name="pin" autocomplete="off" inputmode="numeric" placeholder="6 digits" maxlength="12">
+          </label>
+          <button class="btn btn--primary btn--full" type="submit">
+            <span class="spinner" aria-hidden="true"></span>
+            <span class="btn-label">Join meeting</span>
+          </button>
+        </form>
+        <div class="alert" id="join-error" hidden role="alert">
+          <p id="join-error-text"></p>
+          <p class="alert__ref" id="join-error-ref"></p>
+        </div>
+      </div>
     </div>
   </section>
 
-  <section class="grid" id="product">
-    <article class="tile">
-      <h2>Rooms built for policy</h2>
-      <p>Per-room retention, watermarking and guest admission are enforced at the media edge, not in the client.</p>
-    </article>
-    <article class="tile" id="solutions">
-      <h2>Deploy on your network</h2>
-      <p>Regional relays keep media inside a chosen jurisdiction while the control plane stays centralised.</p>
-    </article>
-    <article class="tile" id="security">
-      <h2>Encrypted by default</h2>
-      <p>DTLS-SRTP for media, TLS 1.3 for signalling, short-lived join credentials and per-room TURN allocation limits.</p>
-    </article>
+  <section class="preview">
+    <div class="wrap">
+      <div class="preview__head">
+        <h2>What a call looks like</h2>
+        <p>KakaoCalls runs in the browser. No plugin, no download, no account required for guests.</p>
+      </div>
+
+      <div class="callmock" aria-hidden="true">
+        <div class="callmock__bar">
+          <span class="callmock__rec"></span>
+          <span class="callmock__title">Board — Q3 review</span>
+          <span class="callmock__count">6 participants</span>
+        </div>
+        <div class="callmock__grid">
+          <div class="tile">
+            <div class="tile__avatar" style="background:#4a6b8a">AK</div>
+            <span class="tile__name">A. Kim · host</span>
+          </div>
+          <div class="tile">
+            <div class="tile__avatar" style="background:#8a5a4a">MR</div>
+            <span class="tile__name">M. Rossi</span>
+          </div>
+          <div class="tile">
+            <div class="tile__avatar" style="background:#5a8a5a">SL</div>
+            <span class="tile__name">S. Lee</span>
+          </div>
+          <div class="tile tile--more">
+            <span>+3</span>
+          </div>
+        </div>
+        <div class="callmock__controls">
+          <span class="ctrl">Mute</span>
+          <span class="ctrl">Camera</span>
+          <span class="ctrl">Share</span>
+          <span class="ctrl ctrl--danger">Leave</span>
+        </div>
+      </div>
+    </div>
   </section>
+
+  <section class="links">
+    <div class="wrap">
+      <div class="links__grid">
+        <a class="linkcard" href="docs.html">
+          <h3>Documentation</h3>
+          <p>How to join, host and administer meetings. Open to everyone.</p>
+          <span class="linkcard__more">Read docs →</span>
+        </a>
+        <a class="linkcard" href="status.html">
+          <h3>Service status</h3>
+          <p>Live availability for media relays and the control plane.</p>
+          <span class="linkcard__more">View status →</span>
+        </a>
+        <a class="linkcard" href="support.html">
+          <h3>IT support</h3>
+          <p>Contact the helpdesk for account or access issues.</p>
+          <span class="linkcard__more">Get help →</span>
+        </a>
+      </div>
+    </div>
+  </section>
+
 </main>
 
-<footer class="footer" id="support">
-  <span>&copy; <span id="year">2026</span> KakaoCalls Inc.</span>
-  <nav>
-    <a href="#privacy">Privacy</a>
-    <a href="#terms">Terms</a>
-    <a href="#status">Status</a>
-  </nav>
+<footer class="footer">
+  <div class="wrap">
+    <div class="footer__grid">
+      <div class="footer__brand">
+        <a class="brand" href="index.html" aria-label="KakaoCalls home">
+          <svg class="brand__mark" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true">
+            <rect class="bm__bg" width="24" height="24" rx="6"/>
+            <path class="bm__fg" d="M7 9.6A1.6 1.6 0 0 1 8.6 8h4.3A1.6 1.6 0 0 1 14.5 9.6v4.8a1.6 1.6 0 0 1-1.6 1.6H8.6A1.6 1.6 0 0 1 7 14.4V9.6Z"/>
+            <path class="bm__fg" d="M15.5 10.9l2.3-1.4a.7.7 0 0 1 1.1.6v4a.7.7 0 0 1-1.1.6l-2.3-1.4v-2.4Z"/>
+          </svg>
+          <span class="brand__name">KakaoCalls</span>
+        </a>
+        <p>v4.2.1 · eu-central-1 · 500 seats · Managed by IT</p>
+      </div>
+      <div class="fcol">
+        <h4>Product</h4>
+        <a href="docs.html">Docs</a>
+        <a href="status.html">Status</a>
+        <a href="support.html">Support</a>
+      </div>
+      <div class="fcol">
+        <h4>Company</h4>
+        <a href="#">About</a>
+        <a href="#">Careers</a>
+        <a href="#">Contact</a>
+      </div>
+      <div class="fcol">
+        <h4>Legal</h4>
+        <a href="#">Privacy</a>
+        <a href="#">Terms</a>
+        <a href="#">Acceptable use</a>
+      </div>
+    </div>
+    <div class="footer__bottom">
+      <span>&copy; <span id="year">2026</span> KakaoCalls Inc.</span>
+      <span>Global · EN</span>
+    </div>
+  </div>
 </footer>
+
+<div class="modal" id="signin-modal" hidden>
+  <div class="modal__backdrop" data-close></div>
+  <div class="modal__dialog" role="dialog" aria-modal="true" aria-labelledby="signin-title">
+    <div class="modal__head">
+      <h2 id="signin-title">Sign in</h2>
+      <button class="modal__close" type="button" data-close aria-label="Close">
+        <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor"
+             stroke-width="1.6" stroke-linecap="round" aria-hidden="true">
+          <path d="M3.5 3.5l9 9M12.5 3.5l-9 9"/>
+        </svg>
+      </button>
+    </div>
+    <p class="modal__lede">For account holders and administrators. Guests can join with a meeting ID.</p>
+
+    <form id="signin-form" class="form" novalidate>
+      <label class="field">
+        <span>Work email</span>
+        <input type="email" name="email" autocomplete="username" placeholder="name@company.com">
+      </label>
+      <label class="field">
+        <span>Password</span>
+        <input type="password" name="password" autocomplete="current-password" placeholder="••••••••">
+      </label>
+      <button class="btn btn--primary btn--full" type="submit">
+        <span class="spinner" aria-hidden="true"></span>
+        <span class="btn-label">Sign in</span>
+      </button>
+    </form>
+
+    <div class="alert" id="signin-error" hidden role="alert">
+      <p id="signin-error-text"></p>
+      <p class="alert__ref" id="signin-error-ref"></p>
+    </div>
+  </div>
+</div>
 
 <script src="app.js"></script>
 </body>

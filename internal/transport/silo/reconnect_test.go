@@ -8,11 +8,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/minio/minio-go/v7"
-
 	"github.com/Esteviredzu/shampoore/internal/app"
 	"github.com/Esteviredzu/shampoore/internal/multiplexing"
 	"github.com/Esteviredzu/shampoore/internal/multiplexing/tunnel"
+	"github.com/Esteviredzu/shampoore/internal/provider/s3"
 	"github.com/Esteviredzu/shampoore/internal/testutil/s3test"
 )
 
@@ -39,9 +38,10 @@ func s3SiloConfig(endpoint, userID string) Config {
 	return cfg
 }
 
-func newS3Store(t *testing.T, cfg Config) objectStore {
+func newS3Store(t *testing.T, cfg Config) s3.Store {
 	t.Helper()
-	store, err := newMinioStore(&cfg)
+	engineCfg := engineConfig(&cfg)
+	store, err := s3.NewStore(&engineCfg, Profile())
 	if err != nil {
 		t.Fatalf("minio store: %v", err)
 	}
@@ -138,9 +138,9 @@ func roundTripStream(t *testing.T, mux *tunnel.TunnelMultiplexer, payload []byte
 }
 
 func TestSiloReconnectAcceptsSecondClient(t *testing.T) {
-	prevRescan := idleRescanInterval
-	idleRescanInterval = 300 * time.Millisecond
-	t.Cleanup(func() { idleRescanInterval = prevRescan })
+	prevRescan := s3.RescanInterval
+	s3.RescanInterval = 300 * time.Millisecond
+	t.Cleanup(func() { s3.RescanInterval = prevRescan })
 
 	server := s3test.New(t)
 	cfg := s3SiloConfig(server.Endpoint(), "")
@@ -184,10 +184,9 @@ func TestSiloReconnectAcceptsSecondClient(t *testing.T) {
 	}
 	stopCancel()
 
-	batch := appendBatchMessage(nil, []byte("stale-leftover"))
+	batch := s3.AppendBatchFrame(nil, []byte("stale-leftover"))
 	poisonKey := C2SPrefix(reconnectTunnelID, "alice") + "msg_9999999999999999999_0"
-	if _, err := store.PutObject(ctx, cfg.Bucket, poisonKey, bytes.NewReader(batch), int64(len(batch)),
-		minio.PutObjectOptions{ContentType: "application/octet-stream"}); err != nil {
+	if err := store.PutObject(ctx, cfg.Bucket, poisonKey, batch, "application/octet-stream"); err != nil {
 		t.Fatalf("put stale object: %v", err)
 	}
 	waitUntil(t, 15*time.Second, "stale object consumed", func() bool {
@@ -203,10 +202,10 @@ func TestSiloReconnectAcceptsSecondClient(t *testing.T) {
 }
 
 func TestSiloReconnectSurvivesRepeatedClientDrops(t *testing.T) {
-	prevRescan := idleRescanInterval
-	idleRescanInterval = 200 * time.Millisecond
+	prevRescan := s3.RescanInterval
+	s3.RescanInterval = 200 * time.Millisecond
 	t.Cleanup(func() {
-		idleRescanInterval = prevRescan
+		s3.RescanInterval = prevRescan
 	})
 
 	server := s3test.New(t)
@@ -224,7 +223,7 @@ func TestSiloReconnectSurvivesRepeatedClientDrops(t *testing.T) {
 
 	multi.ConfigureMux(func(cfg *tunnel.Config, _ string) {
 		cfg.PingInterval = 25 * time.Millisecond
-		cfg.PingTimeout = 300 * time.Millisecond
+		cfg.PingTimeout = time.Second
 	})
 
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)

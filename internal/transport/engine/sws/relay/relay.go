@@ -365,12 +365,8 @@ func (s *Server) authorizeHello(r *http.Request, hello swsengine.HelloFrame) boo
 }
 
 func (s *Server) serveFeed(conn *websocket.Conn, r *http.Request, helloCh <-chan swsengine.HelloFrame, upgraded chan<- struct{}) {
+
 	shape := s.Shape()
-	readLimit := int64(shape.Frame.MaxMessageBytes)
-	if readLimit <= 0 {
-		readLimit = telemetryRead
-	}
-	conn.SetReadLimit(readLimit)
 
 	c := newClient(conn)
 	c.wg.Add(1)

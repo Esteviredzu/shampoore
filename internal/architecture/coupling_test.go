@@ -12,6 +12,7 @@ import (
 	"github.com/Esteviredzu/shampoore/internal/panelstore"
 	"github.com/Esteviredzu/shampoore/internal/panelstore/apppolicy"
 	"github.com/Esteviredzu/shampoore/internal/transport/engine/shttps"
+	sobjengine "github.com/Esteviredzu/shampoore/internal/transport/engine/sobj"
 	swsengine "github.com/Esteviredzu/shampoore/internal/transport/engine/sws"
 
 	_ "github.com/Esteviredzu/shampoore/internal/transport/all"
@@ -402,9 +403,10 @@ func TestEveryTransportDeclaresAKnownEngine(t *testing.T) {
 func TestEveryEngineHasAPackage(t *testing.T) {
 
 	reusable := map[string]struct{}{
-		shttps.Kind:    {},
-		swsengine.Kind: {},
-		"meet":         {},
+		shttps.Kind:     {},
+		swsengine.Kind:  {},
+		"meet":          {},
+		sobjengine.Kind: {},
 	}
 
 	entries, err := os.ReadDir("../transport/engine")

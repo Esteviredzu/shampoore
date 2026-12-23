@@ -171,6 +171,8 @@
     "name": "Name",
     "path": "Relay → Exit",
     "transport": "Transport",
+    "vkCloudS3": "VK Cloud S3",
+    "vkCloudS3Hint": "Tunnel through a bucket in VK Cloud Object Storage: requests are free, so the channel polls fast while the bucket is created and cleaned up automatically. Only the account access keys are needed.",
     "enabled": "Enabled",
     "enabledToast": "Route enabled",
     "disabledToast": "Route disabled",

@@ -1,4 +1,4 @@
-package silo
+package s3
 
 import (
 	"testing"
@@ -8,7 +8,8 @@ import (
 )
 
 func newIdlePipe(ctl *idle.Controller) *Pipe {
-	p := &Pipe{}
+	cfg := testConfig("bucket")
+	p := &Pipe{cfg: cfg, profile: testProfile()}
 	p.SetIdleController(ctl)
 	return p
 }
@@ -67,7 +68,8 @@ func TestPerSessionIdleControllersAreIsolated(t *testing.T) {
 }
 
 func TestIdleControllerDefaultsToProcessWide(t *testing.T) {
-	p := &Pipe{}
+	p := newIdlePipe(nil)
+	p.idleCtl.Store(nil)
 	prev := idle.Current()
 	ctl := idle.NewWithOptions(idle.Options{})
 	idle.Install(ctl)

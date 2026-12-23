@@ -17,8 +17,10 @@ import (
 	"github.com/Esteviredzu/shampoore/internal/logging"
 	"github.com/Esteviredzu/shampoore/internal/net/utlsdial"
 	"github.com/Esteviredzu/shampoore/internal/netdial"
+	"github.com/Esteviredzu/shampoore/internal/provider/s3"
 	"github.com/Esteviredzu/shampoore/internal/retry"
 	"github.com/Esteviredzu/shampoore/internal/transport"
+	sobj "github.com/Esteviredzu/shampoore/internal/transport/engine/sobj"
 )
 
 func init() {
@@ -27,18 +29,10 @@ func init() {
 		"mux_flush_threshold": 12000,
 	}
 
-	if err := app.RegisterEngine(app.EngineDescriptor{
-		Kind:        "sobj",
-		DisplayName: "Secure object storage",
-		Description: "S3-compatible object store polled as a byte channel",
-	}); err != nil {
-		panic(err)
-	}
-
 	err := app.RegisterDescriptor(app.Descriptor{
 		Kind:        kind,
 		DisplayName: "Silo S3",
-		Engine:      "sobj",
+		Engine:      sobj.Kind,
 		Description: "Tunnel over Silo object storage",
 		Fields: []app.Field{
 			{Key: "endpoint", Label: "Домен / Endpoint", Type: app.FieldTypeText, Required: true, Placeholder: "s3.example.com"},
@@ -207,7 +201,8 @@ func buildServer(
 		if err != nil {
 			return nil, err
 		}
-		store, err := newMinioStore(&cfg)
+		engineCfg := engineConfig(&cfg)
+		store, err := s3.NewStore(&engineCfg, Profile())
 		if err != nil {
 			return nil, err
 		}
